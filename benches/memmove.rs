@@ -1,8 +1,16 @@
 //! ABI-fair memmove benchmarks against glibc.
 //!
-//! Both implementations use identical non-inlined shims called through an
-//! opaque function pointer. Benchmark groups can be selected with
-//! `FASTSTRINGS_MEMMOVE_GROUPS=overlap,nonoverlap,deltas,same,alignment,pages,rotating,cold`.
+//! ## Measurement model
+//!
+//! Both glibc and faststrings are invoked through the same opaque ABI:
+//! `unsafe fn(*mut u8, *const u8, usize) -> *mut u8`, via a `black_box`'d
+//! function pointer, with `#[inline(never)]` shims. Length is also
+//! `black_box`'d so the compiler cannot specialize on size.
+//!
+//! That matches a dynamic `memmove@plt` call with runtime `n` — not an
+//! inlined Rust leaf vs a PLT call.
+//!
+//! Groups: `FASTSTRINGS_MEMMOVE_GROUPS=overlap,nonoverlap,deltas,same,alignment,pages,rotating,cold`.
 
 use core::ffi::c_void;
 use criterion::{
@@ -27,7 +35,10 @@ unsafe fn glibc_memmove_abi(dst: *mut u8, src: *const u8, len: usize) -> *mut u8
     unsafe { libc_memmove(dst.cast(), src.cast(), len) as *mut u8 }
 }
 
+/// AVX2 body so size-class leaves inline into this never-inlined shim the same
+/// way glibc's AVX memmove IFUNC body owns its vector paths (no extra call).
 #[inline(never)]
+#[target_feature(enable = "avx2")]
 unsafe fn faststrings_memmove_abi(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     unsafe { optimized_memmove_unified(dst, src, len) }
 }

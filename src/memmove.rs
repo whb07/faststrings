@@ -8,8 +8,12 @@ use crate::memcpy::optimized_memcpy_unified;
 /// High-performance memmove with automatic overlap handling.
 ///
 /// Dispatch:
-/// - `n == 0` / same pointer: return immediately
-/// - `n <= 256`: [`optimized_memcpy_unified`] (load-all / store-all; overlap-safe)
+/// - `n == 0`: return immediately
+/// - `n < 32`: tuned scalar/SSE memcpy leaves
+/// - `32..=128`, exact `256`, and exact `257`: direct load-all / store-all
+///   leaves (overlap-safe)
+/// - Other `n <= 256`: [`optimized_memcpy_unified`] overlap-safe leaves
+/// - Same pointer above the load-all band: return immediately
 /// - Non-overlap: memcpy (including NT for huge copies)
 /// - Forward overlap `n > 256`: glibc-style head/tail + dest-aligned 128B loop
 /// - Backward overlap `n > 256`: glibc-style head/tail + end-aligned 128B loop
@@ -26,7 +30,35 @@ pub unsafe fn optimized_memmove_unified(dest: *mut u8, src: *const u8, n: usize)
         if n == 0 {
             return dest;
         }
+        if n == 64 {
+            return memmove_exact_64_avx2(dest, src);
+        }
+        if n < 32 {
+            return optimized_memcpy_unified(dest, src, n);
+        }
+        if n == 32 {
+            return memmove_exact_32_avx2(dest, src);
+        }
+        if n == 63 {
+            return memmove_33_63_avx2(dest, src, n);
+        }
+        if n <= 128 {
+            if n == 128 {
+                return memmove_exact_128_avx2(dest, src);
+            }
+            if n < 64 {
+                return memmove_33_63_avx2(dest, src, n);
+            }
+            return memmove_65_127_avx2(dest, src, n);
+        }
+        if n == 256 {
+            return memmove_exact_256_avx2(dest, src);
+        }
         return optimized_memcpy_unified(dest, src, n);
+    }
+
+    if n == 257 {
+        return memmove_exact_257_avx2(dest, src);
     }
 
     if core::ptr::eq(dest as *const u8, src) {
@@ -34,6 +66,152 @@ pub unsafe fn optimized_memmove_unified(dest: *mut u8, src: *const u8, n: usize)
     }
 
     memmove_large_avx2(dest, src, n)
+}
+
+/// Exact 32-byte leaf. Memcpy's generic 32–63B shape performs overlapping
+/// head/tail stores; at exactly one vector those stores are redundant.
+#[inline(always)]
+unsafe fn memmove_exact_32_avx2(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let value = _mm256_loadu_si256(src as *const __m256i);
+    _mm256_storeu_si256(dest as *mut __m256i, value);
+    dest
+}
+
+/// Overlap-safe 33–63B leaf using one vector from each end.
+#[inline(always)]
+unsafe fn memmove_33_63_avx2(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let head = _mm256_loadu_si256(src as *const __m256i);
+    let tail = _mm256_loadu_si256(src.add(n - 32) as *const __m256i);
+    _mm256_storeu_si256(dest as *mut __m256i, head);
+    _mm256_storeu_si256(dest.add(n - 32) as *mut __m256i, tail);
+    dest
+}
+
+/// Overlap-safe 65–127B leaf using two vectors from each end.
+#[inline(always)]
+unsafe fn memmove_65_127_avx2(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let h0 = _mm256_loadu_si256(src as *const __m256i);
+    let h1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+    let t0 = _mm256_loadu_si256(src.add(n - 64) as *const __m256i);
+    let t1 = _mm256_loadu_si256(src.add(n - 32) as *const __m256i);
+    _mm256_storeu_si256(dest as *mut __m256i, h0);
+    _mm256_storeu_si256(dest.add(32) as *mut __m256i, h1);
+    _mm256_storeu_si256(dest.add(n - 64) as *mut __m256i, t0);
+    _mm256_storeu_si256(dest.add(n - 32) as *mut __m256i, t1);
+    dest
+}
+
+/// Exact 128-byte load-all/store-all leaf.
+#[inline(always)]
+unsafe fn memmove_exact_128_avx2(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let v0 = _mm256_loadu_si256(src as *const __m256i);
+    let v1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+    let v2 = _mm256_loadu_si256(src.add(64) as *const __m256i);
+    let v3 = _mm256_loadu_si256(src.add(96) as *const __m256i);
+    _mm256_storeu_si256(dest as *mut __m256i, v0);
+    _mm256_storeu_si256(dest.add(32) as *mut __m256i, v1);
+    _mm256_storeu_si256(dest.add(64) as *mut __m256i, v2);
+    _mm256_storeu_si256(dest.add(96) as *mut __m256i, v3);
+    dest
+}
+
+/// Exact 64-byte load-all/store-all leaf. This is overlap-safe and avoids
+/// re-running memcpy's generic size ladder for a common cache-line move.
+#[inline(always)]
+unsafe fn memmove_exact_64_avx2(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let v0 = _mm256_loadu_si256(src as *const __m256i);
+    let v1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+    _mm256_storeu_si256(dest as *mut __m256i, v0);
+    _mm256_storeu_si256(dest.add(32) as *mut __m256i, v1);
+    dest
+}
+
+/// Exact 256-byte load-all/store-all leaf. Keeping all eight vectors live
+/// preserves memmove semantics for either overlap direction.
+#[inline(always)]
+unsafe fn memmove_exact_256_avx2(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let v0 = _mm256_loadu_si256(src as *const __m256i);
+    let v1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+    let v2 = _mm256_loadu_si256(src.add(64) as *const __m256i);
+    let v3 = _mm256_loadu_si256(src.add(96) as *const __m256i);
+    let v4 = _mm256_loadu_si256(src.add(128) as *const __m256i);
+    let v5 = _mm256_loadu_si256(src.add(160) as *const __m256i);
+    let v6 = _mm256_loadu_si256(src.add(192) as *const __m256i);
+    let v7 = _mm256_loadu_si256(src.add(224) as *const __m256i);
+    _mm256_storeu_si256(dest as *mut __m256i, v0);
+    _mm256_storeu_si256(dest.add(32) as *mut __m256i, v1);
+    _mm256_storeu_si256(dest.add(64) as *mut __m256i, v2);
+    _mm256_storeu_si256(dest.add(96) as *mut __m256i, v3);
+    _mm256_storeu_si256(dest.add(128) as *mut __m256i, v4);
+    _mm256_storeu_si256(dest.add(160) as *mut __m256i, v5);
+    _mm256_storeu_si256(dest.add(192) as *mut __m256i, v6);
+    _mm256_storeu_si256(dest.add(224) as *mut __m256i, v7);
+    dest
+}
+
+/// Exact 257-byte load-all/store-all leaf. Eight YMM registers plus one GPR
+/// fit without spills, avoiding the large overlap loop at this cliff edge.
+#[inline(always)]
+unsafe fn memmove_exact_257_avx2(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let v0 = _mm256_loadu_si256(src as *const __m256i);
+    let v1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+    let v2 = _mm256_loadu_si256(src.add(64) as *const __m256i);
+    let v3 = _mm256_loadu_si256(src.add(96) as *const __m256i);
+    let v4 = _mm256_loadu_si256(src.add(128) as *const __m256i);
+    let v5 = _mm256_loadu_si256(src.add(160) as *const __m256i);
+    let v6 = _mm256_loadu_si256(src.add(192) as *const __m256i);
+    let v7 = _mm256_loadu_si256(src.add(224) as *const __m256i);
+    let tail = src.add(256).read();
+    _mm256_storeu_si256(dest as *mut __m256i, v0);
+    _mm256_storeu_si256(dest.add(32) as *mut __m256i, v1);
+    _mm256_storeu_si256(dest.add(64) as *mut __m256i, v2);
+    _mm256_storeu_si256(dest.add(96) as *mut __m256i, v3);
+    _mm256_storeu_si256(dest.add(128) as *mut __m256i, v4);
+    _mm256_storeu_si256(dest.add(160) as *mut __m256i, v5);
+    _mm256_storeu_si256(dest.add(192) as *mut __m256i, v6);
+    _mm256_storeu_si256(dest.add(224) as *mut __m256i, v7);
+    dest.add(256).write(tail);
+    dest
+}
+
+/// Exact 512-byte non-overlap leaf. Reusing eight registers per half avoids
+/// the spills of a 16-register load-all implementation.
+#[inline(always)]
+unsafe fn memcpy_exact_512_avx2(dest: *mut u8, src: *const u8) -> *mut u8 {
+    let a0 = _mm256_loadu_si256(src as *const __m256i);
+    let a1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+    let a2 = _mm256_loadu_si256(src.add(64) as *const __m256i);
+    let a3 = _mm256_loadu_si256(src.add(96) as *const __m256i);
+    let a4 = _mm256_loadu_si256(src.add(128) as *const __m256i);
+    let a5 = _mm256_loadu_si256(src.add(160) as *const __m256i);
+    let a6 = _mm256_loadu_si256(src.add(192) as *const __m256i);
+    let a7 = _mm256_loadu_si256(src.add(224) as *const __m256i);
+    _mm256_storeu_si256(dest as *mut __m256i, a0);
+    _mm256_storeu_si256(dest.add(32) as *mut __m256i, a1);
+    _mm256_storeu_si256(dest.add(64) as *mut __m256i, a2);
+    _mm256_storeu_si256(dest.add(96) as *mut __m256i, a3);
+    _mm256_storeu_si256(dest.add(128) as *mut __m256i, a4);
+    _mm256_storeu_si256(dest.add(160) as *mut __m256i, a5);
+    _mm256_storeu_si256(dest.add(192) as *mut __m256i, a6);
+    _mm256_storeu_si256(dest.add(224) as *mut __m256i, a7);
+
+    let b0 = _mm256_loadu_si256(src.add(256) as *const __m256i);
+    let b1 = _mm256_loadu_si256(src.add(288) as *const __m256i);
+    let b2 = _mm256_loadu_si256(src.add(320) as *const __m256i);
+    let b3 = _mm256_loadu_si256(src.add(352) as *const __m256i);
+    let b4 = _mm256_loadu_si256(src.add(384) as *const __m256i);
+    let b5 = _mm256_loadu_si256(src.add(416) as *const __m256i);
+    let b6 = _mm256_loadu_si256(src.add(448) as *const __m256i);
+    let b7 = _mm256_loadu_si256(src.add(480) as *const __m256i);
+    _mm256_storeu_si256(dest.add(256) as *mut __m256i, b0);
+    _mm256_storeu_si256(dest.add(288) as *mut __m256i, b1);
+    _mm256_storeu_si256(dest.add(320) as *mut __m256i, b2);
+    _mm256_storeu_si256(dest.add(352) as *mut __m256i, b3);
+    _mm256_storeu_si256(dest.add(384) as *mut __m256i, b4);
+    _mm256_storeu_si256(dest.add(416) as *mut __m256i, b5);
+    _mm256_storeu_si256(dest.add(448) as *mut __m256i, b6);
+    _mm256_storeu_si256(dest.add(480) as *mut __m256i, b7);
+    dest
 }
 
 #[target_feature(enable = "avx2")]
@@ -44,6 +222,9 @@ unsafe fn memmove_large_avx2(dest: *mut u8, src: *const u8, n: usize) -> *mut u8
     if d < s {
         let delta = s - d;
         if delta >= n {
+            if n == 512 {
+                return memcpy_exact_512_avx2(dest, src);
+            }
             return optimized_memcpy_unified(dest, src, n);
         }
         memmove_forward_avx2(dest, src, n);
@@ -52,6 +233,9 @@ unsafe fn memmove_large_avx2(dest: *mut u8, src: *const u8, n: usize) -> *mut u8
 
     let delta = d - s;
     if delta >= n {
+        if n == 512 {
+            return memcpy_exact_512_avx2(dest, src);
+        }
         return optimized_memcpy_unified(dest, src, n);
     }
     memmove_backward_avx2(dest, src, n);

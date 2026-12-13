@@ -23,10 +23,27 @@ use crate::str::strlen;
 /// ```
 pub struct Tokenizer<'a> {
     data: &'a [u8],
-    delimiters: &'a [u8],
+    delims: ByteSet,
     position: usize,
-    str_len: usize,
-    delim_len: usize,
+}
+
+/// 256-bit byte membership table.
+#[derive(Clone, Copy)]
+struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    fn new(set: &[u8]) -> Self {
+        let mut bits = [0u64; 4];
+        for &b in set {
+            bits[(b >> 6) as usize] |= 1 << (b & 63);
+        }
+        ByteSet(bits)
+    }
+
+    #[inline(always)]
+    fn has(&self, b: u8) -> bool {
+        self.0[(b >> 6) as usize] & (1 << (b & 63)) != 0
+    }
 }
 
 impl<'a> Tokenizer<'a> {
@@ -34,33 +51,20 @@ impl<'a> Tokenizer<'a> {
     ///
     /// Both `data` and `delimiters` are treated as null-terminated strings.
     pub fn new(data: &'a [u8], delimiters: &'a [u8]) -> Self {
-        let str_len = strlen(data);
-        let delim_len = strlen(delimiters);
-
-        Self {
-            data,
-            delimiters,
-            position: 0,
-            str_len,
-            delim_len,
-        }
+        Self::from_slice(&data[..strlen(data)], &delimiters[..strlen(delimiters)])
     }
 
     /// Create a tokenizer from a byte slice (not null-terminated)
     pub fn from_slice(data: &'a [u8], delimiters: &'a [u8]) -> Self {
         Self {
             data,
-            delimiters,
+            delims: ByteSet::new(delimiters),
             position: 0,
-            str_len: data.len(),
-            delim_len: delimiters.len(),
         }
     }
 
-    /// Check if a byte is a delimiter
     fn is_delimiter(&self, c: u8) -> bool {
-        let delim = &self.delimiters[..self.delim_len.min(self.delimiters.len())];
-        delim.contains(&c)
+        self.delims.has(c)
     }
 }
 
@@ -68,7 +72,7 @@ impl<'a> Iterator for Tokenizer<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        let data = &self.data[..self.str_len.min(self.data.len())];
+        let data = self.data;
 
         // Skip leading delimiters
         while self.position < data.len() && self.is_delimiter(data[self.position]) {
@@ -111,44 +115,29 @@ impl<'a> Iterator for Tokenizer<'a> {
 /// ```
 pub struct Splitter<'a> {
     data: &'a [u8],
-    delimiters: &'a [u8],
+    delims: ByteSet,
     position: usize,
-    str_len: usize,
-    delim_len: usize,
     done: bool,
 }
 
 impl<'a> Splitter<'a> {
     /// Create a new splitter
     pub fn new(data: &'a [u8], delimiters: &'a [u8]) -> Self {
-        let str_len = strlen(data);
-        let delim_len = strlen(delimiters);
-
-        Self {
-            data,
-            delimiters,
-            position: 0,
-            str_len,
-            delim_len,
-            done: false,
-        }
+        Self::from_slice(&data[..strlen(data)], &delimiters[..strlen(delimiters)])
     }
 
     /// Create a splitter from a byte slice (not null-terminated)
     pub fn from_slice(data: &'a [u8], delimiters: &'a [u8]) -> Self {
         Self {
             data,
-            delimiters,
+            delims: ByteSet::new(delimiters),
             position: 0,
-            str_len: data.len(),
-            delim_len: delimiters.len(),
             done: false,
         }
     }
 
     fn is_delimiter(&self, c: u8) -> bool {
-        let delim = &self.delimiters[..self.delim_len.min(self.delimiters.len())];
-        delim.contains(&c)
+        self.delims.has(c)
     }
 }
 
@@ -160,7 +149,7 @@ impl<'a> Iterator for Splitter<'a> {
             return None;
         }
 
-        let data = &self.data[..self.str_len.min(self.data.len())];
+        let data = self.data;
 
         if self.position > data.len() {
             self.done = true;

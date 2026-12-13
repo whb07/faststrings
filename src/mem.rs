@@ -1,232 +1,193 @@
-//! Memory manipulation functions
+//! Memory functions (`<string.h>` `mem*`, BSD `bzero`/`bcmp`) on slices.
 //!
-//! Safe Rust implementations of memory functions operating on byte slices.
+//! Copies run on the crate's own kernels; nothing here lowers to a call into
+//! the system C library.
 
-/// Copy bytes from source to destination (non-overlapping)
-///
-/// Copies bytes from `src` to `dest`. Returns the number of bytes copied,
-/// which is `min(dest.len(), src.len())`.
-///
-/// Note: For overlapping regions, the behavior matches memcpy (undefined in C),
-/// but in safe Rust this is well-defined. Use `memmove` for explicit overlap handling.
-///
-/// # Examples
-/// ```
-/// use faststrings::mem::memcpy;
-/// let mut dest = [0u8; 5];
-/// let src = b"hello";
-/// assert_eq!(memcpy(&mut dest, src), 5);
-/// assert_eq!(&dest, b"hello");
-/// ```
-pub fn memcpy(dest: &mut [u8], src: &[u8]) -> usize {
-    let n = dest.len().min(src.len());
-    dest[..n].copy_from_slice(&src[..n]);
-    n
-}
+use crate::arch::simd_api;
+use crate::vector::Vector;
+use crate::{find, raw, scan};
 
-/// Copy bytes from source to destination (overlapping safe)
+/// C `memmove` on slices: copies `min(dest.len(), src.len())` bytes.
 ///
-/// Copies bytes from `src` to `dest`, correctly handling overlapping regions.
-/// Returns the number of bytes copied.
-///
-/// In safe Rust with slices, we cannot have overlapping mutable and immutable
-/// references, so this behaves identically to `memcpy`.
+/// Borrowing rules make overlapping `&mut`/`&` slices impossible, so this is
+/// [`memcpy`]; use [`raw::memmove`] for overlapping regions.
+#[inline]
 pub fn memmove(dest: &mut [u8], src: &[u8]) -> usize {
-    let n = dest.len().min(src.len());
-    dest[..n].copy_from_slice(&src[..n]);
-    n
+    memcpy(dest, src)
 }
 
-/// Fill a byte slice with a constant value
-///
-/// Sets all bytes in `dest` to the value `c`. Returns the number of bytes set.
-///
-/// # Examples
-/// ```
-/// use faststrings::mem::memset;
-/// let mut buf = [0u8; 5];
-/// memset(&mut buf, b'x');
-/// assert_eq!(&buf, b"xxxxx");
-/// ```
-pub fn memset(dest: &mut [u8], c: u8) -> usize {
-    dest.fill(c);
+simd_api! {
+    /// C `memcpy`: copies `min(dest.len(), src.len())` bytes; returns the
+    /// count.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::mem::memcpy;
+    /// let mut dest = [0u8; 5];
+    /// assert_eq!(memcpy(&mut dest, b"hello"), 5);
+    /// assert_eq!(&dest, b"hello");
+    /// ```
+    pub fn memcpy(dest: &mut [u8], src: &[u8]) -> usize = memcpy_g;
+    /// C `memset`: sets every byte of `dest` to `c`; returns `dest.len()`.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::mem::memset;
+    /// let mut buf = [0u8; 5];
+    /// memset(&mut buf, b'x');
+    /// assert_eq!(&buf, b"xxxxx");
+    /// ```
+    pub fn memset(dest: &mut [u8], c: u8) -> usize = memset_g;
+    /// C `memcmp` over the common prefix; when that is equal, the shorter
+    /// slice orders first.
+    ///
+    /// Returns the difference of the first differing bytes (as `u8`), or
+    /// `-1`, `0`, `1` by length.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::mem::memcmp;
+    /// assert!(memcmp(b"abc", b"abd") < 0);
+    /// assert_eq!(memcmp(b"abc", b"abc"), 0);
+    /// assert!(memcmp(b"abd", b"abc") > 0);
+    /// ```
+    pub fn memcmp(s1: &[u8], s2: &[u8]) -> i32 = memcmp_g;
+    /// C `memcmp` over exactly `min(n, s1.len(), s2.len())` bytes.
+    pub fn memcmp_n(s1: &[u8], s2: &[u8], n: usize) -> i32 = memcmp_n_g;
+    /// C `memchr`: index of the first `c` in `s`.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::mem::memchr;
+    /// assert_eq!(memchr(b"hello", b'l'), Some(2));
+    /// assert_eq!(memchr(b"hello", b'x'), None);
+    /// ```
+    pub fn memchr(s: &[u8], c: u8) -> Option<usize> = memchr_g;
+    /// GNU `memrchr`: index of the last `c` in `s`.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::mem::memrchr;
+    /// assert_eq!(memrchr(b"hello", b'l'), Some(3));
+    /// ```
+    pub fn memrchr(s: &[u8], c: u8) -> Option<usize> = memrchr_g;
+    /// C `memccpy`: copies bytes up to and including the first `c`, at most
+    /// `min(dest.len(), src.len())` bytes. Returns the index just past the
+    /// copied `c`, or `None` if `c` was not found (everything was copied).
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::mem::memccpy;
+    /// let mut dest = [0u8; 10];
+    /// assert_eq!(memccpy(&mut dest, b"hello world", b' '), Some(6));
+    /// assert_eq!(&dest[..6], b"hello ");
+    /// ```
+    pub fn memccpy(dest: &mut [u8], src: &[u8], c: u8) -> Option<usize> = memccpy_g;
+    /// GNU `memmem`: index of the first occurrence of `needle` in
+    /// `haystack` (`Some(0)` for an empty needle). Linear time in the worst
+    /// case.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::mem::memmem;
+    /// assert_eq!(memmem(b"hello world", b"wor"), Some(6));
+    /// assert_eq!(memmem(b"hello world", b"xyz"), None);
+    /// assert_eq!(memmem(b"hello", b""), Some(0));
+    /// ```
+    pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> = memmem_g;
+}
+
+#[inline(always)]
+fn memcpy_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
+    copy_g::<V>(dest, src, usize::MAX)
+}
+
+#[inline(always)]
+fn memset_g<V: Vector>(dest: &mut [u8], c: u8) -> usize {
+    fill_g::<V>(dest, c);
     dest.len()
 }
 
-/// Compare two byte slices
-///
-/// Compares byte slices lexicographically.
-///
-/// Returns:
-/// - < 0 if s1 < s2
-/// - 0 if s1 == s2
-/// - > 0 if s1 > s2
-///
-/// Comparison is performed up to `min(s1.len(), s2.len())` bytes.
-/// If all compared bytes are equal but lengths differ, the shorter one is "less".
-///
-/// # Examples
-/// ```
-/// use faststrings::mem::memcmp;
-/// assert!(memcmp(b"abc", b"abd") < 0);
-/// assert!(memcmp(b"abc", b"abc") == 0);
-/// assert!(memcmp(b"abd", b"abc") > 0);
-/// ```
-pub fn memcmp(s1: &[u8], s2: &[u8]) -> i32 {
+#[inline(always)]
+fn memcmp_g<V: Vector>(s1: &[u8], s2: &[u8]) -> i32 {
     let n = s1.len().min(s2.len());
-
-    let cmp = unsafe { crate::memcmp::optimized_memcmp_unified(s1.as_ptr(), s2.as_ptr(), n) };
+    // SAFETY: both slices hold at least `n` bytes.
+    let cmp = unsafe { raw::memcmp_g::<V>(s1.as_ptr(), s2.as_ptr(), n) };
     if cmp != 0 {
-        return cmp;
-    }
-
-    // If all bytes equal, compare by length
-    match s1.len().cmp(&s2.len()) {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
+        cmp
+    } else {
+        s1.len().cmp(&s2.len()) as i32
     }
 }
 
-/// Compare exactly n bytes of two slices
-///
-/// Like memcmp, but only compares up to `n` bytes, regardless of slice lengths.
-/// If either slice is shorter than `n`, comparison stops at the shorter length.
-pub fn memcmp_n(s1: &[u8], s2: &[u8], n: usize) -> i32 {
-    let len = s1.len().min(s2.len()).min(n);
-    unsafe { crate::memcmp::optimized_memcmp_unified(s1.as_ptr(), s2.as_ptr(), len) }
+#[inline(always)]
+fn memcmp_n_g<V: Vector>(s1: &[u8], s2: &[u8], n: usize) -> i32 {
+    let n = s1.len().min(s2.len()).min(n);
+    // SAFETY: both slices hold at least `n` bytes.
+    unsafe { raw::memcmp_g::<V>(s1.as_ptr(), s2.as_ptr(), n) }
 }
 
-/// Scan a byte slice for a character
-///
-/// Returns the index of the first occurrence of `c` in `s`, or `None` if not found.
-///
-/// # Examples
-/// ```
-/// use faststrings::mem::memchr;
-/// assert_eq!(memchr(b"hello", b'l'), Some(2));
-/// assert_eq!(memchr(b"hello", b'x'), None);
-/// ```
-pub fn memchr(s: &[u8], c: u8) -> Option<usize> {
-    unsafe { crate::memchr::optimized_memchr_unified(s.as_ptr(), s.len(), c) }
+/// `memchr` body.
+#[inline(always)]
+pub(crate) fn memchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
+    // SAFETY: the slice is readable for its length.
+    unsafe { scan::first::<V, _>(scan::Eq { p: s.as_ptr(), c }, s.len()) }
 }
 
-/// Scan a byte slice backward for a character
-///
-/// Returns the index of the last occurrence of `c` in `s`, or `None` if not found.
-///
-/// # Examples
-/// ```
-/// use faststrings::mem::memrchr;
-/// assert_eq!(memrchr(b"hello", b'l'), Some(3));
-/// assert_eq!(memrchr(b"hello", b'x'), None);
-/// ```
-pub fn memrchr(s: &[u8], c: u8) -> Option<usize> {
-    unsafe { crate::memchr::optimized_memrchr_unified(s.as_ptr(), s.len(), c) }
+#[inline(always)]
+fn memrchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
+    // SAFETY: the slice is readable for its length.
+    unsafe { scan::last::<V, _>(scan::Eq { p: s.as_ptr(), c }, s.len()) }
 }
 
-/// Copy bytes until a character is found
-///
-/// Copies bytes from `src` to `dest` until the character `c` is found or
-/// all bytes are copied. Returns `Some(index + 1)` if `c` was found (pointing
-/// past the copied `c`), or `None` if not found.
-///
-/// # Examples
-/// ```
-/// use faststrings::mem::memccpy;
-/// let mut dest = [0u8; 10];
-/// let src = b"hello world";
-/// assert_eq!(memccpy(&mut dest, src, b' '), Some(6)); // copied "hello "
-/// ```
-pub fn memccpy(dest: &mut [u8], src: &[u8], c: u8) -> Option<usize> {
+/// Copies `min(dest.len(), src.len(), n)` bytes with the `V`-width kernel.
+#[inline(always)]
+pub(crate) fn copy_g<V: Vector>(dest: &mut [u8], src: &[u8], n: usize) -> usize {
+    let n = dest.len().min(src.len()).min(n);
+    // SAFETY: both slices hold at least `n` bytes and cannot alias.
+    unsafe { V::copy(dest.as_mut_ptr(), src.as_ptr(), n) };
+    n
+}
+
+/// Fills `dest` with `c` using the `V`-width kernel.
+#[inline(always)]
+pub(crate) fn fill_g<V: Vector>(dest: &mut [u8], c: u8) {
+    // SAFETY: the slice is writable for its length.
+    unsafe { V::fill(dest.as_mut_ptr(), c, dest.len()) };
+}
+
+#[inline(always)]
+fn memccpy_g<V: Vector>(dest: &mut [u8], src: &[u8], c: u8) -> Option<usize> {
     let n = dest.len().min(src.len());
-    if n == 0 {
-        return None;
-    }
-
-    let stop = memchr(&src[..n], c);
-    let copy_len = stop.map_or(n, |idx| idx + 1);
-
-    // SAFETY: Both pointers come from valid slices and `copy_len <= n <= len`.
-    unsafe {
-        crate::memcpy::optimized_memcpy_unified(dest.as_mut_ptr(), src.as_ptr(), copy_len);
-    }
-
-    stop.map(|idx| idx + 1)
+    let stop = memchr_g::<V>(&src[..n], c).map(|i| i + 1);
+    copy_g::<V>(dest, src, stop.unwrap_or(n));
+    stop
 }
 
-/// Find a substring in a byte slice
-///
-/// Returns the starting index of the first occurrence of `needle` in `haystack`,
-/// or `None` if not found.
-///
-/// # Examples
-/// ```
-/// use faststrings::mem::memmem;
-/// assert_eq!(memmem(b"hello world", b"wor"), Some(6));
-/// assert_eq!(memmem(b"hello world", b"xyz"), None);
-/// assert_eq!(memmem(b"hello", b""), Some(0)); // empty needle
-/// ```
-pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-
-    if needle.len() > haystack.len() {
-        return None;
-    }
-
-    if needle.len() == 1 {
-        return memchr(haystack, needle[0]);
-    }
-
-    let needle_len = needle.len();
-    let first = needle[0];
-    let last = needle[needle_len - 1];
-    let max_start = haystack.len() - needle_len;
-    let mut search_start = 0usize;
-
-    while search_start <= max_start {
-        let rel = match memchr(&haystack[search_start..max_start + 1], first) {
-            Some(pos) => pos,
-            None => return None,
-        };
-        let idx = search_start + rel;
-
-        if haystack[idx + needle_len - 1] == last
-            && memcmp_n(&haystack[idx..idx + needle_len], needle, needle_len) == 0
-        {
-            return Some(idx);
-        }
-
-        search_start = idx + 1;
-    }
-
-    None
+#[inline(always)]
+fn memmem_g<V: Vector>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    find::memmem::<V>(haystack, needle)
 }
 
-/// Set memory to zero (secure-ish in safe Rust)
-///
-/// Zeros out the byte slice. In safe Rust, we cannot guarantee this won't
-/// be optimized away, but the optimizer is less aggressive with slice operations.
-///
-/// For truly secure zeroing, the unsafe FFI layer can use `write_volatile`.
+/// C23/BSD `explicit_bzero`: zeroes `s` in a way the optimizer cannot
+/// remove, even when `s` is never read again.
+#[inline]
 pub fn explicit_bzero(s: &mut [u8]) {
-    s.fill(0);
-    // In safe Rust, we can't use write_volatile or compiler_fence
-    // The FFI layer will need to handle secure zeroing
+    memset(s, 0);
+    // The empty asm takes the pointer and may read memory, so the stores
+    // above are observable and cannot be eliminated as dead.
+    // SAFETY: the asm block does nothing.
+    unsafe { core::arch::asm!("/* {0} */", in(reg) s.as_ptr(), options(nostack, preserves_flags)) };
 }
 
-/// Zero bytes (BSD)
-///
-/// Writes zeroed bytes to the slice. Equivalent to `memset(s, 0)`.
+/// BSD `bzero`: zeroes `s`.
+#[inline]
 pub fn bzero(s: &mut [u8]) {
-    s.fill(0);
+    memset(s, 0);
 }
 
-/// Compare bytes (BSD)
-///
-/// Compares two byte slices. Equivalent to `memcmp`.
+/// BSD `bcmp`: 0 when the slices are equal, nonzero otherwise.
+#[inline]
 pub fn bcmp(s1: &[u8], s2: &[u8]) -> i32 {
     memcmp(s1, s2)
 }
@@ -234,57 +195,77 @@ pub fn bcmp(s1: &[u8], s2: &[u8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     #[test]
-    fn test_memcpy_memmove() {
+    fn copies_set_compare() {
         let mut dest = [0u8; 5];
-        let src = *b"hello";
-        assert_eq!(memcpy(&mut dest, &src), 5);
-        assert_eq!(dest, src);
-
-        let mut dest2 = [0u8; 3];
-        assert_eq!(memmove(&mut dest2, &src), 3);
-        assert_eq!(&dest2, b"hel");
-    }
-
-    #[test]
-    fn test_memcmp_variants() {
+        assert_eq!(memcpy(&mut dest, b"hello"), 5);
+        assert_eq!(&dest, b"hello");
+        let mut short = [0u8; 3];
+        assert_eq!(memmove(&mut short, b"hello"), 3);
+        assert_eq!(&short, b"hel");
         assert_eq!(memcmp(b"abc", b"abc"), 0);
         assert!(memcmp(b"abc", b"abd") < 0);
-        assert!(memcmp(b"abe", b"abd") > 0);
+        assert!(memcmp(b"ab", b"abc") < 0);
+        assert_eq!(memcmp(b"\xff", b"\x01"), 0xfe);
         assert_eq!(memcmp_n(b"abc", b"abd", 2), 0);
     }
 
     #[test]
-    fn test_memchr_memrchr() {
-        assert_eq!(memchr(b"hello", b'l'), Some(2));
-        assert_eq!(memrchr(b"hello", b'l'), Some(3));
-        assert_eq!(memchr(b"hello", b'x'), None);
+    fn memchr_memrchr_every_position_and_alignment() {
+        // Regression: the aligned long-scan path once skipped bytes between
+        // the unaligned head vectors and the first aligned block.
+        let mut buf = std::vec![b'.'; 1300];
+        for n in [
+            0usize, 1, 3, 15, 31, 33, 64, 127, 129, 511, 512, 513, 700, 1100,
+        ] {
+            for off in [0usize, 1, 7, 16, 31, 33, 48, 63] {
+                let probe: std::vec::Vec<usize> =
+                    (0..n).filter(|&p| p < 140 || p + 140 > n).collect();
+                for &p in &probe {
+                    buf[off + p] = b'#';
+                    let s = &buf[off..off + n];
+                    assert_eq!(memchr(s, b'#'), Some(p), "memchr n={n} off={off} p={p}");
+                    assert_eq!(memrchr(s, b'#'), Some(p), "memrchr n={n} off={off} p={p}");
+                    buf[off + p] = b'.';
+                }
+                assert_eq!(memchr(&buf[off..off + n], b'#'), None);
+            }
+        }
     }
 
     #[test]
-    fn test_memccpy_memmem() {
+    fn memccpy_and_memmem() {
         let mut dest = [0u8; 10];
         assert_eq!(memccpy(&mut dest, b"hello world", b' '), Some(6));
         assert_eq!(&dest[..6], b"hello ");
-
+        assert_eq!(memccpy(&mut dest, b"abc", b'z'), None);
         assert_eq!(memmem(b"hello world", b"wor"), Some(6));
-        assert_eq!(memmem(b"hello world", b"xyz"), None);
         assert_eq!(memmem(b"hello", b""), Some(0));
+        assert_eq!(memmem(b"ab", b"abc"), None);
     }
 
     #[test]
-    fn test_bzero_and_bcmp() {
+    fn memmem_adversarial_stays_linear_and_correct() {
+        // First and last needle bytes match everywhere; mismatch mid-needle.
+        let hay = std::vec![b'a'; 1 << 16];
+        let mut needle = std::vec![b'a'; 2048];
+        needle[1024] = b'b';
+        assert_eq!(memmem(&hay, &needle), None);
+        let mut hay2 = hay.clone();
+        hay2[40_000..40_000 + 2048].copy_from_slice(&needle);
+        assert_eq!(memmem(&hay2, &needle), Some(40_000));
+    }
+
+    #[test]
+    fn zeroing() {
+        let mut buf: Vec<u8> = (1..=200).collect();
+        explicit_bzero(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
         let mut buf = [1u8, 2, 3];
         bzero(&mut buf);
-        assert_eq!(buf, [0u8; 3]);
+        assert_eq!(buf, [0; 3]);
         assert_eq!(bcmp(b"abc", b"abc"), 0);
-    }
-
-    #[test]
-    fn test_explicit_bzero() {
-        let mut buf = [5u8, 6, 7];
-        explicit_bzero(&mut buf);
-        assert_eq!(buf, [0u8; 3]);
     }
 }

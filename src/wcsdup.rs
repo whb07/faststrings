@@ -1,16 +1,24 @@
-//! `wcsdup` implementation.
+//! POSIX `wcsdup` (requires the `alloc` feature).
+
+use alloc::vec::Vec;
 
 use crate::types::wchar_t;
-use crate::wide::wcslen;
 
-/// Duplicate a wide C-style string into an owned buffer.
-///
-/// The returned vector is always nul-terminated.
+/// POSIX `wcsdup`: an owned, 0-terminated copy of the wide string in `src`.
+#[inline]
 pub fn wcsdup(src: &[wchar_t]) -> Vec<wchar_t> {
-    let src_len = wcslen(src).min(src.len());
-    let mut out = Vec::with_capacity(src_len + 1);
-    out.extend_from_slice(&src[..src_len]);
-    out.push(0);
+    let len = crate::wide::wcslen(src);
+    let mut out = Vec::<wchar_t>::with_capacity(len + 1);
+    // SAFETY: capacity is len + 1; every element is written before set_len.
+    unsafe {
+        crate::raw::memcpy(
+            out.as_mut_ptr().cast(),
+            src.as_ptr().cast(),
+            len * crate::wmem::U,
+        );
+        out.as_mut_ptr().add(len).write(0);
+        out.set_len(len + 1);
+    }
     out
 }
 
@@ -20,14 +28,12 @@ mod tests {
     use crate::types::wchar_t;
 
     #[test]
-    fn test_wcsdup_basic() {
-        let src = [b'a' as wchar_t, b'b' as wchar_t, 0];
-        assert_eq!(wcsdup(&src), src);
-    }
-
-    #[test]
-    fn test_wcsdup_adds_terminator_when_missing() {
+    fn terminates() {
         let src = [b'a' as wchar_t, b'b' as wchar_t];
-        assert_eq!(wcsdup(&src), vec![b'a' as wchar_t, b'b' as wchar_t, 0]);
+        assert_eq!(wcsdup(&src), std::vec![b'a' as wchar_t, b'b' as wchar_t, 0]);
+        assert_eq!(
+            wcsdup(&[b'a' as wchar_t, 0, 5]),
+            std::vec![b'a' as wchar_t, 0]
+        );
     }
 }

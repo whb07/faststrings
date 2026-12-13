@@ -1,20 +1,13 @@
-//! `bcopy` implementation.
+//! BSD `bcopy`.
 
-/// Copy bytes from `src` to `dest`, allowing overlap.
+/// BSD `bcopy` (note the C argument order: source first). Copies
+/// `min(src.len(), dest.len())` bytes and returns the count.
 ///
-/// Returns the number of bytes copied.
+/// Overlapping `&`/`&mut` slices cannot exist in safe Rust; use
+/// [`crate::raw::memmove`] for overlapping regions.
+#[inline]
 pub fn bcopy(src: &[u8], dest: &mut [u8]) -> usize {
-    let n = src.len().min(dest.len());
-    if n == 0 {
-        return 0;
-    }
-
-    // SAFETY: Pointers are derived from valid slices with at least `n` bytes.
-    // Optimized memmove handles overlap semantics required by bcopy.
-    unsafe {
-        crate::memmove::optimized_memmove_unified(dest.as_mut_ptr(), src.as_ptr(), n);
-    }
-    n
+    crate::mem::memcpy(dest, src)
 }
 
 #[cfg(test)]
@@ -22,24 +15,27 @@ mod tests {
     use super::bcopy;
 
     #[test]
-    fn test_bcopy_basic() {
-        let src = *b"hello";
+    fn copies() {
         let mut dst = [0u8; 5];
-        let n = bcopy(&src, &mut dst);
-        assert_eq!(n, 5);
+        assert_eq!(bcopy(b"hello", &mut dst), 5);
         assert_eq!(&dst, b"hello");
     }
 
     #[test]
-    fn test_bcopy_overlap() {
-        let mut buf = *b"abcdef";
-        // src = "abcd", dest starts at index 2
-        let (src, dst) = unsafe {
-            let src = core::slice::from_raw_parts(buf.as_ptr(), 4);
-            let dst = core::slice::from_raw_parts_mut(buf.as_mut_ptr().add(2), 4);
-            (src, dst)
-        };
-        bcopy(src, dst);
-        assert_eq!(&buf, b"ababcd");
+    fn raw_memmove_handles_overlap() {
+        for (src, dst, n) in [
+            (0usize, 2usize, 4usize),
+            (2, 0, 4),
+            (0, 1, 300),
+            (1, 0, 300),
+            (0, 33, 5000),
+        ] {
+            let mut buf: std::vec::Vec<u8> = (0..6000).map(|i| (i % 251) as u8).collect();
+            let mut want = buf.clone();
+            want.copy_within(src..src + n, dst);
+            // SAFETY: both ranges lie inside `buf`.
+            unsafe { crate::raw::memmove(buf.as_mut_ptr().add(dst), buf.as_ptr().add(src), n) };
+            assert_eq!(buf, want, "src={src} dst={dst} n={n}");
+        }
     }
 }

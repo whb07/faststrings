@@ -1,25 +1,11 @@
-//! `strxfrm` implementation.
+//! C `strxfrm`.
 
-use crate::str::strlen;
-
-/// Transform a string for collation and return required transformed length.
-///
-/// In the C/POSIX locale this is equivalent to byte-preserving copy semantics.
-/// The returned value is the length of transformed `src` excluding trailing nul.
+/// C `strxfrm` in the C/POSIX locale (the identity transform). Copies the
+/// string if it fits in `dest` with its NUL, and returns its length; when
+/// the result is `>= dest.len()`, the contents of `dest` are unspecified.
+#[inline]
 pub fn strxfrm(dest: &mut [u8], src: &[u8]) -> usize {
-    let src_len = strlen(src).min(src.len());
-
-    if dest.is_empty() {
-        return src_len;
-    }
-
-    let copy_len = src_len.min(dest.len().saturating_sub(1));
-    if copy_len > 0 {
-        dest[..copy_len].copy_from_slice(&src[..copy_len]);
-    }
-    dest[copy_len] = 0;
-
-    src_len
+    crate::str::strlcpy(dest, src)
 }
 
 #[cfg(test)]
@@ -27,18 +13,11 @@ mod tests {
     use super::strxfrm;
 
     #[test]
-    fn test_strxfrm_copy_and_len() {
+    fn copy_and_length() {
         let mut dest = [0u8; 8];
-        let n = strxfrm(&mut dest, b"abc\0");
-        assert_eq!(n, 3);
+        assert_eq!(strxfrm(&mut dest, b"abc\0"), 3);
         assert_eq!(&dest[..4], b"abc\0");
-    }
-
-    #[test]
-    fn test_strxfrm_truncation_reports_full_len() {
         let mut dest = [0u8; 3];
-        let n = strxfrm(&mut dest, b"hello\0");
-        assert_eq!(n, 5);
-        assert_eq!(&dest, b"he\0");
+        assert_eq!(strxfrm(&mut dest, b"hello\0"), 5);
     }
 }

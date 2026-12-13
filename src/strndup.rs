@@ -1,15 +1,19 @@
-//! `strndup` implementation.
+//! POSIX `strndup` (requires the `alloc` feature).
 
-use crate::str::strnlen;
+use alloc::vec::Vec;
 
-/// Duplicate at most `n` bytes of a C-style string into an owned buffer.
-///
-/// The returned vector is always nul-terminated.
+/// POSIX `strndup`: an owned, NUL-terminated copy of at most `n` bytes of
+/// the string in `src`.
+#[inline]
 pub fn strndup(src: &[u8], n: usize) -> Vec<u8> {
-    let copy_len = strnlen(src, n).min(src.len()).min(n);
-    let mut out = Vec::with_capacity(copy_len + 1);
-    out.extend_from_slice(&src[..copy_len]);
-    out.push(0);
+    let len = crate::str::strnlen(src, n);
+    let mut out = Vec::with_capacity(len + 1);
+    // SAFETY: capacity is len + 1; every byte is written before set_len.
+    unsafe {
+        crate::raw::memcpy(out.as_mut_ptr(), src.as_ptr(), len);
+        out.as_mut_ptr().add(len).write(0);
+        out.set_len(len + 1);
+    }
     out
 }
 
@@ -18,12 +22,8 @@ mod tests {
     use super::strndup;
 
     #[test]
-    fn test_strndup_stops_at_nul() {
+    fn bounded() {
         assert_eq!(strndup(b"ab\0cd", 5), b"ab\0");
-    }
-
-    #[test]
-    fn test_strndup_respects_limit() {
         assert_eq!(strndup(b"abcdef\0", 3), b"abc\0");
     }
 }

@@ -1,619 +1,486 @@
-//! String manipulation functions
+//! C string functions (`<string.h>` `str*`, BSD `strl*`) on byte slices.
 //!
-//! Safe Rust implementations of C string functions. These operate on byte slices
-//! and treat 0 (null byte) as the string terminator.
+//! A string is the bytes of the slice before its first NUL, or the whole
+//! slice when there is none; positions past the end of a slice read as NUL.
 
-use crate::memchr::optimized_memchr_unified;
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::*;
-
-#[inline(always)]
-fn has_zero_byte(word: usize) -> bool {
-    let ones = usize::MAX / 0xFF;
-    let highs = ones << 7;
-    ((word.wrapping_sub(ones)) & !word & highs) != 0
-}
+use crate::arch::simd_api;
+use crate::mem::{copy_g, fill_g};
+use crate::memcpy::copy_tiny;
+use crate::scan::{Nul, StrMismatch, first};
+use crate::vector::{Vector, mask_from};
 
 #[inline(always)]
-unsafe fn strlen_scan_scalar(mut ptr: *const u8, mut len: usize) -> usize {
-    let mut scanned = 0usize;
-
-    while len > 0 && ((ptr as usize) & (core::mem::size_of::<usize>() - 1)) != 0 {
-        if *ptr == 0 {
-            return scanned;
-        }
-        ptr = ptr.add(1);
-        len -= 1;
-        scanned += 1;
-    }
-
-    while len >= core::mem::size_of::<usize>() {
-        let word = core::ptr::read_unaligned(ptr as *const usize);
-        if has_zero_byte(word) {
-            let mut i = 0usize;
-            while i < core::mem::size_of::<usize>() {
-                if *ptr.add(i) == 0 {
-                    return scanned + i;
-                }
-                i += 1;
-            }
-        }
-
-        ptr = ptr.add(core::mem::size_of::<usize>());
-        len -= core::mem::size_of::<usize>();
-        scanned += core::mem::size_of::<usize>();
-    }
-
-    let mut i = 0usize;
-    while i < len {
-        if *ptr.add(i) == 0 {
-            return scanned + i;
-        }
-        i += 1;
-    }
-
-    scanned + len
+fn at(s: &[u8], i: usize) -> u8 {
+    s.get(i).copied().unwrap_or(0)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn strlen_scan_avx2(ptr: *const u8, len: usize) -> usize {
-    if len < 32 {
-        return strlen_scan_scalar(ptr, len);
-    }
-
-    let zero = _mm256_setzero_si256();
-    let mut i = 0usize;
-
-    while i + 128 <= len {
-        let p0 = ptr.add(i);
-        let p1 = ptr.add(i + 32);
-        let p2 = ptr.add(i + 64);
-        let p3 = ptr.add(i + 96);
-
-        let e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p0 as *const __m256i), zero);
-        let e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p1 as *const __m256i), zero);
-        let e2 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p2 as *const __m256i), zero);
-        let e3 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p3 as *const __m256i), zero);
-        let any = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
-        if _mm256_testz_si256(any, any) == 1 {
-            i += 128;
-            continue;
-        }
-
-        let m0 = _mm256_movemask_epi8(e0);
-        if m0 != 0 {
-            return i + (m0 as u32).trailing_zeros() as usize;
-        }
-
-        let m1 = _mm256_movemask_epi8(e1);
-        if m1 != 0 {
-            return i + 32 + (m1 as u32).trailing_zeros() as usize;
-        }
-
-        let m2 = _mm256_movemask_epi8(e2);
-        if m2 != 0 {
-            return i + 64 + (m2 as u32).trailing_zeros() as usize;
-        }
-
-        let m3 = _mm256_movemask_epi8(e3);
-        if m3 != 0 {
-            return i + 96 + (m3 as u32).trailing_zeros() as usize;
-        }
-    }
-
-    while i + 32 <= len {
-        let e = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i) as *const __m256i), zero);
-        if _mm256_testz_si256(e, e) == 1 {
-            i += 32;
-            continue;
-        }
-        let m = _mm256_movemask_epi8(e);
-        if m != 0 {
-            return i + (m as u32).trailing_zeros() as usize;
-        }
-    }
-
-    i + strlen_scan_scalar(ptr.add(i), len - i)
+simd_api! {
+    /// C `strlen`: bytes before the first NUL (the slice length if none).
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strlen;
+    /// assert_eq!(strlen(b"hello\0world"), 5);
+    /// assert_eq!(strlen(b"hello"), 5);
+    /// ```
+    pub fn strlen(s: &[u8]) -> usize = strlen_g;
+    /// C `strnlen`: [`strlen`] capped at `maxlen`.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strnlen;
+    /// assert_eq!(strnlen(b"hello\0", 10), 5);
+    /// assert_eq!(strnlen(b"hello", 3), 3);
+    /// ```
+    pub fn strnlen(s: &[u8], maxlen: usize) -> usize = strnlen_g;
+    /// C `strcmp`: difference of the first differing bytes (as `u8`), or 0.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strcmp;
+    /// assert!(strcmp(b"abc\0", b"abd\0") < 0);
+    /// assert_eq!(strcmp(b"abc\0", b"abc\0"), 0);
+    /// assert!(strcmp(b"abcd\0", b"abc\0") > 0);
+    /// ```
+    pub fn strcmp(s1: &[u8], s2: &[u8]) -> i32 = strcmp_g;
+    /// C `strncmp`: [`strcmp`] over at most `n` bytes.
+    pub fn strncmp(s1: &[u8], s2: &[u8], n: usize) -> i32 = strncmp_g;
+    /// POSIX `strcasecmp` (C locale): [`strcmp`] after ASCII lower-casing.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strcasecmp;
+    /// assert_eq!(strcasecmp(b"Hello\0", b"hello\0"), 0);
+    /// assert!(strcasecmp(b"ABC\0", b"abd\0") < 0);
+    /// ```
+    pub fn strcasecmp(s1: &[u8], s2: &[u8]) -> i32 = strcasecmp_g;
+    /// POSIX `strncasecmp` (C locale): [`strcasecmp`] over at most `n` bytes.
+    pub fn strncasecmp(s1: &[u8], s2: &[u8], n: usize) -> i32 = strncasecmp_g;
+    /// GNU `strverscmp`: compares digit runs as version numbers.
+    pub fn strverscmp(s1: &[u8], s2: &[u8]) -> i32 = strverscmp_g;
+    /// C `strcpy`: copies `src` including its NUL. Returns the bytes written
+    /// (string length + 1), or `min(dest.len(), src.len())` when the string
+    /// does not fit (no NUL is written then).
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strcpy;
+    /// let mut dest = [0u8; 10];
+    /// assert_eq!(strcpy(&mut dest, b"hello\0"), 6);
+    /// assert_eq!(&dest[..6], b"hello\0");
+    /// ```
+    pub fn strcpy(dest: &mut [u8], src: &[u8]) -> usize = strcpy_g;
+    /// C `stpcpy`: like [`strcpy`], but returns the index of the written NUL
+    /// (or the number of bytes copied when none was written).
+    pub fn stpcpy(dest: &mut [u8], src: &[u8]) -> usize = stpcpy_g;
+    /// C `strncpy`: copies at most `n` bytes of `src` and pads the rest of
+    /// the first `min(n, dest.len())` bytes with NUL. Returns that count.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strncpy;
+    /// let mut dest = [0xFFu8; 10];
+    /// strncpy(&mut dest, b"hi\0", 5);
+    /// assert_eq!(&dest[..5], b"hi\0\0\0");
+    /// ```
+    pub fn strncpy(dest: &mut [u8], src: &[u8], n: usize) -> usize = strncpy_g;
+    /// C `strcat`: appends `src` to the string in `dest`, truncating to keep
+    /// a terminating NUL inside `dest`. Returns the new string length.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strcat;
+    /// let mut dest = [0u8; 20];
+    /// dest[..6].copy_from_slice(b"hello\0");
+    /// assert_eq!(strcat(&mut dest, b" world\0"), 11);
+    /// assert_eq!(&dest[..12], b"hello world\0");
+    /// ```
+    pub fn strcat(dest: &mut [u8], src: &[u8]) -> usize = strcat_g;
+    /// C `strncat`: appends at most `n` bytes of `src`, always
+    /// NUL-terminating inside `dest`. Returns the new string length.
+    pub fn strncat(dest: &mut [u8], src: &[u8], n: usize) -> usize = strncat_g;
+    /// BSD `strlcpy`: copies up to `dest.len() - 1` bytes and NUL-terminates
+    /// (when `dest` is not empty). Returns `strlen(src)`.
+    ///
+    /// # Examples
+    /// ```
+    /// use faststrings::str::strlcpy;
+    /// let mut dest = [0u8; 5];
+    /// assert_eq!(strlcpy(&mut dest, b"hello world\0"), 11);
+    /// assert_eq!(&dest, b"hell\0");
+    /// ```
+    pub fn strlcpy(dest: &mut [u8], src: &[u8]) -> usize = strlcpy_g;
+    /// BSD `strlcat`: appends `src` within `dest.len()` bytes,
+    /// NUL-terminating. Returns the length the result would have without
+    /// truncation.
+    pub fn strlcat(dest: &mut [u8], src: &[u8]) -> usize = strlcat_g;
 }
 
-#[inline(always)]
-unsafe fn strlen_scan(ptr: *const u8, len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    if *ptr == 0 {
-        return 0;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        return 1 + strlen_scan_avx2(ptr.add(1), len - 1);
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        1 + strlen_scan_scalar(ptr.add(1), len - 1)
-    }
-}
-
-/// Calculate the length of a null-terminated string
-///
-/// Returns the number of bytes before the first null byte (0).
-/// If no null byte is found, returns the length of the slice.
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strlen;
-/// assert_eq!(strlen(b"hello\0world"), 5);
-/// assert_eq!(strlen(b"\0"), 0);
-/// assert_eq!(strlen(b"hello"), 5); // no null terminator
-/// ```
-pub fn strlen(s: &[u8]) -> usize {
-    if s.len() < 32 {
-        return unsafe { strlen_scan(s.as_ptr(), s.len()) };
-    }
-
-    unsafe { optimized_memchr_unified(s.as_ptr(), s.len(), 0).unwrap_or(s.len()) }
-}
-
-/// Calculate bounded length of a null-terminated string
-///
-/// Returns the number of bytes before the first null byte, but at most `maxlen`.
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strnlen;
-/// assert_eq!(strnlen(b"hello\0world", 10), 5);
-/// assert_eq!(strnlen(b"hello", 3), 3);
-/// ```
-pub fn strnlen(s: &[u8], maxlen: usize) -> usize {
-    let limit = s.len().min(maxlen);
-    if limit < 32 {
-        return unsafe { strlen_scan(s.as_ptr(), limit) };
-    }
-
-    unsafe { optimized_memchr_unified(s.as_ptr(), limit, 0).unwrap_or(limit) }
-}
-
-/// Version-aware string comparison (musl-compatible).
-///
-/// Treats digit sequences as numbers for ordering, following musl's
-/// strverscmp semantics.
-pub fn strverscmp(s1: &[u8], s2: &[u8]) -> i32 {
-    fn is_digit(c: u8) -> bool {
-        c.wrapping_sub(b'0') < 10
-    }
-
-    fn byte_at(s: &[u8], idx: usize) -> u8 {
-        s.get(idx).copied().unwrap_or(0)
-    }
-
-    let mut i = 0usize;
-    let mut dp = 0usize;
-    let mut zeros = true;
-
-    loop {
-        let c1 = byte_at(s1, i);
-        let c2 = byte_at(s2, i);
-        if c1 != c2 {
-            break;
-        }
-        if c1 == 0 {
-            return 0;
-        }
-        if !is_digit(c1) {
-            dp = i + 1;
-            zeros = true;
-        } else if c1 != b'0' {
-            zeros = false;
-        }
-        i += 1;
-    }
-
-    let dp_c1 = byte_at(s1, dp);
-    let dp_c2 = byte_at(s2, dp);
-
-    if (dp_c1.wrapping_sub(b'1') < 9) && (dp_c2.wrapping_sub(b'1') < 9) {
-        let mut j = i;
-        loop {
-            let lj = byte_at(s1, j);
-            let rj = byte_at(s2, j);
-            if !is_digit(lj) {
-                break;
-            }
-            if !is_digit(rj) {
-                return 1;
-            }
-            j += 1;
-        }
-        if is_digit(byte_at(s2, j)) {
-            return -1;
-        }
-    } else if zeros && dp < i {
-        let c1 = byte_at(s1, i);
-        let c2 = byte_at(s2, i);
-        if is_digit(c1) || is_digit(c2) {
-            let l = c1.wrapping_sub(b'0') as i32;
-            let r = c2.wrapping_sub(b'0') as i32;
-            return l - r;
-        }
-    }
-
-    byte_at(s1, i) as i32 - byte_at(s2, i) as i32
-}
-
-/// Copy a null-terminated string
-///
-/// Copies bytes from `src` to `dest` up to and including the first null byte.
-/// Returns the number of bytes copied (including the null).
-/// If `src` has no null byte, copies until end of `src` or `dest` is full.
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strcpy;
-/// let mut dest = [0u8; 10];
-/// let n = strcpy(&mut dest, b"hello\0");
-/// assert_eq!(n, 6);
-/// assert_eq!(&dest[..6], b"hello\0");
-/// ```
-pub fn strcpy(dest: &mut [u8], src: &[u8]) -> usize {
-    let src_len = strlen(src);
-    let copy_len = (src_len + 1).min(dest.len()).min(src.len());
-
-    // Copy the string content
-    let content_len = copy_len.min(src_len);
-    dest[..content_len].copy_from_slice(&src[..content_len]);
-
-    // Add null terminator if there's room
-    if copy_len > src_len && copy_len <= dest.len() {
-        dest[src_len] = 0;
-        return src_len + 1;
-    }
-
-    content_len
-}
-
-/// Copy a string with length limit
-///
-/// Copies at most `n` bytes from `src` to `dest`. If `src` is shorter than `n`,
-/// the remainder of `dest` is padded with null bytes.
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strncpy;
-/// let mut dest = [0xFFu8; 10];
-/// strncpy(&mut dest, b"hi\0", 5);
-/// assert_eq!(&dest[..5], b"hi\0\0\0");
-/// ```
-pub fn strncpy(dest: &mut [u8], src: &[u8], n: usize) -> usize {
-    let limit = dest.len().min(n);
-    let src_len = strlen(src);
-    let copy_len = src_len.min(limit).min(src.len());
-
-    // Copy source bytes
-    dest[..copy_len].copy_from_slice(&src[..copy_len]);
-
-    // Pad with nulls
-    if copy_len < limit {
-        dest[copy_len..limit].fill(0);
-    }
-
-    limit
-}
-
-/// Copy a string, returning bytes written
-///
-/// Like strcpy, but returns the position where the null terminator was written
-/// (or would have been written).
-pub fn stpcpy(dest: &mut [u8], src: &[u8]) -> usize {
-    let src_len = strlen(src);
-    let copy_len = src_len.min(dest.len()).min(src.len());
-
-    dest[..copy_len].copy_from_slice(&src[..copy_len]);
-
-    // Add null terminator if there's room
-    if copy_len < dest.len() && src_len < src.len() {
-        dest[copy_len] = 0;
-    }
-
-    copy_len
-}
-
-/// Concatenate two strings
-///
-/// Appends `src` to the end of the null-terminated string in `dest`.
-/// Returns the new total length (excluding null terminator).
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strcat;
-/// let mut dest = [0u8; 20];
-/// dest[..6].copy_from_slice(b"hello\0");
-/// let len = strcat(&mut dest, b" world\0");
-/// assert_eq!(len, 11);
-/// assert_eq!(&dest[..12], b"hello world\0");
-/// ```
-pub fn strcat(dest: &mut [u8], src: &[u8]) -> usize {
-    let dest_len = strlen(dest);
-    let src_len = strlen(src);
-
-    if dest_len >= dest.len() {
-        return dest_len;
-    }
-
-    let remaining = dest.len() - dest_len;
-    let copy_len = src_len.min(remaining - 1).min(src.len());
-
-    dest[dest_len..dest_len + copy_len].copy_from_slice(&src[..copy_len]);
-
-    // Always null-terminate if possible
-    if dest_len + copy_len < dest.len() {
-        dest[dest_len + copy_len] = 0;
-    }
-
-    dest_len + copy_len
-}
-
-/// Concatenate strings with length limit
-///
-/// Appends at most `n` bytes from `src` to `dest`, always null-terminating.
-pub fn strncat(dest: &mut [u8], src: &[u8], n: usize) -> usize {
-    let dest_len = strlen(dest);
-    let src_len = strnlen(src, n);
-
-    if dest_len >= dest.len() {
-        return dest_len;
-    }
-
-    let remaining = dest.len() - dest_len;
-    let copy_len = src_len.min(remaining - 1).min(src.len());
-
-    dest[dest_len..dest_len + copy_len].copy_from_slice(&src[..copy_len]);
-
-    if dest_len + copy_len < dest.len() {
-        dest[dest_len + copy_len] = 0;
-    }
-
-    dest_len + copy_len
-}
-
-/// Compare two null-terminated strings
-///
-/// Compares strings lexicographically up to the first null byte.
-///
-/// Returns:
-/// - < 0 if s1 < s2
-/// - 0 if s1 == s2
-/// - > 0 if s1 > s2
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strcmp;
-/// assert!(strcmp(b"abc\0", b"abd\0") < 0);
-/// assert!(strcmp(b"abc\0", b"abc\0") == 0);
-/// assert!(strcmp(b"abd\0", b"abc\0") > 0);
-/// ```
-pub fn strcmp(s1: &[u8], s2: &[u8]) -> i32 {
-    let len1 = strlen(s1);
-    let len2 = strlen(s2);
-    let min_len = len1.min(len2);
-
-    for i in 0..min_len {
-        if s1[i] != s2[i] {
-            return (s1[i] as i32) - (s2[i] as i32);
-        }
-    }
-
-    // If all bytes equal, shorter string is "less"
-    match len1.cmp(&len2) {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
-    }
-}
-
-/// Compare strings with length limit
-///
-/// Like strcmp, but compares at most `n` bytes.
-pub fn strncmp(s1: &[u8], s2: &[u8], n: usize) -> i32 {
-    if n == 0 {
-        return 0;
-    }
-
-    let len1 = strnlen(s1, n);
-    let len2 = strnlen(s2, n);
-    let min_len = len1.min(len2);
-
-    for i in 0..min_len {
-        if s1[i] != s2[i] {
-            return (s1[i] as i32) - (s2[i] as i32);
-        }
-    }
-
-    if len1 < n && len2 < n {
-        match len1.cmp(&len2) {
-            core::cmp::Ordering::Less => -1,
-            core::cmp::Ordering::Equal => 0,
-            core::cmp::Ordering::Greater => 1,
-        }
-    } else {
-        0
-    }
-}
-
-/// Compare strings using locale collation
-///
-/// In the C/POSIX locale, this is equivalent to strcmp.
+/// C `strcoll`; in the C/POSIX locale this is [`strcmp`].
+#[inline]
 pub fn strcoll(s1: &[u8], s2: &[u8]) -> i32 {
     strcmp(s1, s2)
 }
 
-/// Compare strings ignoring case
-///
-/// Like strcmp but treats uppercase and lowercase ASCII letters as equal.
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strcasecmp;
-/// assert_eq!(strcasecmp(b"Hello\0", b"hello\0"), 0);
-/// assert!(strcasecmp(b"ABC\0", b"abd\0") < 0);
-/// ```
-pub fn strcasecmp(s1: &[u8], s2: &[u8]) -> i32 {
-    let len1 = strlen(s1);
-    let len2 = strlen(s2);
-    let min_len = len1.min(len2);
+/// `strlen` body.
+#[inline(always)]
+pub(crate) fn strlen_g<V: Vector>(s: &[u8]) -> usize {
+    // SAFETY: the slice is readable for its length.
+    unsafe { first::<V, _>(Nul { p: s.as_ptr() }, s.len()) }.unwrap_or(s.len())
+}
 
-    for i in 0..min_len {
-        let c1 = to_lower_ascii(s1[i]);
-        let c2 = to_lower_ascii(s2[i]);
+#[inline(always)]
+fn strnlen_g<V: Vector>(s: &[u8], maxlen: usize) -> usize {
+    strlen_g::<V>(&s[..s.len().min(maxlen)])
+}
 
-        if c1 != c2 {
-            return (c1 as i32) - (c2 as i32);
-        }
-    }
+// ---------------------------------------------------------------------------
+// Comparison
+// ---------------------------------------------------------------------------
 
-    match len1.cmp(&len2) {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
+/// First index `< min(len, n)` where the strings differ (after optional
+/// folding) or `s1` ends, or `None` if they agree on the first `n` bytes.
+#[inline(always)]
+fn mismatch<V: Vector, const FOLD: bool>(s1: &[u8], s2: &[u8], n: usize) -> Result<usize, ()> {
+    let m = s1.len().min(s2.len()).min(n);
+    // SAFETY: both slices hold at least `m` bytes.
+    match unsafe {
+        first::<V, _>(
+            StrMismatch::<FOLD> {
+                a: s1.as_ptr(),
+                b: s2.as_ptr(),
+            },
+            m,
+        )
+    } {
+        Some(i) => Ok(i),
+        None if m == n => Err(()),
+        None => Ok(m), // one slice ended: its next byte reads as NUL
     }
 }
 
-/// Compare strings ignoring case with length limit
-pub fn strncasecmp(s1: &[u8], s2: &[u8], n: usize) -> i32 {
-    if n == 0 {
+#[inline(always)]
+fn compare<V: Vector, const FOLD: bool>(s1: &[u8], s2: &[u8], n: usize) -> i32 {
+    let Ok(i) = mismatch::<V, FOLD>(s1, s2, n) else {
         return 0;
-    }
-
-    let len1 = strnlen(s1, n);
-    let len2 = strnlen(s2, n);
-    let min_len = len1.min(len2);
-
-    for i in 0..min_len {
-        let c1 = to_lower_ascii(s1[i]);
-        let c2 = to_lower_ascii(s2[i]);
-
-        if c1 != c2 {
-            return (c1 as i32) - (c2 as i32);
-        }
-    }
-
-    if len1 < n && len2 < n {
-        match len1.cmp(&len2) {
-            core::cmp::Ordering::Less => -1,
-            core::cmp::Ordering::Equal => 0,
-            core::cmp::Ordering::Greater => 1,
-        }
+    };
+    let (a, b) = (at(s1, i), at(s2, i));
+    if FOLD {
+        a.to_ascii_lowercase() as i32 - b.to_ascii_lowercase() as i32
     } else {
-        0
+        a as i32 - b as i32
     }
 }
 
-/// Copy string with size limit (safe version)
-///
-/// Copies up to `size - 1` bytes from `src` to `dest`, always null-terminating.
-/// Returns the length of `src` (for truncation detection).
-///
-/// # Examples
-/// ```
-/// use faststrings::str::strlcpy;
-/// let mut dest = [0u8; 5];
-/// let len = strlcpy(&mut dest, b"hello world\0");
-/// assert_eq!(len, 11); // src length
-/// assert_eq!(&dest, b"hell\0"); // truncated + null
-/// ```
-pub fn strlcpy(dest: &mut [u8], src: &[u8]) -> usize {
-    let src_len = strlen(src);
-
-    if dest.is_empty() {
-        return src_len;
-    }
-
-    let copy_len = src_len.min(dest.len() - 1).min(src.len());
-    dest[..copy_len].copy_from_slice(&src[..copy_len]);
-    dest[copy_len] = 0;
-
-    src_len
+#[inline(always)]
+fn strcmp_g<V: Vector>(s1: &[u8], s2: &[u8]) -> i32 {
+    compare::<V, false>(s1, s2, usize::MAX)
 }
 
-/// Concatenate strings with size limit (safe version)
+#[inline(always)]
+fn strncmp_g<V: Vector>(s1: &[u8], s2: &[u8], n: usize) -> i32 {
+    compare::<V, false>(s1, s2, n)
+}
+
+#[inline(always)]
+fn strcasecmp_g<V: Vector>(s1: &[u8], s2: &[u8]) -> i32 {
+    compare::<V, true>(s1, s2, usize::MAX)
+}
+
+#[inline(always)]
+fn strncasecmp_g<V: Vector>(s1: &[u8], s2: &[u8], n: usize) -> i32 {
+    compare::<V, true>(s1, s2, n)
+}
+
+#[inline(always)]
+fn strverscmp_g<V: Vector>(s1: &[u8], s2: &[u8]) -> i32 {
+    fn digit(c: u8) -> bool {
+        c.is_ascii_digit()
+    }
+    let Ok(i) = mismatch::<V, false>(s1, s2, usize::MAX) else {
+        return 0;
+    };
+    if at(s1, i) == at(s2, i) {
+        return 0; // both strings end here
+    }
+    // Start of the digit run the mismatch belongs to, and whether that run
+    // (in the common prefix) is all zeros.
+    let mut dp = i;
+    while dp > 0 && digit(s1[dp - 1]) {
+        dp -= 1;
+    }
+    let zeros = s1[dp..i].iter().all(|&c| c == b'0');
+
+    let (d1, d2) = (at(s1, dp), at(s2, dp));
+    if (b'1'..=b'9').contains(&d1) && (b'1'..=b'9').contains(&d2) {
+        // Both are numbers without leading zeros: the longer one is larger.
+        let mut j = i;
+        while digit(at(s1, j)) {
+            if !digit(at(s2, j)) {
+                return 1;
+            }
+            j += 1;
+        }
+        if digit(at(s2, j)) {
+            return -1;
+        }
+    } else if zeros && dp < i && (digit(at(s1, i)) || digit(at(s2, i))) {
+        // Leading zeros: fractional comparison.
+        return at(s1, i).wrapping_sub(b'0') as i32 - at(s2, i).wrapping_sub(b'0') as i32;
+    }
+    at(s1, i) as i32 - at(s2, i) as i32
+}
+
+// ---------------------------------------------------------------------------
+// Copying
+// ---------------------------------------------------------------------------
+
+/// Copies `s[..m]` (`m >= V::BYTES`) to `d` up to and including the first
+/// NUL, in one pass. Returns the NUL's index, or `m` when there is none.
 ///
-/// Appends `src` to `dest`, ensuring null-termination and not exceeding `size`.
-/// Returns the total length that would have been created without truncation.
-pub fn strlcat(dest: &mut [u8], src: &[u8]) -> usize {
+/// Once the first vector is written, a NUL at `j` is finished with one
+/// vector store ending at `j` (it overlaps bytes already written with the
+/// same data), so nothing past the NUL is ever written.
+#[inline(always)]
+unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
+    let w = V::BYTES;
+    // SAFETY: reads stay in s[..m] and writes in d[..=NUL] within d[..m].
+    unsafe {
+        let zero = V::splat8(0);
+        let v = V::load(s);
+        let z = v.eq8(zero).mask();
+        if z != 0 {
+            let k = z.trailing_zeros() as usize + 1;
+            if k == w {
+                v.store(d);
+            } else {
+                copy_tiny(d, s, k);
+            }
+            return k - 1;
+        }
+        v.store(d);
+        // Finishes the copy at NUL index `j` (j >= w).
+        let finish = |j: usize| {
+            V::load(s.add(j + 1 - w)).store(d.add(j + 1 - w));
+            j
+        };
+        let mut i = w;
+        while i + 4 * w <= m {
+            let (a, b) = (V::load(s.add(i)), V::load(s.add(i + w)));
+            let (c, e) = (V::load(s.add(i + 2 * w)), V::load(s.add(i + 3 * w)));
+            if a.min_u8(b).min_u8(c.min_u8(e)).eq8(zero).mask() != 0 {
+                break; // the block loop below finds the NUL
+            }
+            a.store(d.add(i));
+            b.store(d.add(i + w));
+            c.store(d.add(i + 2 * w));
+            e.store(d.add(i + 3 * w));
+            i += 4 * w;
+        }
+        while i + w <= m {
+            let v = V::load(s.add(i));
+            let z = v.eq8(zero).mask();
+            if z != 0 {
+                return finish(i + z.trailing_zeros() as usize);
+            }
+            v.store(d.add(i));
+            i += w;
+        }
+        if i < m {
+            let off = m - w;
+            let v = V::load(s.add(off));
+            let z = mask_from(v.eq8(zero).mask(), i - off);
+            if z != 0 {
+                return finish(off + z.trailing_zeros() as usize);
+            }
+            v.store(d.add(off));
+        }
+        m
+    }
+}
+
+#[inline(always)]
+unsafe fn copy_str_small<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
+    // SAFETY: forwarded; m < 32.
+    unsafe {
+        match first::<V, _>(Nul { p: s }, m) {
+            Some(j) => {
+                copy_tiny(d, s, j + 1);
+                j
+            }
+            None => {
+                copy_tiny(d, s, m);
+                m
+            }
+        }
+    }
+}
+
+/// Copies `src` into `dest` up to and including the first NUL, at most
+/// `min(dest.len(), src.len(), limit)` bytes. Returns the index of the
+/// copied NUL, or the number of bytes copied when no NUL was reached.
+#[inline(always)]
+pub(crate) fn copy_str_g<V: Vector>(dest: &mut [u8], src: &[u8], limit: usize) -> usize {
+    let m = dest.len().min(src.len()).min(limit);
+    // SAFETY: both slices hold at least `m` bytes and cannot alias.
+    unsafe {
+        if m < 32 {
+            copy_str_small::<V>(dest.as_mut_ptr(), src.as_ptr(), m)
+        } else {
+            copy_str_raw::<V>(dest.as_mut_ptr(), src.as_ptr(), m)
+        }
+    }
+}
+
+#[inline(always)]
+fn strcpy_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
+    let m = dest.len().min(src.len());
+    let r = copy_str_g::<V>(dest, src, m);
+    if r < m { r + 1 } else { m }
+}
+
+#[inline(always)]
+fn stpcpy_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
+    copy_str_g::<V>(dest, src, usize::MAX)
+}
+
+/// `strncpy`/`stpncpy` body: returns `(string length copied, limit)`.
+#[inline(always)]
+pub(crate) fn strncpy_parts<V: Vector>(dest: &mut [u8], src: &[u8], n: usize) -> (usize, usize) {
+    let limit = dest.len().min(n);
+    let len = copy_str_g::<V>(dest, src, limit);
+    fill_g::<V>(&mut dest[len..limit], 0);
+    (len, limit)
+}
+
+#[inline(always)]
+fn strncpy_g<V: Vector>(dest: &mut [u8], src: &[u8], n: usize) -> usize {
+    strncpy_parts::<V>(dest, src, n).1
+}
+
+#[inline(always)]
+fn strcat_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
+    strncat_g::<V>(dest, src, usize::MAX)
+}
+
+#[inline(always)]
+fn strncat_g<V: Vector>(dest: &mut [u8], src: &[u8], n: usize) -> usize {
+    let start = strlen_g::<V>(dest);
+    if start >= dest.len() {
+        return start;
+    }
+    let room = dest.len() - start - 1;
+    let tail = &mut dest[start..];
+    let m = room.min(src.len()).min(n);
+    let r = copy_str_g::<V>(tail, src, m);
+    if r == m {
+        tail[m] = 0;
+    }
+    start + r
+}
+
+#[inline(always)]
+fn strlcpy_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
+    let len = strlen_g::<V>(src);
+    if let Some(cap) = dest.len().checked_sub(1) {
+        let k = copy_g::<V>(dest, src, len.min(cap));
+        dest[k] = 0;
+    }
+    len
+}
+
+#[inline(always)]
+fn strlcat_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
     let size = dest.len();
-    let dest_len = strnlen(dest, size);
-    let src_len = strlen(src);
-
-    if dest_len >= size {
-        return size + src_len;
+    let start = strlen_g::<V>(dest);
+    let len = strlen_g::<V>(src);
+    if start >= size {
+        return size + len;
     }
-
-    let remaining = size - dest_len;
-    let copy_len = src_len.min(remaining - 1).min(src.len());
-
-    dest[dest_len..dest_len + copy_len].copy_from_slice(&src[..copy_len]);
-    dest[dest_len + copy_len] = 0;
-
-    dest_len + src_len
-}
-
-// Helper function for case-insensitive comparison
-fn to_lower_ascii(c: u8) -> u8 {
-    c.to_ascii_lowercase()
+    let k = copy_g::<V>(&mut dest[start..], src, len.min(size - start - 1));
+    dest[start + k] = 0;
+    start + len
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{strlen, strnlen, strverscmp};
+    use super::*;
 
     #[test]
-    fn test_strlen_and_strnlen_edges() {
-        assert_eq!(strlen(b"\0"), 0);
-        assert_eq!(strlen(b"abc\0def"), 3);
-        assert_eq!(strlen(b"abc"), 3);
-
-        assert_eq!(strnlen(b"abc\0def", 8), 3);
-        assert_eq!(strnlen(b"abc\0def", 2), 2);
-        assert_eq!(strnlen(b"abc", 5), 3);
-    }
-
-    #[test]
-    fn test_strlen_alignment_and_thresholds() {
-        let mut buf = [0u8; 2048];
-        for (i, b) in buf.iter_mut().enumerate() {
-            let mut v = (i % 251) as u8;
-            if v == 0 {
-                v = 1;
-            }
-            *b = v;
-        }
-
-        for off in 0..32 {
+    fn lengths_across_thresholds() {
+        let mut buf = [b'x'; 2100];
+        for off in 0..33 {
             for len in [
-                1usize, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512,
-                513, 1024,
+                0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 127, 128, 129, 1024, 2000,
             ] {
-                let mut local = buf;
-                local[off + len] = 0;
-                assert_eq!(strlen(&local[off..off + len + 1]), len);
-                assert_eq!(strnlen(&local[off..off + len + 1], len + 1), len);
-                assert_eq!(strnlen(&local[off..off + len + 1], len / 2), len / 2);
+                buf[off + len] = 0;
+                let s = &buf[off..off + len + 1];
+                assert_eq!(strlen(s), len);
+                assert_eq!(strlen(&s[..len]), len);
+                assert_eq!(strnlen(s, len / 2), len / 2);
+                buf[off + len] = b'x';
             }
         }
     }
 
     #[test]
-    fn test_strverscmp_numeric_ordering() {
+    fn ncmp_one_string_ends_before_n() {
+        // Regression: these returned 0 when exactly one string reached `n`.
+        assert!(strncmp(b"\0", b"B\0", 1) < 0);
+        assert!(strncmp(b"abc\0", b"ab\0", 3) > 0);
+        assert!(strncasecmp(b"\0", b"b\0", 1) < 0);
+        assert!(strncasecmp(b"ABC\0", b"ab\0", 3) > 0);
+        assert_eq!(strncmp(b"abcX\0", b"abcY\0", 3), 0);
+        assert_eq!(strncmp(b"a\0", b"b\0", 0), 0);
+    }
+
+    #[test]
+    fn compare_sign_and_case() {
+        assert!(strcmp(b"\x80\0", b"\x7f\0") > 0); // compared as unsigned char
+        assert_eq!(strcasecmp(b"HeLLo World\0", b"hello wORLD\0"), 0);
+        assert!(strcasecmp(b"a[\0", b"A{\0") < 0);
+        assert!(strcmp(b"abc", b"abcd\0") < 0); // slice end reads as NUL
+    }
+
+    #[test]
+    fn copy_family() {
+        let mut d = [0xAAu8; 80];
+        for len in [0usize, 1, 15, 31, 32, 33, 63, 64, 70] {
+            let mut src = std::vec![b'q'; len];
+            src.push(0);
+            d.fill(0xAA);
+            assert_eq!(strcpy(&mut d, &src), len + 1);
+            assert_eq!(&d[..=len], &src[..]);
+            assert!(
+                d[len + 1..].iter().all(|&b| b == 0xAA),
+                "wrote past NUL at {len}"
+            );
+        }
+        let mut small = [0u8; 4];
+        assert_eq!(strcpy(&mut small, b"hello\0"), 4);
+        assert_eq!(&small, b"hell");
+        assert_eq!(stpcpy(&mut d, b"abc\0"), 3);
+        assert_eq!(strncpy(&mut d, b"ab\0", 6), 6);
+        assert_eq!(&d[..6], b"ab\0\0\0\0");
+        let mut d = [0u8; 8];
+        d[..3].copy_from_slice(b"ab\0");
+        assert_eq!(strncat(&mut d, b"cdefghij\0", 3), 5);
+        assert_eq!(&d[..6], b"abcde\0");
+        assert_eq!(strcat(&mut d, b"xyz\0"), 7);
+        assert_eq!(&d, b"abcdexy\0");
+        let mut d = [0u8; 6];
+        d[..3].copy_from_slice(b"ab\0");
+        assert_eq!(strlcat(&mut d, b"cdefg\0"), 7);
+        assert_eq!(&d, b"abcde\0");
+    }
+
+    #[test]
+    fn strverscmp_orders_versions() {
         assert!(strverscmp(b"a1\0", b"a2\0") < 0);
         assert!(strverscmp(b"a2\0", b"a10\0") < 0);
         assert!(strverscmp(b"a10\0", b"a2\0") > 0);
-    }
-
-    #[test]
-    fn test_strverscmp_leading_zeros() {
         assert!(strverscmp(b"a01\0", b"a1\0") < 0);
         assert!(strverscmp(b"v000\0", b"v0\0") < 0);
+        assert_eq!(strverscmp(b"1.2.3\0", b"1.2.3\0"), 0);
     }
 }

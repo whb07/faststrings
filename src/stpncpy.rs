@@ -1,28 +1,16 @@
-//! `stpncpy` implementation.
+//! POSIX `stpncpy`.
 
-use crate::str::strlen;
-
-/// Copy up to `n` bytes and return the index of the first nul written.
-///
-/// This follows C `stpncpy` behavior in slice form:
-/// - copies at most `n` bytes from `src`
-/// - pads destination with nul bytes when source is shorter than `n`
-/// - returns `n` when no nul was written
+/// POSIX `stpncpy`: [`crate::str::strncpy`], returning the index of the first
+/// NUL written, or `min(n, dest.len())` when none was.
 pub fn stpncpy(dest: &mut [u8], src: &[u8], n: usize) -> usize {
-    let limit = dest.len().min(n);
-    let src_len = strlen(src).min(src.len());
-    let copy_len = src_len.min(limit);
-
-    if copy_len > 0 {
-        dest[..copy_len].copy_from_slice(&src[..copy_len]);
+    crate::arch::simd_api! {
+        fn imp(dest: &mut [u8], src: &[u8], n: usize) -> usize = body;
     }
-
-    if copy_len < limit {
-        dest[copy_len..limit].fill(0);
-        copy_len
-    } else {
-        limit
+    #[inline(always)]
+    fn body<V: crate::vector::Vector>(dest: &mut [u8], src: &[u8], n: usize) -> usize {
+        crate::str::strncpy_parts::<V>(dest, src, n).0
     }
+    imp(dest, src, n)
 }
 
 #[cfg(test)]
@@ -30,18 +18,13 @@ mod tests {
     use super::stpncpy;
 
     #[test]
-    fn test_stpncpy_short_source() {
+    fn pads_or_truncates() {
         let mut dest = [0xAAu8; 8];
-        let end = stpncpy(&mut dest, b"hi\0", 6);
-        assert_eq!(end, 2);
+        assert_eq!(stpncpy(&mut dest, b"hi\0", 6), 2);
         assert_eq!(&dest[..6], b"hi\0\0\0\0");
-    }
-
-    #[test]
-    fn test_stpncpy_no_padding() {
+        assert_eq!(dest[6], 0xAA);
         let mut dest = [0u8; 4];
-        let end = stpncpy(&mut dest, b"abcdef\0", 4);
-        assert_eq!(end, 4);
+        assert_eq!(stpncpy(&mut dest, b"abcdef\0", 4), 4);
         assert_eq!(&dest, b"abcd");
     }
 }

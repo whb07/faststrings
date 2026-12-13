@@ -2,88 +2,26 @@
 name = "faststrings"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+description = "no_std, SIMD-accelerated C/POSIX string and memory routines (memcpy, strlen, strstr, wcslen, ...)"
+license = "MIT"
+keywords = ["no-std", "string", "memcpy", "simd", "libc"]
+categories = ["no-std", "algorithms"]
+
+[features]
+default = ["alloc"]
+# `strdup`, `strndup` and `wcsdup` return owned buffers and need an allocator.
+alloc = []
 
 [dependencies]
 
-[dev-dependencies]
-criterion = "0.5"
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(faststrings_force_sse2)"] }
 
 [[bench]]
-name = "memcpy"
+name = "vs_glibc"
 harness = false
 
-[[bench]]
-name = "memset"
-harness = false
-
-[[bench]]
-name = "memmove"
-harness = false
-
-[[bench]]
-name = "memcmp"
-harness = false
-
-[[bench]]
-name = "memchr"
-harness = false
-
-[[bench]]
-name = "ffs"
-harness = false
-
-[[bench]]
-name = "bcopy"
-harness = false
-
-[[bench]]
-name = "bsd_mem"
-harness = false
-
-[[bench]]
-name = "memccpy"
-harness = false
-
-[[bench]]
-name = "memmem"
-harness = false
-
-[[bench]]
-name = "strlen"
-harness = false
-
-[[bench]]
-name = "strchr"
-harness = false
-
-[[bench]]
-name = "strcmp"
-harness = false
-
-[[bench]]
-name = "strsearch"
-harness = false
-
-[[bench]]
-name = "strcompare_ext"
-harness = false
-
-[[bench]]
-name = "strcopy"
-harness = false
-
-[[bench]]
-name = "strstate"
-harness = false
-
-[[bench]]
-name = "wmem_bench"
-harness = false
-
-[[bench]]
-name = "wide_str"
-harness = false
-
-[[bench]]
-name = "strerror"
-harness = false
+[profile.bench]
+codegen-units = 1
+lto = true

@@ -48,12 +48,14 @@ pub(crate) fn has_zero32(x: u32) -> u32 {
 /// Exact zero-byte mask (bit 7 of each byte set iff that byte is 0, with no
 /// cross-byte borrows so `leading_zeros` is exact too).
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn has_zero_exact64(x: u64) -> u64 {
     let m = 0x7f7f_7f7f_7f7f_7f7f_u64;
     !(((x & m).wrapping_add(m)) | x | m)
 }
 
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn has_zero_exact32(x: u32) -> u32 {
     let m = 0x7f7f_7f7f_u32;
     !(((x & m).wrapping_add(m)) | x | m)
@@ -263,7 +265,7 @@ unsafe fn pair8(p: *const u8, n: usize) -> V128 {
 /// Bytes `[0, 8)` and `[n - 8, n)` of `p` in one vector (`8 <= n < 16`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn pair8(p: *const u8, n: usize) -> V128 {
+pub(crate) unsafe fn pair8(p: *const u8, n: usize) -> V128 {
     use core::arch::aarch64::*;
     unsafe { vcombine_u8(vld1_u8(p), vld1_u8(p.add(n - 8))) }
 }
@@ -283,7 +285,7 @@ unsafe fn pair4(p: *const u8, n: usize) -> V128 {
 /// Bytes `[0, 4)` and `[n - 4, n)` of `p` in lanes 0..8 (`4 <= n < 8`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn pair4(p: *const u8, n: usize) -> V128 {
+pub(crate) unsafe fn pair4(p: *const u8, n: usize) -> V128 {
     use core::arch::aarch64::*;
     unsafe {
         let lo = core::ptr::read_unaligned(p.cast::<u32>());
@@ -658,6 +660,18 @@ unsafe fn first_one_input<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
             out_of_line();
             return Some(m.first_byte());
         }
+        first_after_block0::<V, S>(s, n)
+    }
+}
+
+/// [`first_one_input`] for `n >= 16` once `[0, 16)` is known to hold no
+/// match.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn first_after_block0<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
+    // SAFETY: every block lies inside [0, n).
+    unsafe {
+        use crate::arch::out_of_line;
         if n <= 32 {
             out_of_line();
             // `first_byte` of an empty mask is 16, so a miss lands on `n`.
@@ -965,6 +979,24 @@ pub(crate) unsafe fn last<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
     let u = S::UNIT;
     // SAFETY: every block lies inside [0, n).
     unsafe {
+        // As in `first_one_input`: each class below 16 bytes sits out of
+        // line behind one taken branch and 16 bytes and up fall through.
+        #[cfg(target_arch = "aarch64")]
+        if u == 1 {
+            use crate::arch::out_of_line;
+            if n < 4 {
+                out_of_line();
+                return s.small_last(n);
+            }
+            if n < 8 {
+                out_of_line();
+                return s.small_last(n);
+            }
+            if n < 16 {
+                out_of_line();
+                return s.small_last(n);
+            }
+        }
         if n < w {
             if V::BYTES == 32 && n >= 16 {
                 let m = s.block_mask::<V128>(n - 16);

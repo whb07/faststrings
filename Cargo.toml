@@ -12,6 +12,11 @@ categories = ["no-std", "algorithms"]
 default = ["alloc"]
 # `strdup`, `strndup` and `wcsdup` return owned buffers and need an allocator.
 alloc = []
+# On aarch64, scans of fewer than 16 bytes load one whole 16-byte vector that
+# may extend past the slice but never past its 4 KiB page (see AGENTS.md).
+# Enable this to keep every read inside the slice: needed under Arm MTE and
+# for tools that flag such reads (Valgrind, HWASan).
+strict-bounds = []
 
 [dependencies]
 

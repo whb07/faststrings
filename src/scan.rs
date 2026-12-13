@@ -586,6 +586,32 @@ unsafe fn resolve4_last<V: Vector, S: Scan>(s: S, base: usize) -> Option<usize> 
     }
 }
 
+/// Match mask (4 bits per byte, byte 0 of the slice in the low nibble) of a
+/// one-input byte scan over `1 <= n < 16` bytes, from ONE 16-byte load.
+///
+/// The load covers the slice but extends past it: forwards when the 16 bytes
+/// at the start stay inside the 4 KiB page, otherwise backwards from the end
+/// of the slice (which then stays inside the page too). The extra bytes are
+/// masked off. This is the page-safe over-read every libc uses; it goes
+/// through an inline-asm load so the compiler never reasons about it.
+#[cfg(all(target_arch = "aarch64", not(feature = "strict-bounds"), not(miri)))]
+#[inline(always)]
+unsafe fn overread_mask<S: Scan>(s: S, n: usize) -> u64 {
+    debug_assert!((1..16).contains(&n) && !S::TWO && S::UNIT == 1);
+    // SAFETY: both loads stay inside the page(s) the slice occupies.
+    unsafe {
+        let p = s.a();
+        if (p as usize & 4095) <= 4096 - 16 {
+            let v = crate::arch::load_q_off::<0>(p);
+            s.test::<V128>(v, v).mask() & (u64::MAX >> (64 - 4 * n))
+        } else {
+            crate::arch::out_of_line();
+            let v = crate::arch::load_q_off::<0>(p.wrapping_sub(16 - n));
+            s.test::<V128>(v, v).mask() >> (4 * (16 - n))
+        }
+    }
+}
+
 /// [`first`] for one-input scans on AArch64.
 ///
 /// Laid out so that every size class is reached with at most one taken
@@ -600,6 +626,15 @@ unsafe fn first_one_input<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
         // Each size class below 16 bytes is reached with one taken branch
         // from this fall-through chain (`small_first` is specialized per
         // call site by the range of `n`).
+        #[cfg(all(not(feature = "strict-bounds"), not(miri)))]
+        if S::UNIT == 1 && n < 16 {
+            out_of_line();
+            if n == 0 {
+                return None;
+            }
+            let m = overread_mask(s, n);
+            return (m != 0).then(|| m.first_byte());
+        }
         if S::UNIT == 1 {
             if n < 4 {
                 out_of_line();
@@ -938,6 +973,14 @@ pub(crate) unsafe fn last<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
                 }
                 let m = s.block_mask::<V128>(0);
                 return (!m.is_zero()).then(|| m.last_elem(u));
+            }
+            #[cfg(all(target_arch = "aarch64", not(feature = "strict-bounds"), not(miri)))]
+            if S::UNIT == 1 && !S::TWO {
+                if n == 0 {
+                    return None;
+                }
+                let m = overread_mask(s, n);
+                return (m != 0).then(|| m.last_elem(1));
             }
             return s.small_last(n);
         }

@@ -241,6 +241,32 @@ mod tests {
     }
 
     #[test]
+    fn memcmp_every_size_class_and_mismatch_position() {
+        let a: Vec<u8> = (0..1200u32).map(|i| (i % 251) as u8 | 1).collect();
+        let mut b = a.clone();
+        for n in (0usize..=300).chain([383, 384, 511, 512, 513, 1023, 1100]) {
+            for off in [0usize, 1, 15, 31] {
+                let (x, range) = (&a[off..off + n], off..off + n);
+                assert_eq!(memcmp(x, &b[range.clone()]), 0, "equal n={n} off={off}");
+                let probe = (0..n).filter(|&p| p < 70 || p + 70 > n || p % 61 == 0);
+                for p in probe {
+                    // A later, opposite-sign difference must not win.
+                    let last = off + n - 1;
+                    b[off + p] = b[off + p].wrapping_add(2);
+                    if p != n - 1 {
+                        b[last] = b[last].wrapping_sub(1);
+                    }
+                    let want = a[off + p] as i32 - b[off + p] as i32;
+                    assert_eq!(memcmp(x, &b[range.clone()]), want, "n={n} off={off} p={p}");
+                    assert_eq!(memcmp(&b[range.clone()], x), -want, "n={n} off={off} p={p}");
+                    b[off + p] = a[off + p];
+                    b[last] = a[last];
+                }
+            }
+        }
+    }
+
+    #[test]
     fn memccpy_and_memmem() {
         let mut dest = [0u8; 10];
         assert_eq!(memccpy(&mut dest, b"hello world", b' '), Some(6));

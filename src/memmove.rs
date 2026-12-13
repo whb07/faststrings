@@ -385,6 +385,25 @@ mod tests {
     }
 
     #[test]
+    fn test_memmove_mid_sizes_every_small_shift_and_alignment() {
+        // Regression: the backward 129..=1024 kernel once loaded the upper
+        // half of the head after storing the block that overlaps it, which
+        // corrupted copies shifted up by fewer than 16 bytes.
+        let sizes = (120usize..=300).step_by(3).chain([
+            146, 148, 357, 500, 511, 512, 513, 1000, 1023, 1024, 1025, 1100,
+        ]);
+        for n in sizes {
+            for shift in (1usize..=17).chain([31, 33, 63, 64, 65, 100]) {
+                for align in [0usize, 1, 7, 15, 16] {
+                    let len = align + shift + n + 64;
+                    check_case(len, align + shift, align, n); // dest < src
+                    check_case(len, align, align + shift, n); // dest > src
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_memmove_same_pointer() {
         for &n in &[0usize, 1, 64, 256, 257, 4096] {
             let mut buf = make_buf(n.max(1) + 16);

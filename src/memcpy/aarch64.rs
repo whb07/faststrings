@@ -1,10 +1,12 @@
 //! Tuned AArch64 NEON `memcpy` kernels.
 //!
 //! Uses 16-byte `vld1q_u8`/`vst1q_u8` operations (which LLVM pairs into
-//! 32-byte `ldp q`/`stp q` instructions) with branch-light overlapping size
-//! classes up to 512 bytes and a 16-byte dest-aligned 128-byte streaming loop
-//! for larger buffers. Leaves up to 128 bytes perform every load before every
-//! store, so `memmove` reuses `copy_tiny` and `copy_small_32_128` directly.
+//! 32-byte `ldp q`/`stp q` instructions): overlapping load-all/store-all
+//! leaves up to 128 bytes, a write-once 64-byte pipelined loop with
+//! 16-byte-aligned stores up to 1024 bytes, and a 32-byte dest-aligned
+//! 128-byte streaming loop for larger buffers. Leaves up to 128 bytes
+//! perform every load before every store, so `memmove` reuses `copy_tiny`
+//! and `copy_small_32_128` directly.
 
 use core::arch::aarch64::*;
 
@@ -24,10 +26,8 @@ pub(crate) unsafe fn memcpy(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 
             copy_tiny(dest, src, n);
         } else if n <= 128 {
             copy_small_32_128(dest, src, n);
-        } else if n <= 256 {
-            copy_129_256(dest, src, n);
-        } else if n <= 512 {
-            copy_257_512(dest, src, n);
+        } else if n <= 1024 {
+            copy_fwd_long(dest, src, n);
         } else {
             return copy_large(dest, src, n);
         }
@@ -73,15 +73,6 @@ unsafe fn copy_128(d: *mut u8, s: *const u8) {
     }
 }
 
-/// Exact 256-byte disjoint copy (two 128-byte blocks, keeping live Q-regs at 8).
-#[inline(always)]
-unsafe fn copy_256(d: *mut u8, s: *const u8) {
-    unsafe {
-        copy_128(d, s);
-        copy_128(d.add(128), s.add(128));
-    }
-}
-
 /// Overlapping copy for `32 <= n <= 128` (all loads precede stores).
 #[inline(always)]
 pub(crate) unsafe fn copy_small_32_128(dest: *mut u8, src: *const u8, n: usize) {
@@ -116,35 +107,65 @@ pub(crate) unsafe fn copy_small_32_128(dest: *mut u8, src: *const u8, n: usize) 
     }
 }
 
-/// Disjoint copy for `129 <= n <= 256`: stores head while loading tail.
+/// Forward copy for `n > 128` that writes every byte about once: a 16-byte
+/// head, then 64-byte blocks stored at 16-byte-aligned destinations (no
+/// store straddles a cache line), then the last 64 bytes from the end.
+///
+/// Each block is loaded before the previous one is stored, and the tail is
+/// loaded before the last block is stored, so this is also correct for
+/// overlapping ranges with `dest <= src` (`memmove` uses it for those).
+///
+/// # Safety
+///
+/// `src` must be valid for reads and `dest` for writes of `n > 128` bytes,
+/// and either the ranges are disjoint or `dest <= src`.
 #[inline(always)]
-unsafe fn copy_129_256(dest: *mut u8, src: *const u8, n: usize) {
+pub(crate) unsafe fn copy_fwd_long(dest: *mut u8, src: *const u8, n: usize) {
+    debug_assert!(n > 128);
     unsafe {
-        copy_128(dest, src);
-        if n <= 192 {
-            copy_64(dest.add(n - 64), src.add(n - 64));
-        } else {
-            copy_128(dest.add(n - 128), src.add(n - 128));
+        let head = vld1q_u8(src);
+        let t = dest.addr() & 15;
+        // `d + 16` is the first 16-byte boundary after `dest`.
+        let mut d = dest.sub(t);
+        let mut s = src.sub(t);
+        let mut a = vld1q_u8(s.add(16));
+        let mut b = vld1q_u8(s.add(32));
+        vst1q_u8(dest, head);
+        let mut c = vld1q_u8(s.add(48));
+        let mut e = vld1q_u8(s.add(64));
+        // Bytes after the block held in `a..e`, less the 64-byte tail;
+        // may be negative by < 16.
+        let mut left = (n + t) as isize - 144;
+        while left > 0 {
+            vst1q_u8(d.add(16), a);
+            vst1q_u8(d.add(32), b);
+            a = vld1q_u8(s.add(80));
+            b = vld1q_u8(s.add(96));
+            vst1q_u8(d.add(48), c);
+            vst1q_u8(d.add(64), e);
+            c = vld1q_u8(s.add(112));
+            e = vld1q_u8(s.add(128));
+            d = d.add(64);
+            s = s.add(64);
+            left -= 64;
         }
+        let (send, dend) = (src.add(n), dest.add(n));
+        let t0 = vld1q_u8(send.sub(64));
+        let t1 = vld1q_u8(send.sub(48));
+        vst1q_u8(d.add(16), a);
+        vst1q_u8(d.add(32), b);
+        let t2 = vld1q_u8(send.sub(32));
+        let t3 = vld1q_u8(send.sub(16));
+        vst1q_u8(d.add(48), c);
+        vst1q_u8(d.add(64), e);
+        vst1q_u8(dend.sub(64), t0);
+        vst1q_u8(dend.sub(48), t1);
+        vst1q_u8(dend.sub(32), t2);
+        vst1q_u8(dend.sub(16), t3);
     }
 }
 
-/// Disjoint copy for `257 <= n <= 512`.
-#[inline(always)]
-unsafe fn copy_257_512(dest: *mut u8, src: *const u8, n: usize) {
-    unsafe {
-        copy_256(dest, src);
-        if n <= 320 {
-            copy_64(dest.add(n - 64), src.add(n - 64));
-        } else if n <= 384 {
-            copy_128(dest.add(n - 128), src.add(n - 128));
-        } else {
-            copy_256(dest.add(n - 256), src.add(n - 256));
-        }
-    }
-}
-
-/// Disjoint copy for `n > 512`: 32-byte dest-aligned 128-byte loop with
+/// Disjoint copy for `n > 1024`: 32-byte dest-aligned 128-byte loop with
 /// overlapping tail.
 #[inline(never)]
 unsafe fn copy_large(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {

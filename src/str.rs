@@ -848,6 +848,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strlen_and_strchr_every_size_class_and_position() {
+        let mut buf = std::vec![b'.'; 700];
+        for n in (0usize..=300).chain([383, 384, 511, 512, 513, 640]) {
+            for off in [0usize, 1, 15, 16, 31] {
+                assert_eq!(strlen(&buf[off..off + n]), n, "no NUL n={n} off={off}");
+                let probe = (0..n).filter(|&p| p < 150 || p + 150 > n || p % 61 == 0);
+                for p in probe {
+                    buf[off + p] = 0;
+                    let s = &buf[off..off + n];
+                    assert_eq!(strlen(s), p, "strlen n={n} off={off} p={p}");
+                    assert_eq!(strnlen(s, n), p);
+                    assert_eq!(crate::search::strchr(s, b'#'), None);
+                    assert_eq!(crate::search::strchrnul(s, b'#'), p);
+                    buf[off + p] = b'#';
+                    let s = &buf[off..off + n];
+                    assert_eq!(crate::search::strchr(s, b'#'), Some(p), "n={n} off={off}");
+                    // A later match or NUL must not win.
+                    if p + 1 < n {
+                        buf[off + n - 1] = 0;
+                        let s = &buf[off..off + n];
+                        assert_eq!(crate::search::strchr(s, b'#'), Some(p));
+                        assert_eq!(strlen(s), n - 1);
+                        buf[off + n - 1] = b'.';
+                    }
+                    buf[off + p] = b'.';
+                }
+            }
+        }
+    }
+
+    #[test]
     fn lengths_across_thresholds() {
         let mut buf = [b'x'; 2100];
         for off in 0..33 {

@@ -338,6 +338,18 @@ pub(crate) unsafe fn load_q_off<const OFF: usize>(p: *const u8) -> core::arch::a
     }
 }
 
+/// Marks the enclosing block as rarely taken *for code layout only*: the
+/// block is moved out of line, so the path that skips it falls through
+/// without a taken branch. (Stable stand-in for `core::hint::cold_path`.)
+///
+/// The AArch64 size-class ladders use this to control which class pays the
+/// taken branch: on current cores every taken branch costs about a cycle of
+/// front-end throughput, which is the whole budget of a short call.
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline]
+pub(crate) fn out_of_line() {}
+
 /// Returns `x` unchanged, hiding its value from the optimizer (no
 /// instructions). Scan loops pass their exit index through this before
 /// re-reading the block that matched, so LLVM does not keep the loop's

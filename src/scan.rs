@@ -11,11 +11,18 @@
 //!   and an immediate first-vector check followed by an aligned 8-vector
 //!   unrolled hot loop above that (32B-aligned on AVX2 and AArch64 NEON).
 //!
+//! On AArch64 a short call costs about as many cycles as it has taken
+//! branches, so the one-input driver keeps each size class behind a single
+//! taken branch (see `first_one_input`) and the classes themselves are
+//! branch-free where the expected outcome allows.
+//!
 //! Every C function that searches or compares (memchr, strlen, strchr,
 //! memcmp, strcmp, strcasecmp, strspn, wcslen, wcscmp, ...) is one small
 //! `Scan` plugged into these drivers. Offsets and lengths are in bytes; wide
 //! scans use `UNIT > 1` and only see offsets that are multiples of `UNIT`.
 
+#[cfg(target_arch = "aarch64")]
+use crate::arch::opaque_usize;
 use crate::types::wchar_t;
 use crate::vector::{Mask, V128, Vector, all_ones_opaque, any_nonzero_opaque};
 
@@ -210,6 +217,20 @@ pub(crate) trait Scan: Copy {
         }
     }
 
+    /// Quad mask (16 bits per vector) of the blocks at `16`, `o1`, `tail`
+    /// and `tail + 16`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn quad_mask_spread<V: Vector>(self, o1: usize, tail: usize) -> u64 {
+        unsafe {
+            let c0 = self.block_off::<V, 16>(0);
+            let c1 = self.block_off::<V, 0>(o1);
+            let c2 = self.block_off::<V, 0>(tail);
+            let c3 = self.block_off::<V, 16>(tail);
+            c0.quad_mask(c1, c2, c3)
+        }
+    }
+
     /// Whether any of the eight vectors from byte `i` matches.
     /// Defaults to two 4-vector checks to avoid spilling vector registers on
     /// multi-constant predicates; lightweight predicates override this to fold
@@ -312,6 +333,33 @@ unsafe fn one(p: *const u8) -> V128 {
     unsafe { vsetq_lane_u8(*p, vdupq_n_u8(0), 0) }
 }
 
+/// First match of a one-input byte scan over `4 <= n < 16` bytes, with no
+/// branch inside either size class: both overlapping words are tested in a
+/// single vector and the lane index is mapped back to a position.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn small_pairs<S: Scan>(s: S, n: usize) -> Option<usize> {
+    debug_assert!((4..16).contains(&n) && !S::TWO && S::UNIT == 1);
+    // SAFETY: every load lies inside [0, n).
+    unsafe {
+        let p = s.a();
+        let pos = if n >= 8 {
+            // Lanes 0..8 are `[0, 8)` and lanes 8..16 are `[n - 8, n)`; a
+            // miss reads as lane 16, i.e. `16 + n - 16`.
+            let x = pair8(p, n);
+            let i = s.test(x, x).mask().first_byte();
+            if i < 8 { i } else { i + n - 16 }
+        } else {
+            // Lanes 0..4 are `[0, 4)` and lanes 4..8 are `[n - 4, n)`; the
+            // sentinel bit makes a miss read as lane 8, i.e. `n`.
+            let x = pair4(p, n);
+            let i = (s.test(x, x).mask() | 1 << 32).first_byte();
+            if i < 4 { i } else { i + n - 8 }
+        };
+        (pos != n).then_some(pos)
+    }
+}
+
 /// Byte-position match mask of a scan over `n < 16` bytes (general fallback).
 #[inline(always)]
 unsafe fn small_mask_lt16<S: Scan>(s: S, n: usize) -> <V128 as Vector>::Mask {
@@ -397,6 +445,31 @@ unsafe fn first2_umaxp<V: Vector, S: Scan>(s: S, base: usize) -> Option<usize> {
     }
 }
 
+/// First match in `[16, n)` for `48 <= n <= 80`, with no branch on `n`: four
+/// blocks at `16`, `32`, `n - 32` and `n - 16` cover the range for every such
+/// `n`, and the first block (in that order) with a match always holds the
+/// first match: the tail blocks may start before byte 48, but then the
+/// blocks at 16 and 32 have already ruled out everything before it.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn first4_spread<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
+    unsafe {
+        let o1 = 32;
+        let tail = n - 32;
+        let m = s.quad_mask_spread::<V>(o1, tail);
+        if m == 0 {
+            return None;
+        }
+        let k = m.trailing_zeros() >> 4;
+        let hi = if k == 2 { tail } else { tail + 16 };
+        let lo = if k == 0 { 16 } else { o1 };
+        let off = if k < 2 { lo } else { hi };
+        // The barrier keeps this epilogue distinct from the other classes',
+        // so it is not tail-merged into a shared block behind a jump.
+        Some(off + opaque_usize(s.block_mask::<V>(off).first_byte()))
+    }
+}
+
 /// Finds the first match inside `[base, base + 64)` on AArch64 using one
 /// `umaxp`/`uminp` tree + `shrn` + `fmov` and branchless vector selection, with
 /// unpaired `ldr q` loads so unaligned scans never emit page-straddling `ldp`.
@@ -408,9 +481,19 @@ unsafe fn first4_umaxp<V: Vector, S: Scan>(s: S, base: usize) -> Option<usize> {
         if m == 0 {
             return None;
         }
+        Some(resolve_quad::<V, S>(s, base, m))
+    }
+}
+
+/// Position of the first match given the nonzero quad mask `m` of
+/// `[base, base + 64)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn resolve_quad<V: Vector, S: Scan>(s: S, base: usize, m: u64) -> usize {
+    unsafe {
         let vec_idx = (m.trailing_zeros() >> 4) as usize;
         let off = base + (vec_idx << 4);
-        Some(off + s.block_mask::<V>(off).first_byte())
+        off + s.block_mask::<V>(off).first_byte()
     }
 }
 
@@ -503,16 +586,122 @@ unsafe fn resolve4_last<V: Vector, S: Scan>(s: S, base: usize) -> Option<usize> 
     }
 }
 
-/// Byte offset of the first matching element in `[0, n)`.
+/// [`first`] for one-input scans on AArch64.
 ///
-/// # Safety
-///
-/// Both inputs (one for one-input scans) must be readable for `n` bytes;
-/// `n` must be a multiple of `S::UNIT`.
+/// Laid out so that every size class is reached with at most one taken
+/// branch: the classes sit out of line behind a fall-through chain of
+/// length tests, and inside a class the expected outcome falls through.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) unsafe fn first<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
+unsafe fn first_one_input<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
     // SAFETY: every block lies inside [0, n).
-    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use crate::arch::out_of_line;
+        // Each size class below 16 bytes is reached with one taken branch
+        // from this fall-through chain (`small_first` is specialized per
+        // call site by the range of `n`).
+        if S::UNIT == 1 {
+            if n < 4 {
+                out_of_line();
+                return s.small_first(n);
+            }
+            if n < 8 {
+                out_of_line();
+                return s.small_first(n);
+            }
+            if n < 16 {
+                out_of_line();
+                return s.small_first(n);
+            }
+        } else if n < 16 {
+            return s.small_first(n);
+        }
+        // Check `[0..16)` first so early hits on any size (16B..1MiB) exit
+        // without walking length-class branches.
+        let m = s.block_mask::<V>(0);
+        if !m.is_zero() {
+            out_of_line();
+            return Some(m.first_byte());
+        }
+        if n <= 32 {
+            out_of_line();
+            // `first_byte` of an empty mask is 16, so a miss lands on `n`.
+            let m = s.block_mask::<V>(n - 16);
+            let pos = n - 16 + m.first_byte();
+            return (pos != n).then_some(pos);
+        }
+        if n <= 48 {
+            out_of_line();
+            return first2_umaxp::<V, S>(s, n - 32);
+        }
+        if n <= 80 {
+            out_of_line();
+            return first4_spread::<V, S>(s, n);
+        }
+        if n <= 272 {
+            if S::HIT_LIKELY {
+                // Sequential 64-byte checks from the front (the hit is
+                // expected in the last one), entered so that every class
+                // takes at most one branch.
+                macro_rules! check4 {
+                    ($base:expr) => {
+                        let m = s.quad_mask_at::<V>($base);
+                        if m != 0 {
+                            out_of_line();
+                            return Some(resolve_quad::<V, S>(s, $base, m));
+                        }
+                    };
+                }
+                check4!(16);
+                if n > 144 {
+                    check4!(80);
+                    if n > 208 {
+                        check4!(144);
+                    }
+                }
+                return first4_umaxp::<V, S>(s, n - 64);
+            }
+            if n <= 144 {
+                return first8_unpaired::<V, S>(s, 16, n - 64);
+            }
+            if let Some(pos) = first8_unpaired::<V, S>(s, 16, 80) {
+                return Some(pos);
+            }
+            return first8_unpaired::<V, S>(s, n - 128, n - 64);
+        }
+        // Long inputs: `[0..16)` already checked; check `[16..32)` too so we
+        // can align to 32 bytes (every `ldp q, q` in the 128B loop stays
+        // inside a single 32B/64B/4K block and never triggers a page split).
+        let m1 = s.block_mask::<V>(16);
+        if !m1.is_zero() {
+            return Some(16 + m1.first_byte());
+        }
+        let mut i = (32 - (s.a() as usize & 31)) & !(S::UNIT - 1);
+        let last8 = n - 128;
+        while i <= last8 {
+            if s.any8::<V>(i) {
+                return resolve8::<V, S>(s, i);
+            }
+            i += 128;
+        }
+        if i + 64 <= n {
+            if let Some(pos) = first4_umaxp::<V, S>(s, i) {
+                return Some(pos);
+            }
+            i += 64;
+        }
+        if i < n {
+            return first4_umaxp::<V, S>(s, n - 64);
+        }
+        None
+    }
+}
+
+/// [`first`] for two-input scans (comparisons) on AArch64.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn first_two_inputs<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
+    // SAFETY: every block lies inside [0, n).
     unsafe {
         if n < 16 {
             return s.small_first(n);
@@ -589,6 +778,25 @@ pub(crate) unsafe fn first<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> 
             return first4_umaxp::<V, S>(s, n - 64);
         }
         None
+    }
+}
+
+/// Byte offset of the first matching element in `[0, n)`.
+///
+/// # Safety
+///
+/// Both inputs (one for one-input scans) must be readable for `n` bytes;
+/// `n` must be a multiple of `S::UNIT`.
+#[inline(always)]
+pub(crate) unsafe fn first<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
+    // SAFETY: every block lies inside [0, n).
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if S::TWO {
+            first_two_inputs::<V, S>(s, n)
+        } else {
+            first_one_input::<V, S>(s, n)
+        }
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -920,6 +1128,23 @@ impl Scan for Nul {
             vceqzq_u8(vpminq_u8(p0, p1)).mask()
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn quad_mask_spread<V: Vector>(self, o1: usize, tail: usize) -> u64 {
+        use core::arch::aarch64::*;
+        unsafe {
+            let p = self.p;
+            let p0 = vpminq_u8(
+                crate::arch::load_q_off::<16>(p),
+                crate::arch::load_q_off::<0>(p.add(o1)),
+            );
+            let p1 = vpminq_u8(
+                crate::arch::load_q_off::<0>(p.add(tail)),
+                crate::arch::load_q_off::<16>(p.add(tail)),
+            );
+            vceqzq_u8(vpminq_u8(p0, p1)).mask()
+        }
+    }
     #[inline(always)]
     unsafe fn any8<V: Vector>(self, i: usize) -> bool {
         let w = V::BYTES;
@@ -948,6 +1173,23 @@ impl Scan for Eq {
     #[inline(always)]
     unsafe fn small_first(self, n: usize) -> Option<usize> {
         let (p, c) = (self.p, self.c);
+        // Branch-free within each size class (two overlapping words, or
+        // three bytes below 4).
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: reads stay inside [0, n).
+        unsafe {
+            if n >= 4 {
+                return small_pairs(self, n);
+            }
+            if n == 0 {
+                return None;
+            }
+            let (mid, end) = (n >> 1, n - 1);
+            let (h0, h1, h2) = (*p == c, *p.add(mid) == c, *p.add(end) == c);
+            let late = if h1 { mid } else { end };
+            (h0 | h1 | h2).then_some(if h0 { 0 } else { late })
+        }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: reads stay inside [0, n).
         unsafe {
             if n >= 8 {
@@ -1130,6 +1372,36 @@ impl Scan for EqOrNul {
         // SAFETY: forwarded from the caller.
         unsafe { self.min4::<V>(i).has_zero_u8() }
     }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn quad_mask_at<V: Vector>(self, base: usize) -> u64 {
+        use crate::arch::load_q_off;
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let p = self.p.add(base);
+            self.quad_min(
+                load_q_off::<0>(p),
+                load_q_off::<16>(p),
+                load_q_off::<32>(p),
+                load_q_off::<48>(p),
+            )
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn quad_mask_spread<V: Vector>(self, o1: usize, tail: usize) -> u64 {
+        use crate::arch::load_q_off;
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let p = self.p;
+            self.quad_min(
+                load_q_off::<16>(p),
+                load_q_off::<0>(p.add(o1)),
+                load_q_off::<0>(p.add(tail)),
+                load_q_off::<16>(p.add(tail)),
+            )
+        }
+    }
     #[inline(always)]
     unsafe fn any8<V: Vector>(self, i: usize) -> bool {
         let w = V::BYTES;
@@ -1138,6 +1410,25 @@ impl Scan for EqOrNul {
             self.min4::<V>(i)
                 .min_u8(self.min4::<V>(i + 4 * w))
                 .has_zero_u8()
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl EqOrNul {
+    /// Quad mask of four blocks: `min(x, x ^ c)` is zero exactly where `x`
+    /// is `c` or NUL, so one `cmeq` after the pairwise-min tree serves all.
+    #[inline(always)]
+    unsafe fn quad_min(self, v0: V128, v1: V128, v2: V128, v3: V128) -> u64 {
+        use core::arch::aarch64::*;
+        unsafe {
+            let vc = vdupq_n_u8(self.c);
+            let m0 = vminq_u8(v0, veorq_u8(v0, vc));
+            let m1 = vminq_u8(v1, veorq_u8(v1, vc));
+            let m2 = vminq_u8(v2, veorq_u8(v2, vc));
+            let m3 = vminq_u8(v3, veorq_u8(v3, vc));
+            let t = vpminq_u8(vpminq_u8(m0, m1), vpminq_u8(m2, m3));
+            vceqzq_u8(t).mask()
         }
     }
 }

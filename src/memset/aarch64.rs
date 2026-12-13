@@ -107,8 +107,14 @@ unsafe fn fill_vec_neon(dest: *mut u8, v: uint8x16_t, n: usize) -> *mut u8 {
             return crate::arch::opaque(dest);
         }
         if n <= 256 {
+            // Stores are what this size range costs, so do not write the
+            // middle twice when a 64-byte tail reaches it.
             store_128(dest, v);
-            store_128(dest.add(n - 128), v);
+            if n <= 192 {
+                store_64(dest.add(n - 64), v);
+            } else {
+                store_128(dest.add(n - 128), v);
+            }
             return crate::arch::opaque(dest);
         }
 

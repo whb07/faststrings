@@ -8,8 +8,9 @@
 //!
 //! # Features
 //!
-//! - `c-abi`: export `#[no_mangle] extern "C"` drop-in symbols (`memcpy`, `memset`,
-//!   `memcmp`, `strlen`, `strchr`, `strrchr`, `strcpy`).
+//! - `c-abi`: export `#[no_mangle] extern "C"` drop-in symbols (`memcpy`, `memmove`,
+//!   `memset`, `memcmp`, `memchr`, `memrchr`, `strlen`, `strnlen`, `strchr`, `strchrnul`,
+//!   `strrchr`, `strcmp`, `strncmp`, `strcpy`).
 //! - `mte-safe`: on `AArch64`, restrict NUL-terminated string scans to 16-byte-aligned-only
 //!   loads so scans never cross an Arm MTE 16-byte memory tagging granule.
 //!
@@ -214,6 +215,16 @@ pub fn cstr_len(s: &CStr) -> usize {
     unsafe { strlen(s.as_ptr().cast::<u8>()) }
 }
 
+#[inline]
+unsafe fn ptr_offset_opt(base: *const u8, found: *const u8) -> Option<usize> {
+    if found.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees non-null `found` lies in the same allocation at or after `base`.
+        Some(unsafe { found.offset_from_unsigned(base) })
+    }
+}
+
 /// Finds the byte offset of the first occurrence of `needle` in `s`.
 ///
 /// If `needle == 0`, returns `Some(cstr_len(s))`.
@@ -221,14 +232,9 @@ pub fn cstr_len(s: &CStr) -> usize {
 #[must_use]
 pub fn cstr_find_byte(s: &CStr, needle: u8) -> Option<usize> {
     let base = s.as_ptr().cast::<u8>();
-    // SAFETY: `CStr` guarantees a valid NUL-terminated byte sequence.
-    let found = unsafe { strchr(base, i32::from(needle)) };
-    if found.is_null() {
-        None
-    } else {
-        // SAFETY: `found` points within the same allocation at or after `base`.
-        Some(unsafe { found.offset_from_unsigned(base) })
-    }
+    // SAFETY: `CStr` guarantees a valid NUL-terminated byte sequence, and any non-null
+    // pointer returned by `strchr` points within `s` at or after `base`.
+    unsafe { ptr_offset_opt(base, strchr(base, i32::from(needle))) }
 }
 
 /// Finds the byte offset of the last occurrence of `needle` in `s`.
@@ -238,14 +244,9 @@ pub fn cstr_find_byte(s: &CStr, needle: u8) -> Option<usize> {
 #[must_use]
 pub fn cstr_rfind_byte(s: &CStr, needle: u8) -> Option<usize> {
     let base = s.as_ptr().cast::<u8>();
-    // SAFETY: `CStr` guarantees a valid NUL-terminated byte sequence.
-    let found = unsafe { strrchr(base, i32::from(needle)) };
-    if found.is_null() {
-        None
-    } else {
-        // SAFETY: `found` points within the same allocation at or after `base`.
-        Some(unsafe { found.offset_from_unsigned(base) })
-    }
+    // SAFETY: `CStr` guarantees a valid NUL-terminated byte sequence, and any non-null
+    // pointer returned by `strrchr` points within `s` at or after `base`.
+    unsafe { ptr_offset_opt(base, strrchr(base, i32::from(needle))) }
 }
 
 /// Copies `len` bytes from `buf[src_start..src_start + len]` to `buf[dst_start..dst_start + len]`.
@@ -273,14 +274,9 @@ pub fn copy_within_bytes(buf: &mut [u8], src_start: usize, dst_start: usize, len
 #[must_use]
 pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     let base = haystack.as_ptr();
-    // SAFETY: `haystack` is valid for reads of `haystack.len()` bytes.
-    let found = unsafe { memchr(base, i32::from(needle), haystack.len()) };
-    if found.is_null() {
-        None
-    } else {
-        // SAFETY: `found` points within `haystack` at or after `base`.
-        Some(unsafe { found.offset_from_unsigned(base) })
-    }
+    // SAFETY: `haystack` is valid for reads of `haystack.len()` bytes, and any non-null
+    // pointer returned by `memchr` points within `haystack` at or after `base`.
+    unsafe { ptr_offset_opt(base, memchr(base, i32::from(needle), haystack.len())) }
 }
 
 /// Finds the byte offset of the last occurrence of `needle` in `haystack`.
@@ -288,14 +284,9 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 #[must_use]
 pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     let base = haystack.as_ptr();
-    // SAFETY: `haystack` is valid for reads of `haystack.len()` bytes.
-    let found = unsafe { memrchr(base, i32::from(needle), haystack.len()) };
-    if found.is_null() {
-        None
-    } else {
-        // SAFETY: `found` points within `haystack` at or after `base`.
-        Some(unsafe { found.offset_from_unsigned(base) })
-    }
+    // SAFETY: `haystack` is valid for reads of `haystack.len()` bytes, and any non-null
+    // pointer returned by `memrchr` points within `haystack` at or after `base`.
+    unsafe { ptr_offset_opt(base, memrchr(base, i32::from(needle), haystack.len())) }
 }
 
 /// Lexicographically compares two [`CStr`] values as unsigned byte sequences.

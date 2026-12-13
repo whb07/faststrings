@@ -4,60 +4,46 @@
 //! detected by `build.rs` as `cfg(faststrings_sanitizer)`) to [`crate::portable`] so Miri
 //! and `ASan` work cleanly out of the box on both stable and nightly Rust.
 
-#[cfg(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(miri),
-    not(faststrings_sanitizer)
-))]
-mod aarch64;
+macro_rules! arch_backend {
+    (
+        $( #[cfg($meta:meta)] mod $name:ident; )+
+        else => $fallback:path;
+    ) => {
+        $(
+            #[cfg($meta)]
+            mod $name;
+            #[cfg($meta)]
+            use $name as backend;
+        )+
+        #[cfg(not(any($($meta),+)))]
+        use $fallback as backend;
+    };
+}
 
-#[cfg(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(miri),
-    not(faststrings_sanitizer)
-))]
-pub use aarch64::{
-    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
-    strncmp, strnlen, strrchr,
-};
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(windows),
-    not(miri),
-    not(faststrings_sanitizer)
-))]
-mod x86_64;
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(windows),
-    not(miri),
-    not(faststrings_sanitizer)
-))]
-pub use x86_64::{
-    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
-    strncmp, strnlen, strrchr,
-};
-
-#[cfg(any(
-    not(all(
+arch_backend! {
+    #[cfg(all(
+        target_arch = "aarch64",
         target_endian = "little",
         target_pointer_width = "64",
-        any(target_arch = "aarch64", all(target_arch = "x86_64", not(windows)))
-    )),
-    miri,
-    faststrings_sanitizer
-))]
-pub use crate::portable::{
+        not(miri),
+        not(faststrings_sanitizer)
+    ))]
+    mod aarch64;
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(windows),
+        not(miri),
+        not(faststrings_sanitizer)
+    ))]
+    mod x86_64;
+
+    else => crate::portable;
+}
+
+pub use backend::{
     memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
     strncmp, strnlen, strrchr,
 };

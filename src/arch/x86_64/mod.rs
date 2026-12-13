@@ -19,13 +19,15 @@ mod avx2;
 mod sse2;
 
 #[cfg(all(target_feature = "avx2", not(faststrings_force_sse2)))]
-pub use avx2::{
-    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
-    strncmp, strnlen, strrchr,
-};
+use avx2 as backend;
 
 #[cfg(faststrings_force_sse2)]
-pub use sse2::{
+use sse2 as backend;
+
+#[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
+use dispatch as backend;
+
+pub use backend::{
     memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
     strncmp, strnlen, strrchr,
 };
@@ -131,9 +133,3 @@ mod dispatch {
     dispatch_stub!(#[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
     dispatch_stub!(strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
 }
-
-#[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
-pub use dispatch::{
-    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
-    strncmp, strnlen, strrchr,
-};

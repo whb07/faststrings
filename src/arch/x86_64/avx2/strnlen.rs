@@ -31,6 +31,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "vpmovmskb eax, ymm1",
         "test eax, eax",
         "je 10f",
+        "17:",
         "tzcnt eax, eax",
         "cmp rax, rsi",
         "cmova rax, rsi",
@@ -50,13 +51,12 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "jne 16f",
         "cmp rsi, 64",
         "jbe 19f",
-        // Tier 2.5: align `rcx` to 64B and compute remaining budget `r9 = rsi - (rcx - rdi) >= 1`.
+        // Tier 2.5: align `rcx` to 64B and compute remaining budget `r9 = (rdi + rsi) - rcx >= 1`.
         "lea rcx, [rdi + 64]",
         "and rcx, -64",
-        "mov r8, rcx",
-        "sub r8, rdi",
-        "mov r9, rsi",
-        "sub r9, r8",
+        "lea r8, [rdi + rsi]",
+        "mov r9, r8",
+        "sub r9, rcx",
         "cmp r9, 128",
         "jb 12f",
         // Fast unbounded Tier 2.5 (`r9 >= 128`): 4x 32B checks with zero per-chunk budget checks.
@@ -81,10 +81,8 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         // Branchless 128B alignment (`r9 > 128`, so `r9_new >= 1` is guaranteed).
         "sub rcx, -128",
         "and rcx, -128",
-        "mov r8, rcx",
-        "sub r8, rdi",
-        "mov r9, rsi",
-        "sub r9, r8",
+        "mov r9, r8",
+        "sub r9, rcx",
         "jmp 22f",
         // Tier 3: 128B-aligned 128B/iter folded-load `vpminub` loop (`128 | 4096`, page-safe).
         // Branches are separated across 32B op-cache windows (`jbe` at top, `je` at bottom),
@@ -185,7 +183,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "vpmovmskb eax, ymm1",
         "shr eax, cl",
         "test eax, eax",
-        "jne 82f",
+        "jne 17b",
         "mov r10d, 32",
         "sub r10d, ecx",
         "mov r9, rsi",
@@ -203,11 +201,5 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "sub r9, 32",
         "ja 81b",
         "jmp 19b",
-        "82:",
-        "tzcnt eax, eax",
-        "cmp rax, rsi",
-        "cmova rax, rsi",
-        "vzeroupper",
-        "ret",
     )
 }

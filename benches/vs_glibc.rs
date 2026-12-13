@@ -9,7 +9,7 @@
 //!
 //! Usage:
 //! ```text
-//! cargo bench --bench vs_glibc               # run all 7 functions (fleet + sweep)
+//! cargo bench --bench vs_glibc               # run all 14 functions (12 on non-Linux) (fleet + sweep)
 //! cargo bench --bench vs_glibc -- memcpy     # filter to specific function(s)
 //! cargo bench --bench vs_glibc -- --fleet    # fleet distribution summary only
 //! ```
@@ -440,15 +440,42 @@ fn bench_memcmp(sweep: bool, stats: &mut Stats) {
     }
 }
 
+struct StringArena {
+    buf: Vec<u8>,
+    offsets: Vec<usize>,
+    lens: Vec<usize>,
+}
+
+impl StringArena {
+    /// Clones `self.buf` and mutates 1 byte in 50% of strings (early mismatch on 25%,
+    /// uniform mismatch on 25%) for mixed-diff `strcmp`/`strncmp` fleet workloads.
+    fn clone_with_half_diffs(&self, seed: u64) -> Vec<u8> {
+        let mut out = self.buf.clone();
+        let mut rng = Rng::new(seed);
+        for (i, (&off, &len)) in self.offsets.iter().zip(&self.lens).enumerate() {
+            if len > 0 && i % 2 == 1 {
+                let pos = if i % 4 == 1 {
+                    rng.range(0, (len - 1).min(7))
+                } else {
+                    rng.range(0, len - 1)
+                };
+                out[off + pos] ^= 0x01;
+            }
+        }
+        out
+    }
+}
+
 /// Builds a packed arena of NUL-terminated strings sampled from the fleet size distribution.
-fn build_string_arena(seed: u64, insert_slash: bool) -> (Vec<u8>, Vec<usize>) {
+fn build_string_arena(seed: u64, insert_slash: bool) -> StringArena {
     let mut rng = Rng::new(seed);
-    let mut arena = Vec::with_capacity(256 * 1024);
+    let mut buf = Vec::with_capacity(256 * 1024);
     let mut offsets = Vec::with_capacity(TRACE_LEN);
+    let mut lens = Vec::with_capacity(TRACE_LEN);
     for _ in 0..TRACE_LEN {
         let pad = rng.range(0, 15);
-        arena.extend(core::iter::repeat_n(b'#', pad));
-        let off = arena.len();
+        buf.extend(core::iter::repeat_n(b'#', pad));
+        let off = buf.len();
         let len = sample_fleet_size(&mut rng);
         for i in 0..len {
             let ch = if insert_slash && i > 0 && (i % 19 == 7 || i + 5 == len) {
@@ -456,26 +483,27 @@ fn build_string_arena(seed: u64, insert_slash: bool) -> (Vec<u8>, Vec<usize>) {
             } else {
                 b'a' + (i % 26) as u8
             };
-            arena.push(ch);
+            buf.push(ch);
         }
-        arena.push(0);
+        buf.push(0);
         offsets.push(off);
+        lens.push(len);
     }
-    arena.resize(arena.len() + 128, b'z');
-    (arena, offsets)
+    buf.resize(buf.len() + 128, b'z');
+    StringArena { buf, offsets, lens }
 }
 
 fn bench_strlen(sweep: bool, stats: &mut Stats) {
     println!("\n=== strlen ===");
-    let (arena, offsets) = build_string_arena(0x4444_5555_6666_7777, false);
+    let arena = build_string_arena(0x4444_5555_6666_7777, false);
     let sf: StrlenFn = black_box(faststrings::strlen);
     let lc: StrlenFn = black_box(libc_strlen);
 
     let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
         let mut acc = 0usize;
         for _ in 0..FLEET_PASSES {
-            for &off in &offsets {
-                acc = acc.wrapping_add(unsafe { f(arena.as_ptr().add(off)) });
+            for &off in &arena.offsets {
+                acc = acc.wrapping_add(unsafe { f(arena.buf.as_ptr().add(off)) });
             }
         }
         black_box(acc);
@@ -510,11 +538,18 @@ fn bench_strlen(sweep: bool, stats: &mut Stats) {
     }
 }
 
-fn bench_strchr(sweep: bool, stats: &mut Stats) {
-    println!("\n=== strchr ===");
-    let (arena, offsets) = build_string_arena(0x5555_6666_7777_8888, true);
-    let sf: StrchrFn = black_box(faststrings::strchr);
-    let lc: StrchrFn = black_box(libc_strchr);
+fn bench_strchr_like(
+    name: &str,
+    seed: u64,
+    sf: StrchrFn,
+    lc: StrchrFn,
+    sweep: bool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} ===");
+    let arena = build_string_arena(seed, true);
+    let sf = black_box(sf);
+    let lc = black_box(lc);
 
     for &(label, needle) in &[
         ("FLEET hit ('/')", i32::from(b'/')),
@@ -523,8 +558,8 @@ fn bench_strchr(sweep: bool, stats: &mut Stats) {
         let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
             let mut acc = 0usize;
             for _ in 0..FLEET_PASSES {
-                for &off in &offsets {
-                    acc ^= unsafe { f(arena.as_ptr().add(off), needle) } as usize;
+                for &off in &arena.offsets {
+                    acc ^= unsafe { f(arena.buf.as_ptr().add(off), needle) } as usize;
                 }
             }
             black_box(acc);
@@ -562,7 +597,7 @@ fn bench_strchr(sweep: bool, stats: &mut Stats) {
 
 fn bench_strrchr(sweep: bool, stats: &mut Stats) {
     println!("\n=== strrchr ===");
-    let (arena, offsets) = build_string_arena(0x6666_7777_8888_9999, true);
+    let arena = build_string_arena(0x6666_7777_8888_9999, true);
     let sf: StrchrFn = black_box(faststrings::strrchr);
     let lc: StrchrFn = black_box(libc_strrchr);
 
@@ -573,8 +608,8 @@ fn bench_strrchr(sweep: bool, stats: &mut Stats) {
         let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
             let mut acc = 0usize;
             for _ in 0..FLEET_PASSES {
-                for &off in &offsets {
-                    acc ^= unsafe { f(arena.as_ptr().add(off), needle) } as usize;
+                for &off in &arena.offsets {
+                    acc ^= unsafe { f(arena.buf.as_ptr().add(off), needle) } as usize;
                 }
             }
             black_box(acc);
@@ -617,7 +652,7 @@ fn bench_strrchr(sweep: bool, stats: &mut Stats) {
 
 fn bench_strcpy(sweep: bool, stats: &mut Stats) {
     println!("\n=== strcpy ===");
-    let (arena, offsets) = build_string_arena(0x7777_8888_9999_AAAA, false);
+    let arena = build_string_arena(0x7777_8888_9999_AAAA, false);
     let mut dst = vec![0u8; 8192];
     let dst_ptr = dst.as_mut_ptr();
     let sf: StrcpyFn = black_box(faststrings::strcpy);
@@ -626,9 +661,9 @@ fn bench_strcpy(sweep: bool, stats: &mut Stats) {
     let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
         let mut acc = 0usize;
         for _ in 0..FLEET_PASSES {
-            for &off in &offsets {
+            for &off in &arena.offsets {
                 let da = off & 15;
-                acc ^= unsafe { f(dst_ptr.add(da), arena.as_ptr().add(off)) } as usize;
+                acc ^= unsafe { f(dst_ptr.add(da), arena.buf.as_ptr().add(off)) } as usize;
             }
         }
         black_box(acc);
@@ -744,13 +779,15 @@ fn bench_memchr_like(
     stats: &mut Stats,
 ) {
     println!("\n=== {name} ===");
-    let (arena, offsets) = build_string_arena(seed, true);
-    let mut ops = Vec::with_capacity(TRACE_LEN);
-    for &off in &offsets {
-        // Use exact string length from arena (bounded byte scan).
-        let len = unsafe { faststrings::strlen(arena.as_ptr().add(off)) };
-        ops.push((off, len));
-    }
+    let arena = build_string_arena(seed, true);
+    let sf = black_box(sf);
+    let lc = black_box(lc);
+    let ops: Vec<(usize, usize)> = arena
+        .offsets
+        .iter()
+        .copied()
+        .zip(arena.lens.iter().copied())
+        .collect();
 
     for &(label, needle) in &[
         ("FLEET hit ('/')", i32::from(b'/')),
@@ -760,7 +797,7 @@ fn bench_memchr_like(
             let mut acc = 0usize;
             for _ in 0..FLEET_PASSES {
                 for &(off, len) in &ops {
-                    acc ^= unsafe { f(arena.as_ptr().add(off), needle, len) } as usize;
+                    acc ^= unsafe { f(arena.buf.as_ptr().add(off), needle, len) } as usize;
                 }
             }
             black_box(acc);
@@ -797,21 +834,9 @@ fn bench_memchr_like(
 
 fn bench_strcmp(sweep: bool, stats: &mut Stats) {
     println!("\n=== strcmp ===");
-    let (arena_a, offsets) = build_string_arena(0x9999_AAAA_BBBB_CCCC, false);
-    let arena_b_eq = arena_a.clone();
-    let mut arena_b_mix = arena_a.clone();
-    let mut rng = Rng::new(0xAAAA_BBBB_CCCC_DDDD);
-    for (i, &off) in offsets.iter().enumerate() {
-        let len = unsafe { faststrings::strlen(arena_a.as_ptr().add(off)) };
-        if len > 0 && i % 2 == 1 {
-            let pos = if i % 4 == 1 {
-                rng.range(0, (len - 1).min(7))
-            } else {
-                rng.range(0, len - 1)
-            };
-            arena_b_mix[off + pos] ^= 0x01;
-        }
-    }
+    let arena_a = build_string_arena(0x9999_AAAA_BBBB_CCCC, false);
+    let arena_b_eq = arena_a.buf.clone();
+    let arena_b_mix = arena_a.clone_with_half_diffs(0xAAAA_BBBB_CCCC_DDDD);
 
     let sf: StrcmpFn = black_box(faststrings::strcmp);
     let lc: StrcmpFn = black_box(libc_strcmp);
@@ -823,9 +848,9 @@ fn bench_strcmp(sweep: bool, stats: &mut Stats) {
         let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
             let mut acc = 0i32;
             for _ in 0..FLEET_PASSES {
-                for &off in &offsets {
+                for &off in &arena_a.offsets {
                     acc = acc.wrapping_add(unsafe {
-                        f(arena_a.as_ptr().add(off), rhs.as_ptr().add(off))
+                        f(arena_a.buf.as_ptr().add(off), rhs.as_ptr().add(off))
                     });
                 }
             }
@@ -860,24 +885,16 @@ fn bench_strcmp(sweep: bool, stats: &mut Stats) {
 
 fn bench_strncmp(sweep: bool, stats: &mut Stats) {
     println!("\n=== strncmp ===");
-    let (arena_a, offsets) = build_string_arena(0xBBBB_CCCC_DDDD_EEEE, false);
-    let arena_b_eq = arena_a.clone();
-    let mut arena_b_mix = arena_a.clone();
-    let mut rng = Rng::new(0xCCCC_DDDD_EEEE_FFFF);
-    let mut ops = Vec::with_capacity(TRACE_LEN);
-    for (i, &off) in offsets.iter().enumerate() {
-        let len = unsafe { faststrings::strlen(arena_a.as_ptr().add(off)) };
-        if len > 0 && i % 2 == 1 {
-            let pos = if i % 4 == 1 {
-                rng.range(0, (len - 1).min(7))
-            } else {
-                rng.range(0, len - 1)
-            };
-            arena_b_mix[off + pos] ^= 0x01;
-        }
-        let max_n = if i % 3 == 0 { len } else { len + 64 };
-        ops.push((off, max_n));
-    }
+    let arena_a = build_string_arena(0xBBBB_CCCC_DDDD_EEEE, false);
+    let arena_b_eq = arena_a.buf.clone();
+    let arena_b_mix = arena_a.clone_with_half_diffs(0xCCCC_DDDD_EEEE_FFFF);
+    let ops: Vec<(usize, usize)> = arena_a
+        .offsets
+        .iter()
+        .zip(&arena_a.lens)
+        .enumerate()
+        .map(|(i, (&off, &len))| (off, if i % 3 == 0 { len } else { len + 64 }))
+        .collect();
 
     let sf: MemcmpFn = black_box(faststrings::strncmp);
     let lc: MemcmpFn = black_box(libc_strncmp);
@@ -891,7 +908,7 @@ fn bench_strncmp(sweep: bool, stats: &mut Stats) {
             for _ in 0..FLEET_PASSES {
                 for &(off, max_n) in &ops {
                     acc = acc.wrapping_add(unsafe {
-                        f(arena_a.as_ptr().add(off), rhs.as_ptr().add(off), max_n)
+                        f(arena_a.buf.as_ptr().add(off), rhs.as_ptr().add(off), max_n)
                     });
                 }
             }
@@ -931,11 +948,10 @@ fn bench_strncmp(sweep: bool, stats: &mut Stats) {
 
 fn bench_strnlen(sweep: bool, stats: &mut Stats) {
     println!("\n=== strnlen ===");
-    let (arena, offsets) = build_string_arena(0xDDDD_EEEE_FFFF_0001, false);
+    let arena = build_string_arena(0xDDDD_EEEE_FFFF_0001, false);
     let mut ops_nul = Vec::with_capacity(TRACE_LEN);
     let mut ops_cap = Vec::with_capacity(TRACE_LEN);
-    for &off in &offsets {
-        let len = unsafe { faststrings::strlen(arena.as_ptr().add(off)) };
+    for (&off, &len) in arena.offsets.iter().zip(&arena.lens) {
         ops_nul.push((off, len + 64));
         ops_cap.push((off, len));
     }
@@ -951,7 +967,7 @@ fn bench_strnlen(sweep: bool, stats: &mut Stats) {
             let mut acc = 0usize;
             for _ in 0..FLEET_PASSES {
                 for &(off, max_n) in ops {
-                    acc = acc.wrapping_add(unsafe { f(arena.as_ptr().add(off), max_n) });
+                    acc = acc.wrapping_add(unsafe { f(arena.buf.as_ptr().add(off), max_n) });
                 }
             }
             black_box(acc);
@@ -978,57 +994,6 @@ fn bench_strnlen(sweep: bool, stats: &mut Stats) {
                     let mut acc = 0usize;
                     for _ in 0..iters {
                         acc = acc.wrapping_add(unsafe { f(black_box(p), black_box(sz + 64)) });
-                    }
-                    black_box(acc);
-                });
-                stats.record_fixed(sz, tag, sf_ns, lc_ns);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn bench_strchrnul(sweep: bool, stats: &mut Stats) {
-    println!("\n=== strchrnul ===");
-    let (arena, offsets) = build_string_arena(0xEEEE_FFFF_0001_0002, true);
-    let sf: StrchrFn = black_box(faststrings::strchrnul);
-    let lc: StrchrFn = black_box(libc_strchrnul);
-
-    for &(label, needle) in &[
-        ("FLEET hit ('/')", i32::from(b'/')),
-        ("FLEET miss ('?')", i32::from(b'?')),
-    ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for _ in 0..FLEET_PASSES {
-                for &off in &offsets {
-                    acc ^= unsafe { f(arena.as_ptr().add(off), needle) } as usize;
-                }
-            }
-            black_box(acc);
-        });
-        stats.record_fleet(label, sf_ns, lc_ns);
-    }
-
-    if sweep {
-        let mut buf_alloc = AlignedBuf::new(8192, 64, b'a');
-        let buf = buf_alloc.as_mut_slice();
-        for &sz in SWEEP_SIZES {
-            let iters = sweep_iters(sz);
-            for (idx, &(tag, al)) in [("miss-al", 0usize), ("miss-unal", 5usize)]
-                .iter()
-                .enumerate()
-            {
-                if idx > 0 && !is_secondary_sweep_size(sz) {
-                    continue;
-                }
-                buf[al..al + sz].fill(b'a');
-                buf[al + sz] = 0;
-                let p = unsafe { buf.as_ptr().add(al) };
-                let (sf_ns, lc_ns) = measure_pair(iters, sf, lc, |f| {
-                    let mut acc = 0usize;
-                    for _ in 0..iters {
-                        acc ^= unsafe { f(black_box(p), black_box(i32::from(b'?'))) } as usize;
                     }
                     black_box(acc);
                 });
@@ -1072,7 +1037,14 @@ fn main() {
         bench_strlen(sweep, &mut stats);
     }
     if run("strchr") {
-        bench_strchr(sweep, &mut stats);
+        bench_strchr_like(
+            "strchr",
+            0x5555_6666_7777_8888,
+            faststrings::strchr,
+            libc_strchr,
+            sweep,
+            &mut stats,
+        );
     }
     if run("strrchr") {
         bench_strrchr(sweep, &mut stats);
@@ -1084,15 +1056,25 @@ fn main() {
         bench_memmove(sweep, &mut stats);
     }
     if run("memchr") {
-        let sf: MemchrFn = black_box(faststrings::memchr);
-        let lc: MemchrFn = black_box(libc_memchr);
-        bench_memchr_like("memchr", 0x8111_2222_3333_4444, sf, lc, sweep, &mut stats);
+        bench_memchr_like(
+            "memchr",
+            0x8111_2222_3333_4444,
+            faststrings::memchr,
+            libc_memchr,
+            sweep,
+            &mut stats,
+        );
     }
     #[cfg(target_os = "linux")]
     if run("memrchr") {
-        let sf: MemchrFn = black_box(faststrings::memrchr);
-        let lc: MemchrFn = black_box(libc_memrchr);
-        bench_memchr_like("memrchr", 0x8222_3333_4444_5555, sf, lc, sweep, &mut stats);
+        bench_memchr_like(
+            "memrchr",
+            0x8222_3333_4444_5555,
+            faststrings::memrchr,
+            libc_memrchr,
+            sweep,
+            &mut stats,
+        );
     }
     if run("strcmp") {
         bench_strcmp(sweep, &mut stats);
@@ -1105,7 +1087,14 @@ fn main() {
     }
     #[cfg(target_os = "linux")]
     if run("strchrnul") {
-        bench_strchrnul(sweep, &mut stats);
+        bench_strchr_like(
+            "strchrnul",
+            0xEEEE_FFFF_0001_0002,
+            faststrings::strchrnul,
+            libc_strchrnul,
+            sweep,
+            &mut stats,
+        );
     }
     stats.print_summary();
     println!(

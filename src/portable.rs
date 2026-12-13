@@ -55,14 +55,8 @@ pub unsafe extern "C" fn memcmp(lhs: *const u8, rhs: *const u8, len: usize) -> i
 
 #[must_use]
 pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
-    let mut idx = 0;
-    loop {
-        // SAFETY: Caller guarantees `s` is NUL-terminated in mapped memory.
-        if unsafe { ptr::read_volatile(s.add(idx)) } == 0 {
-            return idx;
-        }
-        idx += 1;
-    }
+    // SAFETY: Caller guarantees `s` is NUL-terminated (length <= `isize::MAX < usize::MAX`).
+    unsafe { strnlen(s, usize::MAX) }
 }
 
 #[must_use]
@@ -178,20 +172,8 @@ pub unsafe extern "C" fn memrchr(s: *const u8, c: i32, n: usize) -> *const u8 {
 
 #[must_use]
 pub unsafe extern "C" fn strcmp(lhs: *const u8, rhs: *const u8) -> i32 {
-    let mut i = 0;
-    loop {
-        // SAFETY: Caller guarantees both `lhs` and `rhs` are NUL-terminated.
-        let (a, b) = unsafe {
-            (
-                ptr::read_volatile(lhs.add(i)),
-                ptr::read_volatile(rhs.add(i)),
-            )
-        };
-        if a != b || a == 0 {
-            return i32::from(a) - i32::from(b);
-        }
-        i += 1;
-    }
+    // SAFETY: Caller guarantees both `lhs` and `rhs` are NUL-terminated (length <= `isize::MAX < usize::MAX`).
+    unsafe { strncmp(lhs, rhs, usize::MAX) }
 }
 
 #[must_use]

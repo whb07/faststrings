@@ -490,7 +490,9 @@ impl Vector for uint8x16_t {
     unsafe fn eq_or_nul(self, vc: Self) -> Self {
         // `cmhs(cmeq(x, vc), x)`: if `x == vc` then `0xFF >=u x` is true;
         // if `x == 0` then `>=u 0` is true; otherwise `0x00 >=u x` is false.
-        unsafe { vcgeq_u8(vceqq_u8(self, vc), self) }
+        // The barrier keeps LLVM from rewriting this as `cmeq` + `cmeq` +
+        // `orr`.
+        unsafe { vcgeq_u8(crate::arch::opaque_v128(vceqq_u8(self, vc)), self) }
     }
 
     #[inline(always)]

@@ -9,12 +9,13 @@ use core::arch::x86_64::*;
 use crate::arch::simd_api;
 use crate::find;
 use crate::mem::memrchr_g;
-use crate::scan::{
-    EqOrNul, InSet2OrNul, InSetOrNul, NotInSet, NotInSet2, first, has_zero_exact32,
-    has_zero_exact64, splat32, splat64,
-};
+use crate::scan::{EqOrNul, InSet2OrNul, InSetOrNul, NotInSet, NotInSet2, first};
+#[cfg(target_arch = "x86_64")]
+use crate::scan::{has_zero_exact32, has_zero_exact64, splat32, splat64};
 use crate::str::{find_nul_g, strlen_g};
-use crate::vector::{Mask, V128, Vector};
+#[cfg(target_arch = "x86_64")]
+use crate::vector::V128;
+use crate::vector::{Mask, Vector};
 
 simd_api! {
     /// C `strchr`: index of the first `c` in the string. For `c == 0` this
@@ -104,9 +105,145 @@ fn chr_or_nul<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
     unsafe { first::<V, _>(EqOrNul { p: s.as_ptr(), c }, s.len()) }
 }
 
+/// One bit per byte (in order) of four `0x00`/`0xFF` match vectors.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn movemask64(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t, d: uint8x16_t) -> u64 {
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: NEON is part of the AArch64 baseline; `BITS` is 16 bytes.
+    unsafe {
+        let bits = vld1q_u8(BITS.as_ptr());
+        let ab = vpaddq_u8(vandq_u8(a, bits), vandq_u8(b, bits));
+        let cd = vpaddq_u8(vandq_u8(c, bits), vandq_u8(d, bits));
+        let s = vpaddq_u8(ab, cd);
+        vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(s, s)), 0)
+    }
+}
+
+/// `strchr` on AArch64.
+///
+/// A C string passed as a slice usually ends exactly at its NUL, so the
+/// scan covers the body `[0, len)` with `len = n - 1` and a miss lands on
+/// the last byte: the candidate position is then always readable and one
+/// byte compare decides the result, whatever stopped the scan. Size classes
+/// are those of the body length; from 4 to 15 and from 33 to 80 bytes they
+/// have no data-dependent branch.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn strchr_neon(s: &[u8], c: u8) -> Option<usize> {
+    use crate::arch::opaque_usize;
+    use crate::arch::out_of_line;
+    use crate::scan::{Scan, first_after_block0, pair4};
+    let (p, n) = (s.as_ptr(), s.len());
+    let e = EqOrNul { p, c };
+    // SAFETY: every read lies inside `[0, n)`.
+    unsafe {
+        // Every class computes `len` and ends on its own: the barriers keep
+        // LLVM from hoisting the subtraction above the dispatch and from
+        // merging the epilogues behind a jump.
+        let fin = |pos: usize| (*p.add(pos) == c).then_some(pos);
+        if n < 5 {
+            out_of_line();
+            if n == 0 {
+                return None;
+            }
+            let len = n - 1;
+            // Probes at 0, `len / 2` and `len - 1` cover a body of up to
+            // three bytes.
+            let hit = |i: usize| {
+                let b = *p.add(i);
+                b == 0 || b == c
+            };
+            let mid = len >> 1;
+            let pos = if len == 0 || hit(0) {
+                0
+            } else if hit(mid) {
+                mid
+            } else if hit(len - 1) {
+                len - 1
+            } else {
+                len
+            };
+            return fin(pos);
+        }
+        if n < 9 {
+            out_of_line();
+            let len = opaque_usize(n) - 1;
+            // Lanes 0..4 are `[0, 4)`, lanes 4..8 are `[len - 4, len)`; the
+            // sentinel makes a miss read as lane 8, i.e. `len`.
+            let x = pair4(p, len);
+            let m = e.test(x, x).mask() | 1 << 32;
+            let back = if m as u16 == 0 {
+                len.wrapping_sub(8)
+            } else {
+                0
+            };
+            return fin(opaque_usize(back.wrapping_add(m.first_byte())));
+        }
+        if n < 17 {
+            out_of_line();
+            let len = opaque_usize(n) - 1;
+            // Lanes 0..8 are `[0, 8)`, lanes 8..16 are `[len - 8, len)`; a
+            // miss reads as lane 16, i.e. `len`.
+            let x = vld1q_lane_u64::<1>(
+                p.add(len - 8).cast(),
+                vreinterpretq_u64_u8(vcombine_u8(vld1_u8(p), vdup_n_u8(0))),
+            );
+            let x = vreinterpretq_u8_u64(x);
+            let m = e.test(x, x).mask();
+            let back = if m as u32 == 0 {
+                len.wrapping_sub(16)
+            } else {
+                0
+            };
+            return fin(opaque_usize(back.wrapping_add(m.first_byte())));
+        }
+        // Early hits leave before any dispatch on the length.
+        let m = e.block_mask::<uint8x16_t>(0);
+        if m != 0 {
+            out_of_line();
+            return fin(m.first_byte());
+        }
+        let len = opaque_usize(n) - 1;
+        if len <= 32 {
+            out_of_line();
+            // A miss reads as lane 16, i.e. `len`.
+            let m = e.block_mask::<uint8x16_t>(len - 16);
+            return fin(opaque_usize(len - 16 + m.first_byte()));
+        }
+        if len <= 80 {
+            out_of_line();
+            // Blocks at 16, `o1`, `len - 32` and `len - 16` cover
+            // `[16, len)`; the first match in that order is the first in
+            // the string (a tail block that starts before byte 32 only
+            // repeats bytes the earlier blocks ruled out).
+            let (o1, tail) = ((len - 16).min(32), len - 32);
+            let m = movemask64(
+                e.block::<uint8x16_t>(16),
+                e.block::<uint8x16_t>(o1),
+                e.block::<uint8x16_t>(tail),
+                e.block::<uint8x16_t>(tail + 16),
+            );
+            let i = m.trailing_zeros() as usize;
+            let front = if i < 16 { 16 } else { o1 - 16 };
+            // A miss is bit 64, i.e. `len`.
+            let base = if i < 32 { front } else { len.wrapping_sub(64) };
+            return fin(opaque_usize(base.wrapping_add(i)));
+        }
+        fin(first_after_block0::<uint8x16_t, _>(e, len).unwrap_or(len))
+    }
+}
+
 #[inline(always)]
 fn strchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
-    chr_or_nul::<V>(s, c).filter(|&i| unsafe { *s.as_ptr().add(i) } == c)
+    #[cfg(target_arch = "aarch64")]
+    {
+        strchr_neon(s, c)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        chr_or_nul::<V>(s, c).filter(|&i| unsafe { *s.as_ptr().add(i) } == c)
+    }
 }
 
 #[inline(always)]
@@ -122,6 +259,7 @@ fn resolve_before_nul<M: Mask>(mc: M, z: M, base: usize) -> Option<usize> {
 }
 
 /// Single-pass `strrchr` for `V::BYTES <= n <= 2 * V::BYTES` (`c != 0`).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn strrchr_2vec<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize> {
     let w = V::BYTES;
@@ -146,6 +284,7 @@ unsafe fn strrchr_2vec<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize
 
 /// Single-pass `strrchr` for `n <= 32` (`c != 0`): SWAR for `< 16` bytes and
 /// two 128-bit vectors for `16..=32` (stays off YMM registers on x86-64).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn strrchr_le32(p: *const u8, n: usize, c: u8) -> Option<usize> {
     // SAFETY: every read lies inside [0, n).
@@ -385,9 +524,155 @@ unsafe fn resolve_last_pair(off: usize, c0: uint8x16_t, c1: uint8x16_t, pm: u64)
     }
 }
 
+/// Nibble mask of `x`: the low two bits of a byte's nibble say it equals
+/// `c`, the high two bits that it is NUL (one `fmov` carries both facts).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn chr_nul_mask(x: uint8x16_t, vc: uint8x16_t) -> u64 {
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe { vbslq_u8(vdupq_n_u8(0x33), vceqq_u8(x, vc), vceqzq_u8(x)).mask() }
+}
+
+#[cfg(target_arch = "aarch64")]
+const NUL_BITS: u64 = 0xcccc_cccc_cccc_cccc;
+
+/// Match bits of a [`chr_nul_mask`] that lie before its first NUL.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn hits_before_nul(m: u64) -> u64 {
+    // A NUL byte is not a match (`c != 0`), so clearing from the lowest NUL
+    // bit up loses nothing below it; without a NUL the borrow keeps all.
+    m & !NUL_BITS & (m & NUL_BITS).wrapping_sub(1)
+}
+
+/// Byte lane of the highest set bit of a nonzero nibble mask.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn last_lane(m: u64) -> usize {
+    (63 - m.leading_zeros() as usize) >> 2
+}
+
+/// `strrchr` for `n <= 128` on AArch64 (`c != 0`).
+///
+/// A string passed as a slice usually ends at its NUL, so from 33 bytes on
+/// one test rules out a NUL before the last block and the rest is a
+/// reverse search. Returns `None` when an early NUL needs the general scan.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn strrchr_le128_neon(p: *const u8, n: usize, c: u8) -> Option<Option<usize>> {
+    use crate::arch::out_of_line;
+    use crate::scan::{pair4, pair8};
+    // SAFETY: every read lies inside `[0, n)`.
+    unsafe {
+        let vc = vdupq_n_u8(c);
+        if n < 4 {
+            out_of_line();
+            let (mut i, mut found) = (0, None);
+            while i < n {
+                let b = *p.add(i);
+                if b == 0 {
+                    break;
+                }
+                if b == c {
+                    found = Some(i);
+                }
+                i += 1;
+            }
+            return Some(found);
+        }
+        if n < 8 {
+            out_of_line();
+            // Lanes 0..4 are `[0, 4)`, lanes 4..8 are `[n - 4, n)`: lane
+            // order agrees with position order for both the first NUL and
+            // the last match before it.
+            let m = hits_before_nul(chr_nul_mask(pair4(p, n), vc) & 0xffff_ffff);
+            let i = last_lane(m | 1);
+            return Some((m != 0).then_some(if i >= 4 { i + n - 8 } else { i }));
+        }
+        if n <= 16 {
+            out_of_line();
+            let m = hits_before_nul(chr_nul_mask(pair8(p, n), vc));
+            let i = last_lane(m | 1);
+            return Some((m != 0).then_some(if i >= 8 { i + n - 16 } else { i }));
+        }
+        // From here on the classes are those of the body `[0, len)`: once
+        // it is known to hold no NUL, the last byte is a match exactly if
+        // it equals `c`, and otherwise the answer is the last match in the
+        // body.
+        let len = n - 1;
+        let eq = |v: uint8x16_t| vceqq_u8(v, vc);
+        if len <= 32 {
+            let v0 = vld1q_u8(p);
+            let v1 = vld1q_u8(p.add(len - 16));
+            if vminq_u8(v0, v1).has_zero_u8() {
+                out_of_line();
+                return None;
+            }
+            if *p.add(len) == c {
+                out_of_line();
+                return Some(Some(len));
+            }
+            let (m0, m1) = (eq(v0).mask(), eq(v1).mask());
+            let (m, base) = if m1 != 0 { (m1, len - 16) } else { (m0, 0) };
+            return Some((m != 0).then_some(base + last_lane(m | 1)));
+        }
+        let zero = vdupq_n_u8(0);
+        if len <= 64 {
+            out_of_line();
+            let v0 = vld1q_u8(p);
+            let v1 = vld1q_u8(p.add(16));
+            let v2 = vld1q_u8(p.add(len - 32));
+            let v3 = vld1q_u8(p.add(len - 16));
+            if vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3)).has_zero_u8() {
+                out_of_line();
+                return None;
+            }
+            if *p.add(len) == c {
+                out_of_line();
+                return Some(Some(len));
+            }
+            let t = eq(v3).mask();
+            if t != 0 {
+                return Some(Some(len - 16 + last_lane(t)));
+            }
+            let h = movemask64(eq(v0), eq(v1), eq(v2), zero);
+            let i = 63 - (h | 1).leading_zeros() as usize;
+            return Some((h != 0).then_some(if i >= 32 { i + len - 64 } else { i }));
+        }
+        let q = p.add(n - 64);
+        let (v0, v1) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+        let (v2, v3) = (vld1q_u8(p.add(32)), vld1q_u8(p.add(48)));
+        let (w0, w1) = (vld1q_u8(q), vld1q_u8(q.add(16)));
+        let (w2, w3) = (vld1q_u8(q.add(32)), vld1q_u8(q.add(48)));
+        let front = vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3));
+        let back = vminq_u8(vminq_u8(w0, w1), w2);
+        if vminq_u8(front, back).has_zero_u8() {
+            out_of_line();
+            return None;
+        }
+        let t = hits_before_nul(chr_nul_mask(w3, vc));
+        if t != 0 {
+            return Some(Some(n - 16 + last_lane(t)));
+        }
+        let h = movemask64(eq(w0), eq(w1), eq(w2), zero);
+        if h != 0 {
+            return Some(Some(n - 64 + 63 - h.leading_zeros() as usize));
+        }
+        let h = movemask64(eq(v0), eq(v1), eq(v2), eq(v3));
+        Some((h != 0).then(|| 63 - h.leading_zeros() as usize))
+    }
+}
+
+/// Everything [`strrchr_le128_neon`] leaves: long strings and short ones
+/// with an early NUL. One out-of-line function, so that the hot code makes
+/// a single tail call and needs no stack frame.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn strrchr_long_neon(s: &[u8], c: u8) -> Option<usize> {
+fn strrchr_slow_neon(s: &[u8], c: u8) -> Option<usize> {
+    if s.len() <= 128 {
+        // SAFETY: the slice is readable for its length (33..=128 here).
+        return unsafe { strrchr_short_neon(s.as_ptr(), s.len(), c) };
+    }
     let len = strlen_g::<uint8x16_t>(s);
     memrchr_g::<uint8x16_t>(&s[..len], c)
 }
@@ -400,15 +685,13 @@ fn strrchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
     let n = s.len();
     #[cfg(target_arch = "aarch64")]
     {
-        if n <= 32 {
-            // SAFETY: slice is readable for `n` bytes.
-            return unsafe { strrchr_le32(s.as_ptr(), n, c) };
-        }
         if n <= 128 {
             // SAFETY: slice is readable for `n` bytes.
-            return unsafe { strrchr_short_neon(s.as_ptr(), n, c) };
+            if let Some(r) = unsafe { strrchr_le128_neon(s.as_ptr(), n, c) } {
+                return r;
+            }
         }
-        strrchr_long_neon(s, c)
+        strrchr_slow_neon(s, c)
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -843,6 +1126,61 @@ mod tests {
         let mut long = std::vec![b'/'; 300];
         long[250] = 0;
         assert_eq!(strrchr(&long, b'/'), Some(249));
+    }
+
+    /// `strchr`/`strrchr` against a byte loop for every length up to 300,
+    /// with the NUL at the end (the size classes of the body), anywhere
+    /// else, or absent, and with matches up to the last byte.
+    #[test]
+    fn chr_and_rchr_every_size_class_and_nul_position() {
+        fn model(s: &[u8], c: u8) -> (Option<usize>, Option<usize>) {
+            let end = s.iter().position(|&b| b == 0);
+            let body = &s[..end.unwrap_or(s.len())];
+            if c == 0 {
+                return (end, end);
+            }
+            (
+                body.iter().position(|&b| b == c),
+                body.iter().rposition(|&b| b == c),
+            )
+        }
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as usize
+        };
+        for n in 0..=300usize {
+            for round in 0..48 {
+                let mut s: std::vec::Vec<u8> = (0..n).map(|_| b'a' + (next() % 5) as u8).collect();
+                // A sparse or dense sprinkling of the searched byte.
+                let hits = [0, 1, 2, n / 8 + 1][round % 4];
+                for _ in 0..hits.min(n) {
+                    s[next() % n] = b'#';
+                }
+                if n > 0 {
+                    match round % 6 {
+                        // The NUL as last byte, with or without a match
+                        // right before it.
+                        0..=2 => s[n - 1] = 0,
+                        // A match in the last byte and no NUL at all.
+                        3 => s[n - 1] = b'#',
+                        // A NUL anywhere (and maybe a second one).
+                        4 => {
+                            s[next() % n] = 0;
+                            s[next() % n] = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                for c in [b'#', b'a', b'z', 0] {
+                    let want = model(&s, c);
+                    assert_eq!(strchr(&s, c), want.0, "strchr n={n} c={c} {s:?}");
+                    assert_eq!(strrchr(&s, c), want.1, "strrchr n={n} c={c} {s:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -57,13 +57,11 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "cmp rdx, 64",
         "jbe 19f",
         // Tier 2.5: align `rcx` to 64B inside `[rdi + 1 .. rdi + 64]`; compute remaining budget
-        // `r10 = rdx - (rcx - rdi) >= 1` (wrap-free for all `rdx`, including `usize::MAX`).
+        // `r10 = (rdi + rdx) - rcx = rdx - (rcx - rdi) >= 1` (exact mod 2^64 up to `usize::MAX`).
         "lea rcx, [rdi + 64]",
         "and rcx, -64",
-        "mov r9, rcx",
-        "sub r9, rdi",
-        "mov r10, rdx",
-        "sub r10, r9",
+        "lea r10, [rdi + rdx]",
+        "sub r10, rcx",
         "cmp r10, 128",
         "jb 12f",
         // Fast sequential Tier 2.5 (`r10 >= 128`): each 32B check is strictly aligned and
@@ -86,13 +84,12 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "jne 29f",
         "cmp r10, 128",
         "je 19f",
-        // Branchless 128B alignment (`r10 > 128`, so `r10_new >= 1` is guaranteed).
-        "lea r8, [rcx + 128]",
-        "and r8, -128",
-        "mov r9, r8",
-        "sub r9, rcx",
-        "mov rcx, r8",
-        "sub r10, r9",
+        // Branchless 128B alignment (`r10 > 128`, so `r10_new = (r10 + rcx_old) - rcx_new >= 1`
+        // is exact mod 2^64 for all `rdx`, including `usize::MAX`).
+        "add r10, rcx",
+        "sub rcx, -128",
+        "and rcx, -128",
+        "sub r10, rcx",
         "jmp 22f",
         // Tier 3: 128B-aligned 128B/iter 4x-unrolled AVX2 loop (`128 | 4096`, strictly page-safe).
         // Separated loop branches (`jbe` at top, `je` at bottom) + fall-through match resolution.

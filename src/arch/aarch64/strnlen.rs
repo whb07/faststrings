@@ -22,7 +22,7 @@ use core::arch::naked_asm;
 pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
     naked_asm!(
         "hint #34", // bti c
-        "cbz x1, 18f",
+        "cbz x1, 19f",
         "and x2, x0, #0xfff",
         "cmp x2, #0xfc0",
         "b.hi 80f",
@@ -47,9 +47,6 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "add x0, x5, x3, lsr #2",
         "cmp x0, x1",
         "csel x0, x0, x1, lo",
-        "ret",
-        "18:",
-        "mov x0, #0",
         "ret",
         // Tier 2: bytes 32..63 (already verified page-safe by `0xfc0` check!).
         ".p2align 4",
@@ -126,6 +123,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "csel x3, x4, x3, eq",
         "add x5, x0, #16",
         "csel x0, x5, x0, eq",
+        "24:",
         "rbit x3, x3",
         "clz x3, x3",
         "add x0, x0, x3, lsr #2",
@@ -150,19 +148,18 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "csel x0, x0, x1, lo",
         "ret",
         "81:",
-        "and x5, x0, #15",
-        "mov x6, #16",
-        "sub x5, x6, x5", // bytes scanned in first granule (1..=16)
+        "add x2, x2, #16",
+        "sub x5, x2, x0", // bytes scanned in first granule (1..=16)
         "subs x9, x1, x5",
         "b.ls 19b",
         "82:",
-        "add x2, x2, #16",
         "tst x2, #63",
         "b.eq 21b",
         "ldr q0, [x2]",
         "uminv b1, v0.16b",
         "fmov w3, s1",
         "cbz w3, 83f",
+        "add x2, x2, #16",
         "subs x9, x9, #16",
         "b.hi 82b",
         "b 19b",
@@ -171,12 +168,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "shrn v0.8b, v0.8h, #4",
         "fmov x3, d0",
         "sub x0, x2, x0",
-        "rbit x3, x3",
-        "clz x3, x3",
-        "add x0, x0, x3, lsr #2",
-        "cmp x0, x1",
-        "csel x0, x0, x1, lo",
-        "ret",
+        "b 24b",
     )
 }
 
@@ -186,7 +178,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
 pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
     naked_asm!(
         "hint #34", // bti c
-        "cbz x1, 3f",
+        "cbz x1, 4f",
         "and x2, x0, #-16",
         "lsl x4, x0, #2",
         "ldr q0, [x2]",
@@ -202,18 +194,17 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "csel x0, x0, x1, lo",
         "ret",
         "1:",
-        "and x5, x0, #15",
-        "mov x6, #16",
-        "sub x5, x6, x5",
+        "add x2, x2, #16",
+        "sub x5, x2, x0",
         "subs x9, x1, x5",
         "b.ls 4f",
         ".p2align 4",
         "2:",
-        "add x2, x2, #16",
         "ldr q0, [x2]",
         "uminv b1, v0.16b",
         "fmov w3, s1",
         "cbz w3, 5f",
+        "add x2, x2, #16",
         "subs x9, x9, #16",
         "b.hi 2b",
         "4:",
@@ -229,9 +220,6 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "add x0, x0, x3, lsr #2",
         "cmp x0, x1",
         "csel x0, x0, x1, lo",
-        "ret",
-        "3:",
-        "mov x0, #0",
         "ret",
     )
 }

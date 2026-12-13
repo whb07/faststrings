@@ -1239,17 +1239,12 @@ fn test_memchr_and_memrchr_exhaustive() {
                 buf[start + pos] = b'Q';
                 let s = unsafe { buf.as_ptr().add(start) };
                 let expect = unsafe { s.add(pos) };
-                assert_eq!(
-                    unsafe { faststrings::memchr(s, i32::from(b'Q'), len) },
-                    expect,
-                    "memchr single pos={pos} len={len} al={al}"
-                );
-                // C11 §7.24.5.1: `n` may exceed allocation (including `usize::MAX`) when `c` is present.
-                for &huge_n in &[len + 64, isize::MAX as usize, usize::MAX] {
+                // C11 §7.24.5.1: `n` may match or exceed allocation (including `usize::MAX`) when `c` is present.
+                for &bound in &[len, len + 64, isize::MAX as usize, usize::MAX] {
                     assert_eq!(
-                        unsafe { faststrings::memchr(s, i32::from(b'Q'), huge_n) },
+                        unsafe { faststrings::memchr(s, i32::from(b'Q'), bound) },
                         expect,
-                        "memchr huge_n={huge_n} pos={pos} len={len} al={al}"
+                        "memchr single pos={pos} len={len} al={al} bound={bound}"
                     );
                 }
                 assert_eq!(
@@ -1432,6 +1427,33 @@ mod guard_pages {
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+unsafe fn check_memchr_oversized(
+    s: *const u8,
+    c: i32,
+    mapped_len: usize,
+    expect: *const u8,
+    ctx: &str,
+) {
+    for &bound in &[
+        mapped_len,
+        mapped_len + 1,
+        mapped_len + 32,
+        mapped_len + 64,
+        mapped_len + 128,
+        mapped_len + 256,
+        mapped_len + 4096,
+        isize::MAX as usize,
+        usize::MAX,
+    ] {
+        assert_eq!(
+            unsafe { faststrings::memchr(s, c, bound) },
+            expect,
+            "guard memchr ({ctx}) mapped_len={mapped_len} bound={bound}"
+        );
+    }
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 unsafe fn check_guard_string(s: *const u8, len: usize, side: &str) {
     assert_eq!(
         unsafe { faststrings::strlen(s) },
@@ -1470,20 +1492,8 @@ unsafe fn check_guard_string(s: *const u8, len: usize, side: &str) {
     }
     // C11 §7.24.5.1: `memchr` must stop at the terminating NUL without touching a right PROT_NONE
     // guard page even when `bound` extends well past the allocation (including `usize::MAX`).
-    for &bound in &[
-        len + 1,
-        len + 32,
-        len + 64,
-        len + 256,
-        len + 4096,
-        isize::MAX as usize,
-        usize::MAX,
-    ] {
-        assert_eq!(
-            unsafe { faststrings::memchr(s, 0, bound) },
-            unsafe { s.add(len) },
-            "{side} guard memchr NUL stop len={len} bound={bound}"
-        );
+    unsafe {
+        check_memchr_oversized(s, 0, len + 1, s.add(len), side);
     }
 }
 
@@ -1653,28 +1663,21 @@ fn test_bounded_and_memmove_guard_pages_no_sigsegv() {
                     );
                 }
             }
-            // C11 sequential-stop right against PROT_NONE: when `/` is present in `[0..len)`,
-            // oversized `n` (including `usize::MAX`) must find it without faulting on `s_end`.
+            // C11 sequential-stop right against PROT_NONE: oversized `n` (including `usize::MAX`)
+            // must find an earlier match or last-byte match without faulting on `s_end`.
             if len > 5 {
-                for &huge_n in &[len + 1, len + 64, len + 4096, usize::MAX] {
-                    assert_eq!(
-                        faststrings::memchr(s_r, i32::from(b'/'), huge_n),
-                        s_r.add(5),
-                        "guard memchr early hit huge_n={huge_n} len={len}"
-                    );
-                }
+                check_memchr_oversized(s_r, i32::from(b'/'), len, s_r.add(5), "early hit");
             }
-            // Match on the exact last mapped byte `s_end - 1` with `n` extending into `PROT_NONE`.
             if len > 0 {
                 let saved = *s_r.add(len - 1);
                 *s_r.add(len - 1) = b'!';
-                for &huge_n in &[len, len + 1, len + 32, len + 128, len + 4096, usize::MAX] {
-                    assert_eq!(
-                        faststrings::memchr(s_r, i32::from(b'!'), huge_n),
-                        s_r.add(len - 1),
-                        "guard memchr last-byte hit huge_n={huge_n} len={len}"
-                    );
-                }
+                check_memchr_oversized(
+                    s_r,
+                    i32::from(b'!'),
+                    len,
+                    s_r.add(len - 1),
+                    "last-byte hit",
+                );
                 *s_r.add(len - 1) = saved;
             }
 
@@ -1759,10 +1762,7 @@ fn test_page_cross_handoff_no_sigsegv() {
                         faststrings::memchr(s, i32::from(b'!'), usize::MAX),
                         s.add(post)
                     );
-                    assert_eq!(
-                        faststrings::memchr(s, i32::from(b'!'), post),
-                        core::ptr::null()
-                    );
+                    assert!(faststrings::memchr(s, i32::from(b'!'), post).is_null());
                     assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(post));
                     assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(post));
                     assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(post));

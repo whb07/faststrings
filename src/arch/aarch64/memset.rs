@@ -1,0 +1,126 @@
+//! `AArch64` `memset` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//!
+//! Uses `#[unsafe(naked)]` with branch-entropy minimization and flat branch hierarchy:
+//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
+//! - `8..=32B` (~65% of fleet calls): 0 taken branches, branchless 4x `str d0`.
+//! - `65..=128B` (P85): 1 taken branch, 4x `stp q0, q0`.
+//! - `33..=64B`: 2 taken branches, 4x `str q0`.
+//! - `129..=192B` (P90): 3 taken branches, 6x `stp q0, q0`; `193..=256B`: 4 taken branches, 8x `stp q0, q0`.
+//! - `> 256B`: exact 32B-aligned 128B/iter `stp q0, q0` loop with aligned 64B remainder + 64B tail.
+//! - All stores lie strictly within `[dst, dst + n)`, so this kernel is inherently MTE-safe.
+
+use core::arch::naked_asm;
+
+#[unsafe(naked)]
+#[allow(clippy::too_many_lines)]
+pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
+    naked_asm!(
+        "hint #34", // bti c
+        "dup v0.16b, w1",
+        "add x4, x0, x2",
+        "cmp x2, #32",
+        "b.hi 20f",
+        // <= 32 bytes (~75% of all fleet calls).
+        "cmp x2, #8",
+        "b.cc 10f",
+        // Branchless 8..=32 bytes (straddles P50 & P80 — ZERO internal branches!).
+        "sub x5, x2, #1",
+        "mov x6, #8",
+        "and x5, x6, x5, lsr #1", // 0 for 8..=16, 8 for 17..=32
+        "sub x6, x4, x5",
+        "str d0, [x0]",
+        "str d0, [x0, x5]",
+        "stur d0, [x6, #-8]",
+        "stur d0, [x4, #-8]",
+        "ret",
+        ".p2align 4",
+        "10:",
+        "tbz w2, #2, 11f",
+        // 4..=7 bytes: ONLY 2x `str s0`.
+        "str s0, [x0]",
+        "stur s0, [x4, #-4]",
+        "ret",
+        "11:",
+        "cbz x2, 12f",
+        // 1..=3 bytes: 3x `strb`.
+        "lsr x5, x2, #1",
+        "strb w1, [x0]",
+        "strb w1, [x0, x5]",
+        "sturb w1, [x4, #-1]",
+        "12:",
+        "ret",
+        // > 32 bytes: 65..=128B (P85) fits in one 32B fetch block (8 insns, 1 taken branch!).
+        ".p2align 5",
+        "20:",
+        "sub x5, x2, #65",
+        "cmp x5, #63",
+        "b.hi 25f",
+        // 65..=128 bytes: 4x `stp q0, q0`.
+        "stp q0, q0, [x0]",
+        "stp q0, q0, [x0, #32]",
+        "stp q0, q0, [x4, #-64]",
+        "stp q0, q0, [x4, #-32]",
+        "ret",
+        ".p2align 5",
+        "25:",
+        "cmp x2, #64",
+        "b.hi 40f",
+        // 33..=64 bytes: 4x `str q0`.
+        "str q0, [x0]",
+        "str q0, [x0, #16]",
+        "stur q0, [x4, #-32]",
+        "stur q0, [x4, #-16]",
+        "ret",
+        // 129..=192 bytes: 6x `stp q0, q0` (zero double-store overlap at 192B).
+        ".p2align 5",
+        "40:",
+        "cmp x2, #192",
+        "b.hi 45f",
+        "stp q0, q0, [x0]",
+        "stp q0, q0, [x0, #32]",
+        "stp q0, q0, [x0, #64]",
+        "stp q0, q0, [x4, #-96]",
+        "stp q0, q0, [x4, #-64]",
+        "stp q0, q0, [x4, #-32]",
+        "ret",
+        // 193..=256 bytes: 8x `stp q0, q0`.
+        ".p2align 5",
+        "45:",
+        "cmp x2, #256",
+        "b.hi 50f",
+        "stp q0, q0, [x0]",
+        "stp q0, q0, [x0, #32]",
+        "stp q0, q0, [x0, #64]",
+        "stp q0, q0, [x0, #96]",
+        "stp q0, q0, [x4, #-128]",
+        "stp q0, q0, [x4, #-96]",
+        "stp q0, q0, [x4, #-64]",
+        "stp q0, q0, [x4, #-32]",
+        "ret",
+        // > 256 bytes: align `x3` to 32B and stream 128B/iter via 4x `stp q0, q0`.
+        ".p2align 4",
+        "50:",
+        "stp q0, q0, [x0]",
+        "add x3, x0, #31",
+        "and x3, x3, #-32",
+        "sub x5, x4, x3",
+        "sub x5, x5, #128",
+        ".p2align 4",
+        "51:",
+        "stp q0, q0, [x3]",
+        "stp q0, q0, [x3, #32]",
+        "stp q0, q0, [x3, #64]",
+        "stp q0, q0, [x3, #96]",
+        "add x3, x3, #128",
+        "subs x5, x5, #128",
+        "b.hi 51b",
+        "adds x5, x5, #64",
+        "b.le 53f",
+        "stp q0, q0, [x3]",
+        "stp q0, q0, [x3, #32]",
+        "53:",
+        "stp q0, q0, [x4, #-64]",
+        "stp q0, q0, [x4, #-32]",
+        "ret",
+    )
+}

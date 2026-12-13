@@ -1,0 +1,17 @@
+//! `x86_64` AVX2 straight-assembly (`#[unsafe(naked)]`) kernels.
+
+mod memcmp;
+mod memcpy;
+mod memset;
+mod strchr;
+mod strcpy;
+mod strlen;
+mod strrchr;
+
+pub use memcmp::memcmp;
+pub use memcpy::memcpy;
+pub use memset::memset;
+pub use strchr::strchr;
+pub use strcpy::strcpy;
+pub use strlen::strlen;
+pub use strrchr::strrchr;

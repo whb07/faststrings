@@ -116,6 +116,130 @@ pub unsafe extern "C" fn strcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
     }
 }
 
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if n == 0 || core::ptr::eq(dst.cast_const(), src) {
+        return dst;
+    }
+    if (dst as usize) < (src as usize) {
+        let mut i = 0;
+        while i < n {
+            // SAFETY: Caller guarantees `[src, src + n)` and `[dst, dst + n)` are valid;
+            // forward copy is safe when `dst < src` or disjoint.
+            unsafe {
+                let b = ptr::read_volatile(src.add(i));
+                ptr::write_volatile(dst.add(i), b);
+            }
+            i += 1;
+        }
+    } else {
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            // SAFETY: Caller guarantees `[src, src + n)` and `[dst, dst + n)` are valid;
+            // backward copy is safe when `dst > src`.
+            unsafe {
+                let b = ptr::read_volatile(src.add(i));
+                ptr::write_volatile(dst.add(i), b);
+            }
+        }
+    }
+    dst
+}
+
+#[must_use]
+pub unsafe extern "C" fn memchr(s: *const u8, c: i32, n: usize) -> *const u8 {
+    let target = c as u8;
+    let mut i = 0;
+    while i < n {
+        // SAFETY: Caller guarantees `[s, s + n)` is valid for reads.
+        if unsafe { ptr::read_volatile(s.add(i)) } == target {
+            // SAFETY: `i < n` stays within `[s, s + n)`.
+            return unsafe { s.add(i) };
+        }
+        i += 1;
+    }
+    ptr::null()
+}
+
+#[must_use]
+pub unsafe extern "C" fn memrchr(s: *const u8, c: i32, n: usize) -> *const u8 {
+    let target = c as u8;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        // SAFETY: Caller guarantees `[s, s + n)` is valid for reads.
+        if unsafe { ptr::read_volatile(s.add(i)) } == target {
+            // SAFETY: `i < n` stays within `[s, s + n)`.
+            return unsafe { s.add(i) };
+        }
+    }
+    ptr::null()
+}
+
+#[must_use]
+pub unsafe extern "C" fn strcmp(lhs: *const u8, rhs: *const u8) -> i32 {
+    let mut i = 0;
+    loop {
+        // SAFETY: Caller guarantees both `lhs` and `rhs` are NUL-terminated.
+        let (a, b) = unsafe {
+            (
+                ptr::read_volatile(lhs.add(i)),
+                ptr::read_volatile(rhs.add(i)),
+            )
+        };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+        i += 1;
+    }
+}
+
+#[must_use]
+pub unsafe extern "C" fn strncmp(lhs: *const u8, rhs: *const u8, n: usize) -> i32 {
+    let mut i = 0;
+    while i < n {
+        // SAFETY: Caller guarantees readable bytes up to NUL or `n`.
+        let (a, b) = unsafe {
+            (
+                ptr::read_volatile(lhs.add(i)),
+                ptr::read_volatile(rhs.add(i)),
+            )
+        };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+        i += 1;
+    }
+    0
+}
+
+#[must_use]
+pub unsafe extern "C" fn strnlen(s: *const u8, maxlen: usize) -> usize {
+    let mut i = 0;
+    while i < maxlen {
+        // SAFETY: Caller guarantees readable bytes up to NUL or `maxlen`.
+        if unsafe { ptr::read_volatile(s.add(i)) } == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    maxlen
+}
+
+#[must_use]
+pub unsafe extern "C" fn strchrnul(mut s: *const u8, c: i32) -> *const u8 {
+    let target = c as u8;
+    loop {
+        // SAFETY: Caller guarantees `s` is NUL-terminated in mapped memory.
+        let byte = unsafe { ptr::read_volatile(s) };
+        if byte == target || byte == 0 {
+            return s;
+        }
+        // SAFETY: Advancing past a non-NUL byte stays inside the string.
+        s = unsafe { s.add(1) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +276,42 @@ mod tests {
         }
         assert_eq!(&dst[..17], s);
         assert_eq!(dst[17], 0xAA);
+
+        // New routines: memmove, memchr, memrchr, strcmp, strncmp, strnlen, strchrnul.
+        let mut ov = *b"0123456789abcdef";
+        unsafe {
+            assert_eq!(
+                memmove(ov.as_mut_ptr().add(2), ov.as_ptr(), 10),
+                ov.as_mut_ptr().add(2)
+            );
+        }
+        assert_eq!(&ov[..12], b"010123456789");
+        unsafe {
+            assert_eq!(
+                memmove(ov.as_mut_ptr(), ov.as_ptr().add(2), 10),
+                ov.as_mut_ptr()
+            );
+        }
+        assert_eq!(&ov[..10], b"0123456789");
+
+        unsafe {
+            assert_eq!(memchr(s.as_ptr(), i32::from(b'/'), 16), s.as_ptr().add(5));
+            assert!(memchr(s.as_ptr(), i32::from(b'/'), 5).is_null());
+            assert_eq!(memrchr(s.as_ptr(), i32::from(b'/'), 16), s.as_ptr().add(11));
+            assert_eq!(memrchr(s.as_ptr(), i32::from(b'/'), 10), s.as_ptr().add(5));
+            assert!(memrchr(s.as_ptr(), i32::from(b'Z'), 16).is_null());
+            assert_eq!(strcmp(c"abc".as_ptr().cast(), c"abc".as_ptr().cast()), 0);
+            assert!(strcmp(c"abc".as_ptr().cast(), c"abd".as_ptr().cast()) < 0);
+            assert!(strcmp(c"ab\x80".as_ptr().cast(), c"ab\x7f".as_ptr().cast()) > 0);
+            assert_eq!(
+                strncmp(c"abc".as_ptr().cast(), c"abd".as_ptr().cast(), 2),
+                0
+            );
+            assert!(strncmp(c"abc".as_ptr().cast(), c"abd".as_ptr().cast(), 3) < 0);
+            assert_eq!(strnlen(s.as_ptr(), 100), 16);
+            assert_eq!(strnlen(s.as_ptr(), 5), 5);
+            assert_eq!(strchrnul(s.as_ptr(), i32::from(b'/')), s.as_ptr().add(5));
+            assert_eq!(strchrnul(s.as_ptr(), i32::from(b'Z')), s.as_ptr().add(16));
+        }
     }
 }

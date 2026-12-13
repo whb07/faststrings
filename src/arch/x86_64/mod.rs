@@ -9,7 +9,8 @@
 //! - Generic `x86_64` builds: detect AVX2 + OSXSAVE/XGETBV once via CPUID, cache the
 //!   result in a relaxed `AtomicI8`, and dispatch via a 3-instruction `#[unsafe(naked)]`
 //!   tail-jump stub (`endbr64; cmp byte ptr [rip + state], 0; jg avx2_fn`) with zero
-//!   stack frame on the hot path.
+//!   stack frame on the hot path and 32-byte section alignment so `jg` never straddles a
+//!   32B/64B fetch boundary.
 
 #[cfg(not(faststrings_force_sse2))]
 mod avx2;
@@ -18,10 +19,16 @@ mod avx2;
 mod sse2;
 
 #[cfg(all(target_feature = "avx2", not(faststrings_force_sse2)))]
-pub use avx2::{memcmp, memcpy, memset, strchr, strcpy, strlen, strrchr};
+pub use avx2::{
+    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
+    strncmp, strnlen, strrchr,
+};
 
 #[cfg(faststrings_force_sse2)]
-pub use sse2::{memcmp, memcpy, memset, strchr, strcpy, strlen, strrchr};
+pub use sse2::{
+    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
+    strncmp, strnlen, strrchr,
+};
 
 #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
 mod dispatch {
@@ -75,9 +82,10 @@ mod dispatch {
     }
 
     // Generates a 3-instruction zero-frame tail-jump dispatch stub with Intel CET
-    // `endbr64` at +0. Pushing all three System V integer argument registers on the
-    // cold one-time probe path keeps `rsp` 16-byte aligned for 1-, 2-, and 3-arg
-    // functions alike.
+    // `endbr64` at +0. Trailing `.p2align 5` raises the function section alignment to
+    // 32B without inserting padding before `endbr64`, keeping `endbr64; cmp; jg` (17B)
+    // strictly inside a single 32B/64B fetch window. Pushing all three System V integer
+    // argument registers on the cold one-time probe path keeps `rsp` 16-byte aligned.
     macro_rules! dispatch_stub {
         ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
             $(#[$meta])*
@@ -98,6 +106,7 @@ mod dispatch {
                     "test al, al",
                     "jne {avx2_fn}",
                     "jmp {sse2_fn}",
+                    ".p2align 5",
                     state = sym AVX2_STATE,
                     avx2_fn = sym avx2::$name,
                     sse2_fn = sym sse2::$name,
@@ -108,13 +117,23 @@ mod dispatch {
     }
 
     dispatch_stub!(memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
     dispatch_stub!(memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
     dispatch_stub!(#[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+    dispatch_stub!(#[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+    dispatch_stub!(#[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
     dispatch_stub!(#[must_use] strlen(_s: *const u8) -> usize);
+    dispatch_stub!(#[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
     dispatch_stub!(#[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub!(#[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
     dispatch_stub!(#[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub!(#[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
+    dispatch_stub!(#[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
     dispatch_stub!(strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
 }
 
 #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
-pub use dispatch::{memcmp, memcpy, memset, strchr, strcpy, strlen, strrchr};
+pub use dispatch::{
+    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
+    strncmp, strnlen, strrchr,
+};

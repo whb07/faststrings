@@ -34,13 +34,32 @@ unsafe extern "C" {
     fn libc_strrchr(s: *const u8, c: c_int) -> *const u8;
     #[link_name = "strcpy"]
     fn libc_strcpy(dst: *mut u8, src: *const u8) -> *mut u8;
+    #[link_name = "memmove"]
+    fn libc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    #[link_name = "memchr"]
+    fn libc_memchr(s: *const u8, c: c_int, n: usize) -> *const u8;
+    #[cfg(target_os = "linux")]
+    #[link_name = "memrchr"]
+    fn libc_memrchr(s: *const u8, c: c_int, n: usize) -> *const u8;
+    #[link_name = "strcmp"]
+    fn libc_strcmp(a: *const u8, b: *const u8) -> c_int;
+    #[link_name = "strncmp"]
+    fn libc_strncmp(a: *const u8, b: *const u8, n: usize) -> c_int;
+    #[link_name = "strnlen"]
+    fn libc_strnlen(s: *const u8, maxlen: usize) -> usize;
+    #[cfg(target_os = "linux")]
+    #[link_name = "strchrnul"]
+    fn libc_strchrnul(s: *const u8, c: c_int) -> *const u8;
 }
 
 type MemcpyFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 type MemsetFn = unsafe extern "C" fn(*mut u8, c_int, usize) -> *mut u8;
 type MemcmpFn = unsafe extern "C" fn(*const u8, *const u8, usize) -> c_int;
+type MemchrFn = unsafe extern "C" fn(*const u8, c_int, usize) -> *const u8;
 type StrlenFn = unsafe extern "C" fn(*const u8) -> usize;
+type StrnlenFn = unsafe extern "C" fn(*const u8, usize) -> usize;
 type StrchrFn = unsafe extern "C" fn(*const u8, c_int) -> *const u8;
+type StrcmpFn = unsafe extern "C" fn(*const u8, *const u8) -> c_int;
 type StrcpyFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 
 struct Rng(u64);
@@ -646,6 +665,379 @@ fn bench_strcpy(sweep: bool, stats: &mut Stats) {
     }
 }
 
+fn bench_memmove(sweep: bool, stats: &mut Stats) {
+    println!("\n=== memmove ===");
+    let mut rng = Rng::new(0x8888_9999_AAAA_BBBB);
+    let mut buf_alloc = AlignedBuf::new(65536, 64, 0x5A);
+    let buf = buf_alloc.as_mut_slice();
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(41) ^ 0x3C) as u8;
+    }
+
+    let mut ops_ov = Vec::with_capacity(TRACE_LEN);
+    let mut ops_disj = Vec::with_capacity(TRACE_LEN);
+    for i in 0..TRACE_LEN {
+        let len = sample_fleet_size(&mut rng);
+        let sa = rng.range(64, 4095);
+        let shift = rng.range(1, 31);
+        let da = if i % 2 == 0 { sa + shift } else { sa - shift };
+        ops_ov.push((da, sa, len));
+        ops_disj.push((sa + 8192, sa, len));
+    }
+
+    let ptr = buf.as_mut_ptr();
+    let sf: MemcpyFn = black_box(faststrings::memmove);
+    let lc: MemcpyFn = black_box(libc_memmove);
+
+    for &(label, ops) in &[
+        ("FLEET overlap (fwd+bwd)", ops_ov.as_slice()),
+        ("FLEET disjoint", ops_disj.as_slice()),
+    ] {
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut acc = 0usize;
+            for _ in 0..FLEET_PASSES {
+                for &(da, sa, len) in ops {
+                    let r = unsafe { f(ptr.add(da), ptr.add(sa), len) };
+                    acc ^= r as usize;
+                }
+            }
+            black_box(acc);
+        });
+        stats.record_fleet(label, sf_ns, lc_ns);
+    }
+
+    if sweep {
+        for &sz in SWEEP_SIZES {
+            let iters = sweep_iters(sz);
+            for (idx, &(tag, da, sa)) in [
+                ("bwd-overlap", 71usize, 64usize),
+                ("fwd-overlap", 57usize, 64usize),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if idx > 0 && !is_secondary_sweep_size(sz) {
+                    continue;
+                }
+                let d = unsafe { ptr.add(da) };
+                let s = unsafe { ptr.add(sa) };
+                let (sf_ns, lc_ns) = measure_pair(iters, sf, lc, |f| {
+                    let mut acc = 0usize;
+                    for _ in 0..iters {
+                        let r = unsafe { f(black_box(d), black_box(s), black_box(sz)) };
+                        acc ^= r as usize;
+                    }
+                    black_box(acc);
+                });
+                stats.record_fixed(sz, tag, sf_ns, lc_ns);
+            }
+        }
+    }
+}
+
+fn bench_memchr_like(
+    name: &str,
+    seed: u64,
+    sf: MemchrFn,
+    lc: MemchrFn,
+    sweep: bool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} ===");
+    let (arena, offsets) = build_string_arena(seed, true);
+    let mut ops = Vec::with_capacity(TRACE_LEN);
+    for &off in &offsets {
+        // Use exact string length from arena (bounded byte scan).
+        let len = unsafe { faststrings::strlen(arena.as_ptr().add(off)) };
+        ops.push((off, len));
+    }
+
+    for &(label, needle) in &[
+        ("FLEET hit ('/')", i32::from(b'/')),
+        ("FLEET miss ('?')", i32::from(b'?')),
+    ] {
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut acc = 0usize;
+            for _ in 0..FLEET_PASSES {
+                for &(off, len) in &ops {
+                    acc ^= unsafe { f(arena.as_ptr().add(off), needle, len) } as usize;
+                }
+            }
+            black_box(acc);
+        });
+        stats.record_fleet(label, sf_ns, lc_ns);
+    }
+
+    if sweep {
+        let mut buf_alloc = AlignedBuf::new(8192, 64, b'a');
+        let buf = buf_alloc.as_mut_slice();
+        for &sz in SWEEP_SIZES {
+            let iters = sweep_iters(sz);
+            for (idx, &(tag, al)) in [("miss-al", 0usize), ("miss-unal", 5usize)]
+                .iter()
+                .enumerate()
+            {
+                if idx > 0 && !is_secondary_sweep_size(sz) {
+                    continue;
+                }
+                let p = unsafe { buf.as_ptr().add(al) };
+                let (sf_ns, lc_ns) = measure_pair(iters, sf, lc, |f| {
+                    let mut acc = 0usize;
+                    for _ in 0..iters {
+                        acc ^= unsafe { f(black_box(p), black_box(i32::from(b'?')), black_box(sz)) }
+                            as usize;
+                    }
+                    black_box(acc);
+                });
+                stats.record_fixed(sz, tag, sf_ns, lc_ns);
+            }
+        }
+    }
+}
+
+fn bench_strcmp(sweep: bool, stats: &mut Stats) {
+    println!("\n=== strcmp ===");
+    let (arena_a, offsets) = build_string_arena(0x9999_AAAA_BBBB_CCCC, false);
+    let arena_b_eq = arena_a.clone();
+    let mut arena_b_mix = arena_a.clone();
+    let mut rng = Rng::new(0xAAAA_BBBB_CCCC_DDDD);
+    for (i, &off) in offsets.iter().enumerate() {
+        let len = unsafe { faststrings::strlen(arena_a.as_ptr().add(off)) };
+        if len > 0 && i % 2 == 1 {
+            let pos = if i % 4 == 1 {
+                rng.range(0, (len - 1).min(7))
+            } else {
+                rng.range(0, len - 1)
+            };
+            arena_b_mix[off + pos] ^= 0x01;
+        }
+    }
+
+    let sf: StrcmpFn = black_box(faststrings::strcmp);
+    let lc: StrcmpFn = black_box(libc_strcmp);
+
+    for &(label, rhs) in &[
+        ("FLEET equal", arena_b_eq.as_slice()),
+        ("FLEET mixed (50% diff)", arena_b_mix.as_slice()),
+    ] {
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut acc = 0i32;
+            for _ in 0..FLEET_PASSES {
+                for &off in &offsets {
+                    acc = acc.wrapping_add(unsafe {
+                        f(arena_a.as_ptr().add(off), rhs.as_ptr().add(off))
+                    });
+                }
+            }
+            black_box(acc);
+        });
+        stats.record_fleet(label, sf_ns, lc_ns);
+    }
+
+    if sweep {
+        let mut a_alloc = AlignedBuf::new(8192, 64, b'a');
+        let mut b_alloc = AlignedBuf::new(8192, 2112, b'a');
+        let a = a_alloc.as_mut_slice();
+        let b = b_alloc.as_mut_slice();
+        for &sz in SWEEP_SIZES {
+            let iters = sweep_iters(sz);
+            a[..sz].fill(b'a');
+            b[..sz].fill(b'a');
+            a[sz] = 0;
+            b[sz] = 0;
+            let (sf_ns, lc_ns) = measure_pair(iters, sf, lc, |f| {
+                let mut acc = 0i32;
+                for _ in 0..iters {
+                    acc = acc
+                        .wrapping_add(unsafe { f(black_box(a.as_ptr()), black_box(b.as_ptr())) });
+                }
+                black_box(acc);
+            });
+            stats.record_fixed(sz, "equal", sf_ns, lc_ns);
+        }
+    }
+}
+
+fn bench_strncmp(sweep: bool, stats: &mut Stats) {
+    println!("\n=== strncmp ===");
+    let (arena_a, offsets) = build_string_arena(0xBBBB_CCCC_DDDD_EEEE, false);
+    let arena_b_eq = arena_a.clone();
+    let mut arena_b_mix = arena_a.clone();
+    let mut rng = Rng::new(0xCCCC_DDDD_EEEE_FFFF);
+    let mut ops = Vec::with_capacity(TRACE_LEN);
+    for (i, &off) in offsets.iter().enumerate() {
+        let len = unsafe { faststrings::strlen(arena_a.as_ptr().add(off)) };
+        if len > 0 && i % 2 == 1 {
+            let pos = if i % 4 == 1 {
+                rng.range(0, (len - 1).min(7))
+            } else {
+                rng.range(0, len - 1)
+            };
+            arena_b_mix[off + pos] ^= 0x01;
+        }
+        let max_n = if i % 3 == 0 { len } else { len + 64 };
+        ops.push((off, max_n));
+    }
+
+    let sf: MemcmpFn = black_box(faststrings::strncmp);
+    let lc: MemcmpFn = black_box(libc_strncmp);
+
+    for &(label, rhs) in &[
+        ("FLEET equal", arena_b_eq.as_slice()),
+        ("FLEET mixed (50% diff)", arena_b_mix.as_slice()),
+    ] {
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut acc = 0i32;
+            for _ in 0..FLEET_PASSES {
+                for &(off, max_n) in &ops {
+                    acc = acc.wrapping_add(unsafe {
+                        f(arena_a.as_ptr().add(off), rhs.as_ptr().add(off), max_n)
+                    });
+                }
+            }
+            black_box(acc);
+        });
+        stats.record_fleet(label, sf_ns, lc_ns);
+    }
+
+    if sweep {
+        let mut a_alloc = AlignedBuf::new(8192, 64, b'a');
+        let mut b_alloc = AlignedBuf::new(8192, 2112, b'a');
+        let a = a_alloc.as_mut_slice();
+        let b = b_alloc.as_mut_slice();
+        for &sz in SWEEP_SIZES {
+            let iters = sweep_iters(sz);
+            a[..sz].fill(b'a');
+            b[..sz].fill(b'a');
+            a[sz] = 0;
+            b[sz] = 0;
+            let (sf_ns, lc_ns) = measure_pair(iters, sf, lc, |f| {
+                let mut acc = 0i32;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(unsafe {
+                        f(
+                            black_box(a.as_ptr()),
+                            black_box(b.as_ptr()),
+                            black_box(sz + 32),
+                        )
+                    });
+                }
+                black_box(acc);
+            });
+            stats.record_fixed(sz, "equal", sf_ns, lc_ns);
+        }
+    }
+}
+
+fn bench_strnlen(sweep: bool, stats: &mut Stats) {
+    println!("\n=== strnlen ===");
+    let (arena, offsets) = build_string_arena(0xDDDD_EEEE_FFFF_0001, false);
+    let mut ops_nul = Vec::with_capacity(TRACE_LEN);
+    let mut ops_cap = Vec::with_capacity(TRACE_LEN);
+    for &off in &offsets {
+        let len = unsafe { faststrings::strlen(arena.as_ptr().add(off)) };
+        ops_nul.push((off, len + 64));
+        ops_cap.push((off, len));
+    }
+
+    let sf: StrnlenFn = black_box(faststrings::strnlen);
+    let lc: StrnlenFn = black_box(libc_strnlen);
+
+    for &(label, ops) in &[
+        ("FLEET (NUL < max)", ops_nul.as_slice()),
+        ("FLEET (bounded max)", ops_cap.as_slice()),
+    ] {
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut acc = 0usize;
+            for _ in 0..FLEET_PASSES {
+                for &(off, max_n) in ops {
+                    acc = acc.wrapping_add(unsafe { f(arena.as_ptr().add(off), max_n) });
+                }
+            }
+            black_box(acc);
+        });
+        stats.record_fleet(label, sf_ns, lc_ns);
+    }
+
+    if sweep {
+        let mut buf_alloc = AlignedBuf::new(8192, 64, b'a');
+        let buf = buf_alloc.as_mut_slice();
+        for &sz in SWEEP_SIZES {
+            let iters = sweep_iters(sz);
+            for (idx, &(tag, al)) in [("aligned", 0usize), ("unaligned", 5usize)]
+                .iter()
+                .enumerate()
+            {
+                if idx > 0 && !is_secondary_sweep_size(sz) {
+                    continue;
+                }
+                buf[al..al + sz].fill(b'a');
+                buf[al + sz] = 0;
+                let p = unsafe { buf.as_ptr().add(al) };
+                let (sf_ns, lc_ns) = measure_pair(iters, sf, lc, |f| {
+                    let mut acc = 0usize;
+                    for _ in 0..iters {
+                        acc = acc.wrapping_add(unsafe { f(black_box(p), black_box(sz + 64)) });
+                    }
+                    black_box(acc);
+                });
+                stats.record_fixed(sz, tag, sf_ns, lc_ns);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bench_strchrnul(sweep: bool, stats: &mut Stats) {
+    println!("\n=== strchrnul ===");
+    let (arena, offsets) = build_string_arena(0xEEEE_FFFF_0001_0002, true);
+    let sf: StrchrFn = black_box(faststrings::strchrnul);
+    let lc: StrchrFn = black_box(libc_strchrnul);
+
+    for &(label, needle) in &[
+        ("FLEET hit ('/')", i32::from(b'/')),
+        ("FLEET miss ('?')", i32::from(b'?')),
+    ] {
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut acc = 0usize;
+            for _ in 0..FLEET_PASSES {
+                for &off in &offsets {
+                    acc ^= unsafe { f(arena.as_ptr().add(off), needle) } as usize;
+                }
+            }
+            black_box(acc);
+        });
+        stats.record_fleet(label, sf_ns, lc_ns);
+    }
+
+    if sweep {
+        let mut buf_alloc = AlignedBuf::new(8192, 64, b'a');
+        let buf = buf_alloc.as_mut_slice();
+        for &sz in SWEEP_SIZES {
+            let iters = sweep_iters(sz);
+            for (idx, &(tag, al)) in [("miss-al", 0usize), ("miss-unal", 5usize)]
+                .iter()
+                .enumerate()
+            {
+                if idx > 0 && !is_secondary_sweep_size(sz) {
+                    continue;
+                }
+                buf[al..al + sz].fill(b'a');
+                buf[al + sz] = 0;
+                let p = unsafe { buf.as_ptr().add(al) };
+                let (sf_ns, lc_ns) = measure_pair(iters, sf, lc, |f| {
+                    let mut acc = 0usize;
+                    for _ in 0..iters {
+                        acc ^= unsafe { f(black_box(p), black_box(i32::from(b'?'))) } as usize;
+                    }
+                    black_box(acc);
+                });
+                stats.record_fixed(sz, tag, sf_ns, lc_ns);
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let fleet_only = args.iter().any(|a| a == "--fleet");
@@ -687,6 +1079,33 @@ fn main() {
     }
     if run("strcpy") {
         bench_strcpy(sweep, &mut stats);
+    }
+    if run("memmove") {
+        bench_memmove(sweep, &mut stats);
+    }
+    if run("memchr") {
+        let sf: MemchrFn = black_box(faststrings::memchr);
+        let lc: MemchrFn = black_box(libc_memchr);
+        bench_memchr_like("memchr", 0x8111_2222_3333_4444, sf, lc, sweep, &mut stats);
+    }
+    #[cfg(target_os = "linux")]
+    if run("memrchr") {
+        let sf: MemchrFn = black_box(faststrings::memrchr);
+        let lc: MemchrFn = black_box(libc_memrchr);
+        bench_memchr_like("memrchr", 0x8222_3333_4444_5555, sf, lc, sweep, &mut stats);
+    }
+    if run("strcmp") {
+        bench_strcmp(sweep, &mut stats);
+    }
+    if run("strncmp") {
+        bench_strncmp(sweep, &mut stats);
+    }
+    if run("strnlen") {
+        bench_strnlen(sweep, &mut stats);
+    }
+    #[cfg(target_os = "linux")]
+    if run("strchrnul") {
+        bench_strchrnul(sweep, &mut stats);
     }
     stats.print_summary();
     println!(

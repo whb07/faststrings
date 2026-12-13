@@ -1,7 +1,7 @@
 //! Wide memory functions (`<wchar.h>` `wmem*`) on `wchar_t` slices.
 
 use crate::arch::simd_api;
-use crate::scan::{WEq, WMismatch, first, last, wide_splat};
+use crate::scan::{WEq, WMismatch, first, last, wide_pattern32};
 use crate::types::wchar_t;
 use crate::vector::Vector;
 
@@ -35,7 +35,7 @@ pub(crate) fn fill_g<V: Vector>(dest: &mut [wchar_t], c: wchar_t) {
             }
             return;
         }
-        wide_splat::<V>(c).fill_vec(p, n);
+        V::fill_u32(p, wide_pattern32(c), n);
     }
 }
 

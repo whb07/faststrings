@@ -6,9 +6,9 @@
 //! - below 16 bytes: pure GPR/SWAR for common predicates (zero XMM/YMM),
 //!   SSE2 pair loads for the general fallback;
 //! - 16..32 bytes (AVX2): two 128-bit XMM checks (no `vinserti128`, no YMM);
-//! - 32 bytes and above: immediate first-vector check (early-exit fast path),
-//!   branch-light unrolled paths up to 256 bytes, and a 64B-aligned
-//!   8-vector (256-byte) unrolled hot loop above that.
+//! - 32 bytes and above: branch-light unrolled paths up to `9 * V::BYTES`
+//!   (288 bytes on AVX2), and an immediate first-vector check followed by a
+//!   `V::BYTES`-aligned 8-vector (256-byte) unrolled hot loop above that.
 //!
 //! Every C function that searches or compares (memchr, strlen, strchr,
 //! memcmp, strcmp, strcasecmp, strspn, wcslen, wcscmp, ...) is one small
@@ -18,7 +18,7 @@
 use core::arch::x86_64::*;
 
 use crate::types::wchar_t;
-use crate::vector::{Vector, to_lower};
+use crate::vector::Vector;
 
 // ---------------------------------------------------------------------------
 // SWAR helpers (little-endian x86_64)
@@ -127,16 +127,23 @@ pub(crate) trait Scan: Copy {
         }
     }
 
-    /// Whether any of the four vectors from byte `i` matches.
+    /// Bitwise OR of the four match vectors starting at byte `i`.
     #[inline(always)]
-    unsafe fn any4<V: Vector>(self, i: usize) -> bool {
+    unsafe fn or4<V: Vector>(self, i: usize) -> V {
         let w = V::BYTES;
         // SAFETY: forwarded from the caller.
         unsafe {
             let (a, b) = (self.block::<V>(i), self.block::<V>(i + w));
             let (c, d) = (self.block::<V>(i + 2 * w), self.block::<V>(i + 3 * w));
-            a.or(b).or(c.or(d)).mask() != 0
+            a.or(b).or(c.or(d))
         }
+    }
+
+    /// Whether any of the four vectors from byte `i` matches.
+    #[inline(always)]
+    unsafe fn any4<V: Vector>(self, i: usize) -> bool {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.or4::<V>(i).mask() != 0 }
     }
 
     /// Whether any of the eight vectors from byte `i` matches.
@@ -245,7 +252,7 @@ fn high64(mask: u64, unit: usize) -> usize {
 // Drivers
 // ---------------------------------------------------------------------------
 
-/// Long scans switch to `2 * V::BYTES`-aligned loads of the primary input.
+/// Long reverse scans (`last`) switch to `2 * V::BYTES`-aligned loads.
 const ALIGN_MIN: usize = 512;
 
 /// Finds the first match inside the 4-vector group `[base, base + 4 * w)`.
@@ -263,6 +270,20 @@ unsafe fn resolve4<V: Vector, S: Scan>(s: S, base: usize) -> Option<usize> {
             return Some(base + 2 * w + m.trailing_zeros() as usize);
         }
         None
+    }
+}
+
+/// Finds the first match inside the 8-vector group `[base, base + 8 * w)`.
+#[inline(always)]
+unsafe fn resolve8<V: Vector, S: Scan>(s: S, base: usize) -> Option<usize> {
+    let w = V::BYTES;
+    let base = crate::arch::opaque_usize(base);
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        if s.any4::<V>(base) {
+            return resolve4::<V, S>(s, base);
+        }
+        resolve4::<V, S>(s, base + 4 * w)
     }
 }
 
@@ -309,17 +330,21 @@ pub(crate) unsafe fn first<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> 
         }
         if n <= 2 * w {
             let m = s.block_mask::<V>(0);
-            if m != 0 {
-                return Some(m.trailing_zeros() as usize);
+            if m == 0 {
+                let m = s.block_mask::<V>(n - w);
+                return (m != 0).then(|| n - w + m.trailing_zeros() as usize);
             }
-            let m = s.block_mask::<V>(n - w);
-            return (m != 0).then(|| n - w + m.trailing_zeros() as usize);
+            return Some(m.trailing_zeros() as usize);
         }
         if n <= 9 * w {
-            if n <= 4 * w {
-                let m = s.block_mask2::<V>(0);
+            if n < 4 * w {
+                let m = s.block_mask::<V>(0);
                 if m != 0 {
                     return Some(m.trailing_zeros() as usize);
+                }
+                let m = s.block_mask::<V>(w);
+                if m != 0 {
+                    return Some(w + m.trailing_zeros() as usize);
                 }
                 if n <= 3 * w {
                     let m = s.block_mask::<V>(n - w);
@@ -328,56 +353,46 @@ pub(crate) unsafe fn first<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> 
                 let m = s.block_mask2::<V>(n - 2 * w);
                 return (m != 0).then(|| n - 2 * w + m.trailing_zeros() as usize);
             }
-            if s.any4::<V>(0) {
-                return resolve4::<V, S>(s, crate::arch::opaque_usize(0));
-            }
-            if n <= 5 * w {
-                let m = s.block_mask::<V>(n - w);
-                return (m != 0).then(|| n - w + m.trailing_zeros() as usize);
-            }
-            if n <= 8 * w {
+            if n < 8 * w {
+                if s.any4::<V>(0) {
+                    return resolve4::<V, S>(s, crate::arch::opaque_usize(0));
+                }
+                if n <= 5 * w {
+                    if n > 4 * w {
+                        let m = s.block_mask::<V>(n - w);
+                        return (m != 0).then(|| n - w + m.trailing_zeros() as usize);
+                    }
+                    return None;
+                }
+                // 5*w < n < 8*w: second 4-vector check covering `[n - 4*w, n)`.
                 let base = n - 4 * w;
                 if s.any4::<V>(base) {
                     return resolve4::<V, S>(s, crate::arch::opaque_usize(base));
                 }
                 return None;
             }
-            if s.any4::<V>(4 * w) {
-                return resolve4::<V, S>(s, crate::arch::opaque_usize(4 * w));
+            // 8*w <= n <= 9*w.
+            if s.any8::<V>(0) {
+                return resolve8::<V, S>(s, 0);
             }
-            let m = s.block_mask::<V>(n - w);
-            return (m != 0).then(|| n - w + m.trailing_zeros() as usize);
+            if n > 8 * w {
+                let m = s.block_mask::<V>(n - w);
+                return (m != 0).then(|| n - w + m.trailing_zeros() as usize);
+            }
+            return None;
         }
-        // Long inputs: check the first vector immediately for early exits.
+        // Long inputs (`n > 9 * w`): check `[0..w)` immediately for early
+        // exits, then advance to the next `w`-byte boundary (32 B on AVX2,
+        // never splitting a 64 B cache line) and stream 8-vector chunks.
         let m = s.block_mask::<V>(0);
         if m != 0 {
             return Some(m.trailing_zeros() as usize);
         }
-        let mut i = w;
-        if n >= ALIGN_MIN {
-            // A second unaligned vector, then continue from the next 2w-byte
-            // boundary of the primary input (64 bytes with AVX2), so no load
-            // splits a cache line; re-read bytes cannot match.
-            let m = s.block_mask::<V>(w);
-            if m != 0 {
-                return Some(w + m.trailing_zeros() as usize);
-            }
-            i = (2 * w - (s.a() as usize & (2 * w - 1))) & !(S::UNIT - 1);
-            // Check one aligned 4-vector group before entering the 8-vector
-            // loop so short strings in large buffers exit early.
-            if s.any4::<V>(i) {
-                return resolve4::<V, S>(s, crate::arch::opaque_usize(i));
-            }
-            i += 4 * w;
-        }
+        let mut i = (w - (s.a() as usize & (w - 1))) & !(S::UNIT - 1);
         let last8 = n - 8 * w;
         while i <= last8 {
             if s.any8::<V>(i) {
-                let base = crate::arch::opaque_usize(i);
-                if s.any4::<V>(base) {
-                    return resolve4::<V, S>(s, base);
-                }
-                return resolve4::<V, S>(s, base + 4 * w);
+                return resolve8::<V, S>(s, i);
             }
             i += 8 * w;
         }
@@ -408,9 +423,16 @@ pub(crate) unsafe fn first<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> 
                 if m != 0 {
                     return Some(i + m.trailing_zeros() as usize);
                 }
-                let m = s.block_mask2::<V>(n - 2 * w);
-                if m != 0 {
-                    return Some(n - 2 * w + m.trailing_zeros() as usize);
+                if rem <= 3 * w {
+                    let m = s.block_mask::<V>(n - w);
+                    if m != 0 {
+                        return Some(n - w + m.trailing_zeros() as usize);
+                    }
+                } else {
+                    let m = s.block_mask2::<V>(n - 2 * w);
+                    if m != 0 {
+                        return Some(n - 2 * w + m.trailing_zeros() as usize);
+                    }
                 }
             }
         }
@@ -468,7 +490,7 @@ pub(crate) unsafe fn last<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
         }
         let mut i = n - w;
         if n >= ALIGN_MIN {
-            // Mirror of `first`: end the loop on a 2w-byte boundary.
+            // End the reverse loop on a 2w-byte boundary.
             let m = s.block_mask::<V>(n - 2 * w);
             if m != 0 {
                 return Some(n - 2 * w + high(m, u));
@@ -614,20 +636,17 @@ impl Scan for Eq {
                 let m1 = has_zero32(core::ptr::read_unaligned(p.add(n - 4).cast::<u32>()) ^ k);
                 return (m1 != 0).then(|| n - 4 + (m1.trailing_zeros() >> 3) as usize);
             }
-            if n >= 2 {
-                if *p == c {
-                    return Some(0);
-                }
-                if *p.add(1) == c {
-                    return Some(1);
-                }
-                if *p.add(n - 1) == c {
-                    return Some(n - 1);
-                }
+            if n == 0 {
                 return None;
             }
-            if n == 1 && *p == c {
+            if *p == c {
                 return Some(0);
+            }
+            if n >= 2 && *p.add(1) == c {
+                return Some(1);
+            }
+            if n == 3 && *p.add(2) == c {
+                return Some(2);
             }
             None
         }
@@ -1027,6 +1046,22 @@ impl Scan for Mismatch {
     }
 }
 
+/// Byte lane is `0` iff `x` and `y` are equal ignoring ASCII case.
+///
+/// Uses one alpha-range test on `x` (`(x | 0x20) in 'a'..='z'`) instead of
+/// lower-casing both inputs: `(x ^ y) & !(is_alpha(x) & 0x20) == 0`.
+#[inline(always)]
+unsafe fn case_bad_diff<V: Vector>(x: V, y: V) -> V {
+    unsafe {
+        let c20 = V::splat8(0x20);
+        let lc = x.or(c20);
+        // Map 'a'..='z' (0x61..=0x7a) to -128..=-103 (i8), i.e. signed < -102.
+        let rel = lc.sub8(V::splat8(b'a' ^ 0x80));
+        let alpha = V::splat8((-102i8) as u8).gt_i8(rel);
+        alpha.and(c20).andnot(x.xor(y))
+    }
+}
+
 /// Bytes that differ (after optional ASCII case folding), or NUL in `a`:
 /// `(x == y) & !(x == 0)`.
 #[derive(Clone, Copy)]
@@ -1036,31 +1071,53 @@ pub(crate) struct StrMismatch<const FOLD: bool> {
 }
 impl<const FOLD: bool> StrMismatch<FOLD> {
     #[inline(always)]
-    unsafe fn load_pair<V: Vector>(self, off: usize) -> (V, V) {
+    unsafe fn fold4_exact<V: Vector>(self, i: usize) -> (V, V) {
+        let w = V::BYTES;
         unsafe {
-            let x = V::load(self.a.add(off));
-            let y = V::load(self.b.add(off));
-            if FOLD {
-                (to_lower(x), to_lower(y))
-            } else {
-                (x, y)
-            }
+            let (a, b) = (self.a.add(i), self.b.add(i));
+            let x0 = V::load(a);
+            let x1 = V::load(a.add(w));
+            let eq0 = x0.eq8(V::load(b)).and(x1.eq8(V::load(b.add(w))));
+            let mn0 = x0.min_u8(x1);
+            let x2 = V::load(a.add(2 * w));
+            let x3 = V::load(a.add(3 * w));
+            let eq = eq0.and(
+                x2.eq8(V::load(b.add(2 * w)))
+                    .and(x3.eq8(V::load(b.add(3 * w)))),
+            );
+            let mn = mn0.min_u8(x2.min_u8(x3));
+            (eq, mn)
         }
     }
 
     #[inline(always)]
-    unsafe fn fold4<V: Vector>(self, i: usize) -> (V, V) {
+    unsafe fn fold4_fold<V: Vector>(self, i: usize) -> (V, V) {
         let w = V::BYTES;
         unsafe {
-            let (x0, y0) = self.load_pair::<V>(i);
-            let (x1, y1) = self.load_pair::<V>(i + w);
-            let eq0 = x0.eq8(y0).and(x1.eq8(y1));
+            let (a, b) = (self.a.add(i), self.b.add(i));
+            let x0 = V::load(a);
+            let x1 = V::load(a.add(w));
+            let b0 = case_bad_diff(x0, V::load(b)).or(case_bad_diff(x1, V::load(b.add(w))));
             let mn0 = x0.min_u8(x1);
-            let (x2, y2) = self.load_pair::<V>(i + 2 * w);
-            let (x3, y3) = self.load_pair::<V>(i + 3 * w);
-            let eq = eq0.and(x2.eq8(y2).and(x3.eq8(y3)));
-            let mn = mn0.min_u8(x2.min_u8(x3));
-            (eq, mn)
+            let x2 = V::load(a.add(2 * w));
+            let x3 = V::load(a.add(3 * w));
+            let b1 = case_bad_diff(x2, V::load(b.add(2 * w)))
+                .or(case_bad_diff(x3, V::load(b.add(3 * w))));
+            let mn1 = x2.min_u8(x3);
+            (b0.or(b1), mn0.min_u8(mn1))
+        }
+    }
+    /// Bitmask of lanes where `x` is NUL or differs from `y` (after optional ASCII folding).
+    #[inline(always)]
+    unsafe fn mismatch_mask<V: Vector>(x: V, y: V) -> u32 {
+        unsafe {
+            let zero = V::splat8(0);
+            let eq = if FOLD {
+                case_bad_diff(x, y).eq8(zero)
+            } else {
+                x.eq8(y)
+            };
+            !x.eq8(zero).andnot(eq).mask() & V::ALL_MASK
         }
     }
 }
@@ -1070,42 +1127,42 @@ impl<const FOLD: bool> Scan for StrMismatch<FOLD> {
     #[inline(always)]
     unsafe fn test<V: Vector>(self, x: V, y: V) -> V {
         unsafe {
-            let (x, y) = if FOLD {
-                (to_lower(x), to_lower(y))
+            let eq = if FOLD {
+                case_bad_diff(x, y).eq8(V::splat8(0))
             } else {
-                (x, y)
+                x.eq8(y)
             };
-            x.eq8(y).min_u8(x).eq8(V::splat8(0))
+            eq.min_u8(x).eq8(V::splat8(0))
         }
     }
     #[inline(always)]
     unsafe fn block_mask<V: Vector>(self, i: usize) -> u32 {
-        unsafe {
-            let (x, y) = self.load_pair::<V>(i);
-            !x.eq8(V::splat8(0)).andnot(x.eq8(y)).mask() & V::ALL_MASK
-        }
+        unsafe { Self::mismatch_mask(V::load(self.a.add(i)), V::load(self.b.add(i))) }
     }
     #[inline(always)]
     unsafe fn small_first(self, n: usize) -> Option<usize> {
-        if FOLD {
-            let m = unsafe { small_mask_lt16(self, n) };
-            return (m != 0).then(|| m.trailing_zeros() as usize);
-        }
         let (a, b) = (self.a, self.b);
         // SAFETY: reads stay inside [0, n).
         unsafe {
             if n >= 8 {
-                let x0 = core::ptr::read_unaligned(a.cast::<u64>());
-                let d0 = (x0 ^ core::ptr::read_unaligned(b.cast::<u64>())) | has_zero64(x0);
-                if d0 != 0 {
-                    return Some((d0.trailing_zeros() >> 3) as usize);
+                // Use SSE2 `pair8` instead of 64-bit SWAR so `strcmp` stays
+                // completely register-clean (no `movabs`, no `%bh` spill).
+                let m = Self::mismatch_mask(pair8(a, n), pair8(b, n));
+                if m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    return Some(if tz < 8 { tz } else { (n - 8) + (tz - 8) });
                 }
-                let x1 = core::ptr::read_unaligned(a.add(n - 8).cast::<u64>());
-                let d1 =
-                    (x1 ^ core::ptr::read_unaligned(b.add(n - 8).cast::<u64>())) | has_zero64(x1);
-                return (d1 != 0).then(|| n - 8 + (d1.trailing_zeros() >> 3) as usize);
+                return None;
             }
             if n >= 4 {
+                if FOLD {
+                    let m = Self::mismatch_mask(pair4(a, n), pair4(b, n)) & 0xff;
+                    if m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        return Some(if tz < 4 { tz } else { (n - 4) + (tz - 4) });
+                    }
+                    return None;
+                }
                 let x0 = core::ptr::read_unaligned(a.cast::<u32>());
                 let d0 = (x0 ^ core::ptr::read_unaligned(b.cast::<u32>())) | has_zero32(x0);
                 if d0 != 0 {
@@ -1116,25 +1173,32 @@ impl<const FOLD: bool> Scan for StrMismatch<FOLD> {
                     (x1 ^ core::ptr::read_unaligned(b.add(n - 4).cast::<u32>())) | has_zero32(x1);
                 return (d1 != 0).then(|| n - 4 + (d1.trailing_zeros() >> 3) as usize);
             }
-            if n >= 2 {
-                let x0 = *a;
-                if x0 == 0 || x0 != *b {
-                    return Some(0);
+            if FOLD {
+                for i in 0..n {
+                    let x = *a.add(i);
+                    if x == 0 || !x.eq_ignore_ascii_case(&*b.add(i)) {
+                        return Some(i);
+                    }
                 }
+                return None;
+            }
+            if n == 0 {
+                return None;
+            }
+            let x0 = *a;
+            if x0 == 0 || x0 != *b {
+                return Some(0);
+            }
+            if n >= 2 {
                 let x1 = *a.add(1);
                 if x1 == 0 || x1 != *b.add(1) {
                     return Some(1);
                 }
-                let x2 = *a.add(n - 1);
-                if x2 == 0 || x2 != *b.add(n - 1) {
-                    return Some(n - 1);
-                }
-                return None;
             }
-            if n == 1 {
-                let x0 = *a;
-                if x0 == 0 || x0 != *b {
-                    return Some(0);
+            if n == 3 {
+                let x2 = *a.add(2);
+                if x2 == 0 || x2 != *b.add(2) {
+                    return Some(2);
                 }
             }
             None
@@ -1144,8 +1208,17 @@ impl<const FOLD: bool> Scan for StrMismatch<FOLD> {
     unsafe fn any4<V: Vector>(self, i: usize) -> bool {
         // SAFETY: forwarded from the caller.
         unsafe {
-            let (eq, mn) = self.fold4::<V>(i);
-            mn.eq8(V::splat8(0)).andnot(eq).mask() != V::ALL_MASK
+            let zero = V::splat8(0);
+            let m = if FOLD {
+                let (bad, mn) = self.fold4_fold::<V>(i);
+                mn.eq8(zero).andnot(bad.eq8(zero)).mask()
+            } else {
+                let (eq, mn) = self.fold4_exact::<V>(i);
+                mn.eq8(zero).andnot(eq).mask()
+            };
+            // `opaque_u32` prevents LLVM from pushing `!= ALL_MASK` back into
+            // vector IR and De-Morganing `vpand` into 4x/8x `vpxor` + `vpor`.
+            crate::arch::opaque_u32(m) != V::ALL_MASK
         }
     }
     #[inline(always)]
@@ -1153,17 +1226,20 @@ impl<const FOLD: bool> Scan for StrMismatch<FOLD> {
         let w = V::BYTES;
         // SAFETY: forwarded from the caller.
         unsafe {
-            if FOLD {
-                // Keep live constants/temps in registers for case-folding.
-                return self.any4::<V>(i) || self.any4::<V>(i + 4 * w);
-            }
-            let (eq0, mn0) = self.fold4::<V>(i);
-            let (eq1, mn1) = self.fold4::<V>(i + 4 * w);
-            mn0.min_u8(mn1)
-                .eq8(V::splat8(0))
-                .andnot(eq0.and(eq1))
-                .mask()
-                != V::ALL_MASK
+            let zero = V::splat8(0);
+            let m = if FOLD {
+                let (bad0, mn0) = self.fold4_fold::<V>(i);
+                let (bad1, mn1) = self.fold4_fold::<V>(i + 4 * w);
+                mn0.min_u8(mn1)
+                    .eq8(zero)
+                    .andnot(bad0.or(bad1).eq8(zero))
+                    .mask()
+            } else {
+                let (eq0, mn0) = self.fold4_exact::<V>(i);
+                let (eq1, mn1) = self.fold4_exact::<V>(i + 4 * w);
+                mn0.min_u8(mn1).eq8(zero).andnot(eq0.and(eq1)).mask()
+            };
+            crate::arch::opaque_u32(m) != V::ALL_MASK
         }
     }
 }
@@ -1176,6 +1252,7 @@ impl<const FOLD: bool> Scan for StrMismatch<FOLD> {
 trait WideUnit: Copy + core::cmp::Eq {
     unsafe fn eq<V: Vector>(a: V, b: V) -> V;
     unsafe fn splat<V: Vector>(x: Self) -> V;
+    fn pattern32(x: Self) -> u32;
 }
 
 impl WideUnit for i32 {
@@ -1187,6 +1264,10 @@ impl WideUnit for i32 {
     unsafe fn splat<V: Vector>(x: Self) -> V {
         unsafe { V::splat32(x as u32) }
     }
+    #[inline(always)]
+    fn pattern32(x: Self) -> u32 {
+        x as u32
+    }
 }
 
 impl WideUnit for u16 {
@@ -1197,6 +1278,10 @@ impl WideUnit for u16 {
     #[inline(always)]
     unsafe fn splat<V: Vector>(x: Self) -> V {
         unsafe { V::splat16(x) }
+    }
+    #[inline(always)]
+    fn pattern32(x: Self) -> u32 {
+        (x as u32) | ((x as u32) << 16)
     }
 }
 
@@ -1210,6 +1295,76 @@ pub(crate) unsafe fn wide_eq<V: Vector>(a: V, b: V) -> V {
 #[inline(always)]
 pub(crate) unsafe fn wide_splat<V: Vector>(c: wchar_t) -> V {
     unsafe { <wchar_t as WideUnit>::splat(c) }
+}
+
+/// Repeating 32-bit pattern for `c` (for scalar-argument NT fill calls).
+#[inline(always)]
+pub(crate) fn wide_pattern32(c: wchar_t) -> u32 {
+    <wchar_t as WideUnit>::pattern32(c)
+}
+
+/// Zero `wchar_t` scan (`wcslen`/`wcsnlen`), using `vpminud` reductions.
+#[derive(Clone, Copy)]
+pub(crate) struct WNul {
+    pub p: *const u8,
+}
+impl WNul {
+    #[inline(always)]
+    unsafe fn min4_u32<V: Vector>(self, i: usize) -> V {
+        let w = V::BYTES;
+        unsafe {
+            let p = self.p.add(i);
+            let m0 = V::load(p).min_u32(V::load(p.add(w)));
+            let m1 = V::load(p.add(2 * w)).min_u32(V::load(p.add(3 * w)));
+            m0.min_u32(m1)
+        }
+    }
+}
+impl Scan for WNul {
+    const UNIT: usize = core::mem::size_of::<wchar_t>();
+    one_input!();
+    #[inline(always)]
+    unsafe fn test<V: Vector>(self, x: V, _: V) -> V {
+        unsafe { wide_eq(x, V::splat8(0)) }
+    }
+    #[inline(always)]
+    unsafe fn block_mask<V: Vector>(self, i: usize) -> u32 {
+        // SAFETY: forwarded from the caller.
+        unsafe { crate::arch::opaque_u32(self.block::<V>(i).mask()) }
+    }
+    #[inline(always)]
+    unsafe fn small_first(self, n: usize) -> Option<usize> {
+        unsafe { WEq::<false> { p: self.p, c: 0 }.small_first(n) }
+    }
+    #[inline(always)]
+    unsafe fn any4<V: Vector>(self, i: usize) -> bool {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let m = if V::HAS_MIN_U32 && Self::UNIT == 4 {
+                wide_eq(self.min4_u32::<V>(i), V::splat8(0)).mask()
+            } else {
+                self.or4::<V>(i).mask()
+            };
+            crate::arch::opaque_u32(m) != 0
+        }
+    }
+    #[inline(always)]
+    unsafe fn any8<V: Vector>(self, i: usize) -> bool {
+        let w = V::BYTES;
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let m = if V::HAS_MIN_U32 && Self::UNIT == 4 {
+                wide_eq(
+                    self.min4_u32::<V>(i).min_u32(self.min4_u32::<V>(i + 4 * w)),
+                    V::splat8(0),
+                )
+                .mask()
+            } else {
+                return self.any4::<V>(i) || self.any4::<V>(i + 4 * w);
+            };
+            crate::arch::opaque_u32(m) != 0
+        }
+    }
 }
 
 /// Wide character equal to `c`, or (with `NUL`) equal to 0.
@@ -1234,16 +1389,6 @@ impl<const NUL: bool> WEq<NUL> {
             m0.min_u32(m1)
         }
     }
-
-    #[inline(always)]
-    unsafe fn or4<V: Vector>(self, i: usize) -> V {
-        let w = V::BYTES;
-        unsafe {
-            let (a, b) = (self.block::<V>(i), self.block::<V>(i + w));
-            let (c, d) = (self.block::<V>(i + 2 * w), self.block::<V>(i + 3 * w));
-            a.or(b).or(c.or(d))
-        }
-    }
 }
 impl<const NUL: bool> Scan for WEq<NUL> {
     const UNIT: usize = core::mem::size_of::<wchar_t>();
@@ -1258,6 +1403,11 @@ impl<const NUL: bool> Scan for WEq<NUL> {
                 m
             }
         }
+    }
+    #[inline(always)]
+    unsafe fn block_mask<V: Vector>(self, i: usize) -> u32 {
+        // SAFETY: forwarded from the caller.
+        unsafe { crate::arch::opaque_u32(self.block::<V>(i).mask()) }
     }
     #[inline(always)]
     unsafe fn small_first(self, n: usize) -> Option<usize> {
@@ -1378,11 +1528,12 @@ impl<const NUL: bool> Scan for WMismatch<NUL> {
             let x = V::load(self.a.add(i));
             let y = V::load(self.b.add(i));
             let eq = wide_eq(x, y);
-            if NUL {
-                !wide_eq(x, V::splat8(0)).andnot(eq).mask() & V::ALL_MASK
+            let m = if NUL {
+                wide_eq(x, V::splat8(0)).andnot(eq).mask()
             } else {
-                !eq.mask() & V::ALL_MASK
-            }
+                eq.mask()
+            };
+            !crate::arch::opaque_u32(m) & V::ALL_MASK
         }
     }
     #[inline(always)]
@@ -1402,19 +1553,17 @@ impl<const NUL: bool> Scan for WMismatch<NUL> {
     }
     #[inline(always)]
     unsafe fn any4<V: Vector>(self, i: usize) -> bool {
-        let w = V::BYTES;
         // SAFETY: forwarded from the caller.
         unsafe {
             if !NUL {
-                return self.eq4::<V>(i).mask() != V::ALL_MASK;
+                return crate::arch::opaque_u32(self.eq4::<V>(i).mask()) != V::ALL_MASK;
             }
             if V::HAS_MIN_U32 && Self::UNIT == 4 {
                 let (eq, mn) = self.fold4_u32::<V>(i);
-                return wide_eq(mn, V::splat8(0)).andnot(eq).mask() != V::ALL_MASK;
+                return crate::arch::opaque_u32(wide_eq(mn, V::splat8(0)).andnot(eq).mask())
+                    != V::ALL_MASK;
             }
-            let (a, b) = (self.block::<V>(i), self.block::<V>(i + w));
-            let (c, d) = (self.block::<V>(i + 2 * w), self.block::<V>(i + 3 * w));
-            a.or(b).or(c.or(d)).mask() != 0
+            crate::arch::opaque_u32(self.or4::<V>(i).mask()) != 0
         }
     }
     #[inline(always)]
@@ -1423,15 +1572,18 @@ impl<const NUL: bool> Scan for WMismatch<NUL> {
         // SAFETY: forwarded from the caller.
         unsafe {
             if !NUL {
-                return self.eq4::<V>(i).and(self.eq4::<V>(i + 4 * w)).mask() != V::ALL_MASK;
+                return crate::arch::opaque_u32(
+                    self.eq4::<V>(i).and(self.eq4::<V>(i + 4 * w)).mask(),
+                ) != V::ALL_MASK;
             }
             if V::HAS_MIN_U32 && Self::UNIT == 4 {
                 let (eq0, mn0) = self.fold4_u32::<V>(i);
                 let (eq1, mn1) = self.fold4_u32::<V>(i + 4 * w);
-                return wide_eq(mn0.min_u32(mn1), V::splat8(0))
-                    .andnot(eq0.and(eq1))
-                    .mask()
-                    != V::ALL_MASK;
+                return crate::arch::opaque_u32(
+                    wide_eq(mn0.min_u32(mn1), V::splat8(0))
+                        .andnot(eq0.and(eq1))
+                        .mask(),
+                ) != V::ALL_MASK;
             }
             self.any4::<V>(i) || self.any4::<V>(i + 4 * w)
         }

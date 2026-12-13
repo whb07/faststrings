@@ -162,6 +162,9 @@ fn compare<V: Vector, const FOLD: bool>(s1: &[u8], s2: &[u8], n: usize) -> i32 {
         None => (at(s1, m), at(s2, m)),
     };
     if FOLD {
+        if a == b {
+            return 0;
+        }
         a.to_ascii_lowercase() as i32 - b.to_ascii_lowercase() as i32
     } else {
         a as i32 - b as i32
@@ -273,6 +276,19 @@ unsafe fn copy_str_tail<V: Vector>(
     }
 }
 
+/// Writes the final overlapping `V::BYTES`-byte vector ending at the NUL byte
+/// at `base + z.trailing_zeros()` and returns that index.
+#[inline(always)]
+unsafe fn finish_nul<V: Vector>(d: *mut u8, s: *const u8, base: usize, z: u32) -> usize {
+    let j = base + z.trailing_zeros() as usize;
+    let off = j + 1 - V::BYTES;
+    // SAFETY: caller guarantees `base >= V::BYTES` and `z != 0`, so `off + V::BYTES <= m`.
+    unsafe {
+        V::load(s.add(off)).store(d.add(off));
+    }
+    j
+}
+
 /// Copies `s[..m]` (`m >= V::BYTES`) to `d` up to and including the first
 /// NUL, in one pass. Returns the NUL's index, or `m` when there is none.
 ///
@@ -300,26 +316,50 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
         if m <= 2 * w {
             return copy_str_tail::<V>(d, s, m, zero, 0);
         }
-        if m <= 4 * w {
+        if m <= 5 * w {
             let v1 = V::load(s.add(w));
+            if m <= 3 * w {
+                let z1 = v1.eq8(zero).mask();
+                if z1 != 0 {
+                    return finish_nul::<V>(d, s, w, z1);
+                }
+                v1.store(d.add(w));
+                return copy_str_tail::<V>(d, s, m, zero, 0);
+            }
+            let v2 = V::load(s.add(2 * w));
+            if m <= 4 * w {
+                if v1.min_u8(v2).eq8(zero).mask() == 0 {
+                    v1.store(d.add(w));
+                    v2.store(d.add(2 * w));
+                    return copy_str_tail::<V>(d, s, m, zero, 0);
+                }
+                let z1 = v1.eq8(zero).mask();
+                if z1 != 0 {
+                    return finish_nul::<V>(d, s, w, z1);
+                }
+                v1.store(d.add(w));
+                return finish_nul::<V>(d, s, 2 * w, v2.eq8(zero).mask());
+            }
+            // 4*w < m <= 5*w (129..=160 B on AVX2): one combined check covers
+            // `[w..4*w)` so 128-byte strings take 3 checks instead of 5.
+            let v3 = V::load(s.add(3 * w));
+            if v1.min_u8(v2).min_u8(v3).eq8(zero).mask() == 0 {
+                v1.store(d.add(w));
+                v2.store(d.add(2 * w));
+                v3.store(d.add(3 * w));
+                return copy_str_tail::<V>(d, s, m, zero, 0);
+            }
             let z1 = v1.eq8(zero).mask();
             if z1 != 0 {
-                let j = w + z1.trailing_zeros() as usize;
-                V::load(s.add(j + 1 - w)).store(d.add(j + 1 - w));
-                return j;
+                return finish_nul::<V>(d, s, w, z1);
             }
             v1.store(d.add(w));
-            if m > 3 * w {
-                let v2 = V::load(s.add(2 * w));
-                let z2 = v2.eq8(zero).mask();
-                if z2 != 0 {
-                    let j = 2 * w + z2.trailing_zeros() as usize;
-                    V::load(s.add(j + 1 - w)).store(d.add(j + 1 - w));
-                    return j;
-                }
-                v2.store(d.add(2 * w));
+            let z2 = v2.eq8(zero).mask();
+            if z2 != 0 {
+                return finish_nul::<V>(d, s, 2 * w, z2);
             }
-            return copy_str_tail::<V>(d, s, m, zero, 0);
+            v2.store(d.add(2 * w));
+            return finish_nul::<V>(d, s, 3 * w, v3.eq8(zero).mask());
         }
         let mut i = w;
         while i + 4 * w <= m {
@@ -334,13 +374,22 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
             e.store(d.add(i + 3 * w));
             i += 4 * w;
         }
+        if i + 3 * w <= m {
+            let v1 = V::load(s.add(i));
+            let v2 = V::load(s.add(i + w));
+            let v3 = V::load(s.add(i + 2 * w));
+            if v1.min_u8(v2).min_u8(v3).eq8(zero).mask() == 0 {
+                v1.store(d.add(i));
+                v2.store(d.add(i + w));
+                v3.store(d.add(i + 2 * w));
+                i += 3 * w;
+            }
+        }
         while i + w <= m {
             let v = V::load(s.add(i));
             let z = v.eq8(zero).mask();
             if z != 0 {
-                let j = i + z.trailing_zeros() as usize;
-                V::load(s.add(j + 1 - w)).store(d.add(j + 1 - w));
-                return j;
+                return finish_nul::<V>(d, s, i, z);
             }
             v.store(d.add(i));
             i += w;
@@ -494,34 +543,53 @@ fn strncpy_g<V: Vector>(dest: &mut [u8], src: &[u8], n: usize) -> usize {
     strncpy_parts::<V>(dest, src, n).1
 }
 
-/// Finds NUL in `dest` checking the first four vectors directly before
-/// falling back to `strlen_g`: avoids 4x+resolve re-reads when appending to
-/// short/medium strings inside larger destination buffers.
 #[inline(always)]
 fn find_dest_end<V: Vector>(dest: &[u8]) -> usize {
     let w = V::BYTES;
     let n = dest.len();
-    if n < 4 * w {
+    if n < w {
         return strlen_g::<V>(dest);
     }
     let p = dest.as_ptr();
-    // SAFETY: n >= 4 * w.
+    // SAFETY: every block load checks `off + w <= n`.
     unsafe {
         let zero = V::splat8(0);
-        let a = V::load(p);
-        let b = V::load(p.add(w));
-        let c = V::load(p.add(2 * w));
-        let d = V::load(p.add(3 * w));
-        if a.min_u8(b).min_u8(c.min_u8(d)).eq8(zero).mask() != 0 {
-            let m = a.eq8(zero).mask() as u64 | (b.eq8(zero).mask() as u64) << w;
-            if m != 0 {
-                return m.trailing_zeros() as usize;
+        'tail: {
+            let z0 = V::load(p).eq8(zero).mask();
+            if z0 != 0 {
+                return z0.trailing_zeros() as usize;
             }
-            let m = c.eq8(zero).mask() as u64 | (d.eq8(zero).mask() as u64) << w;
-            return 2 * w + m.trailing_zeros() as usize;
+            if n < 2 * w {
+                break 'tail;
+            }
+            let z1 = V::load(p.add(w)).eq8(zero).mask();
+            if z1 != 0 {
+                return w + z1.trailing_zeros() as usize;
+            }
+            if n < 3 * w {
+                break 'tail;
+            }
+            let z2 = V::load(p.add(2 * w)).eq8(zero).mask();
+            if z2 != 0 {
+                return 2 * w + z2.trailing_zeros() as usize;
+            }
+            if n < 4 * w {
+                break 'tail;
+            }
+            let z3 = V::load(p.add(3 * w)).eq8(zero).mask();
+            if z3 != 0 {
+                return 3 * w + z3.trailing_zeros() as usize;
+            }
+            return 4 * w + strlen_g::<V>(&dest[4 * w..]);
+        }
+        let off = n - w;
+        let z = V::load(p.add(off)).eq8(zero).mask();
+        if z != 0 {
+            off + z.trailing_zeros() as usize
+        } else {
+            n
         }
     }
-    4 * w + strlen_g::<V>(&dest[4 * w..])
 }
 
 #[inline(always)]
@@ -610,6 +678,25 @@ mod tests {
         assert_eq!(strcasecmp(b"HeLLo World\0", b"hello wORLD\0"), 0);
         assert!(strcasecmp(b"a[\0", b"A{\0") < 0);
         assert!(strcmp(b"abc", b"abcd\0") < 0); // slice end reads as NUL
+    }
+
+    #[test]
+    fn compare_pair8_second_half_no_underflow() {
+        // Regression: `pair8` for lengths 8..16 previously computed `n - 16 + tz`,
+        // underflowing in debug builds whenever the NUL or mismatch lay in the upper half.
+        for len in 8..16 {
+            let mut a = std::vec![b'a'; len];
+            let mut b = std::vec![b'A'; len];
+            a[len - 1] = 0;
+            b[len - 1] = 0;
+            assert_eq!(strcasecmp(&a, &b), 0);
+            assert!(strcmp(&a, &b) > 0);
+            b[..len - 1].fill(b'a');
+            assert_eq!(strcmp(&a, &b), 0);
+            b[len - 2] = b'b';
+            assert!(strcmp(&a, &b) < 0);
+            assert!(strcasecmp(&a, &b) < 0);
+        }
     }
 
     #[test]

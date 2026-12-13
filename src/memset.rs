@@ -34,11 +34,11 @@ pub(crate) unsafe fn memset_sse2(dest: *mut u8, value: u8, n: usize) -> *mut u8 
 
 /// Fills `n >= 16` bytes at `dest` with repeating 16-byte vector `v` (SSE2).
 #[inline(always)]
-pub(crate) unsafe fn fill_vec_sse2(dest: *mut u8, v: __m128i, n: usize) {
+unsafe fn fill_vec_sse2(dest: *mut u8, v: __m128i, n: usize) {
     debug_assert!(n >= 16);
     // SAFETY: forwarded from the caller; all stores lie in [0, n).
     unsafe {
-        let v = crate::arch::opaque_vec(v);
+        let v = crate::arch::opaque_m128(v);
         let mut i = 0;
         while i + 16 < n {
             _mm_storeu_si128(dest.add(i).cast(), v);
@@ -46,6 +46,13 @@ pub(crate) unsafe fn fill_vec_sse2(dest: *mut u8, v: __m128i, n: usize) {
         }
         _mm_storeu_si128(dest.add(n - 16).cast(), v);
     }
+}
+
+/// Fills `n >= 16` bytes at `dest` with repeating 32-bit `pattern32` (SSE2).
+#[inline(always)]
+pub(crate) unsafe fn fill_u32_sse2(dest: *mut u8, pattern32: u32, n: usize) {
+    // SAFETY: forwarded from the caller.
+    unsafe { fill_vec_sse2(dest, _mm_set1_epi32(pattern32 as i32), n) };
 }
 
 // =============================================================================
@@ -137,36 +144,52 @@ pub(crate) unsafe fn memset_avx2(dest: *mut u8, value: u8, n: usize) -> *mut u8 
     unsafe {
         if n < 32 {
             memset_sse_small(dest, value, n);
-        } else {
-            fill_vec_avx2(dest, _mm256_set1_epi8(value as i8), n);
+            return crate::arch::opaque(dest);
         }
+        fill_vec_avx2(
+            dest,
+            _mm256_set1_epi8(value as i8),
+            crate::scan::splat32(value),
+            n,
+        )
     }
-    crate::arch::opaque(dest)
+}
+
+/// Fills `n >= 32` bytes at `dest` with repeating 32-bit `pattern32` (AVX2).
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn fill_u32_avx2(dest: *mut u8, pattern32: u32, n: usize) {
+    // SAFETY: forwarded from the caller.
+    unsafe { fill_vec_avx2(dest, _mm256_set1_epi32(pattern32 as i32), pattern32, n) };
 }
 
 // =============================================================================
 // MEDIUM/LARGE PATH: AVX2 vector fill (n >= 32, shared by `memset` & `wmemset`)
 // =============================================================================
 
-/// Fills `n >= 32` bytes at `dest` with repeating 32-byte vector `v` (AVX2).
+/// Fills `n >= 32` bytes at `dest` with repeating 32-byte vector `v` (AVX2)
+/// and returns `opaque(dest)`.
+///
+/// `pattern32` carries the repeating 4-byte pattern in a GPR so the cold NT
+/// path can be tail-called without spilling `__m256i` onto the stack (which
+/// would otherwise force a 32-byte stack realignment prologue on small fills).
 ///
 /// # Safety
 ///
 /// Must be called on an AVX2 CPU with `dest` valid for writes of `n >= 32` bytes.
 #[inline(always)]
-pub(crate) unsafe fn fill_vec_avx2(dest: *mut u8, v: __m256i, n: usize) {
+unsafe fn fill_vec_avx2(dest: *mut u8, v: __m256i, pattern32: u32, n: usize) -> *mut u8 {
     debug_assert!(n >= 32);
     // SAFETY: the caller upholds this function's pointer contract.
     unsafe {
         if n <= 64 {
             _mm256_storeu_si256(dest as *mut __m256i, v);
             _mm256_storeu_si256(dest.add(n - 32) as *mut __m256i, v);
-            return;
+            return crate::arch::opaque(dest);
         }
 
         if n >= NT_THRESHOLD {
-            fill_vec_avx2_nt(dest, v, n);
-            return;
+            return fill_vec_avx2_nt(dest, pattern32, n);
         }
 
         if n <= 128 {
@@ -174,23 +197,29 @@ pub(crate) unsafe fn fill_vec_avx2(dest: *mut u8, v: __m256i, n: usize) {
             _mm256_storeu_si256(dest.add(32) as *mut __m256i, v);
             _mm256_storeu_si256(dest.add(n - 64) as *mut __m256i, v);
             _mm256_storeu_si256(dest.add(n - 32) as *mut __m256i, v);
-            return;
+            return crate::arch::opaque(dest);
         }
 
         if n <= 256 {
             store_128u_avx2(dest, v);
             store_128u_avx2(dest.add(n - 128), v);
-            return;
+            return crate::arch::opaque(dest);
+        }
+
+        if n <= 384 {
+            memset_store_256_avx2(dest, v);
+            store_128u_avx2(dest.add(n - 128), v);
+            return crate::arch::opaque(dest);
         }
 
         if n <= 512 {
             memset_store_256_avx2(dest, v);
             memset_store_256_avx2(dest.add(n - 256), v);
-            return;
+            return crate::arch::opaque(dest);
         }
 
         // Large blocks (>512): align once and stream 256-byte (8×YMM) chunks.
-        let v = crate::arch::opaque_vec(v);
+        let v = crate::arch::opaque_m256(v);
         _mm256_storeu_si256(dest as *mut __m256i, v);
         let advance = 32 - ((dest as usize) & 31);
         let mut ptr = dest.add(advance);
@@ -211,6 +240,8 @@ pub(crate) unsafe fn fill_vec_avx2(dest: *mut u8, v: __m256i, n: usize) {
         if rem > 0 {
             store_128u_avx2(dest.add(n - 128), v);
         }
+
+        crate::arch::opaque(dest)
     }
 }
 
@@ -219,10 +250,11 @@ pub(crate) unsafe fn fill_vec_avx2(dest: *mut u8, v: __m256i, n: usize) {
 // =============================================================================
 
 #[target_feature(enable = "avx2")]
-unsafe fn fill_vec_avx2_nt(dest: *mut u8, v: __m256i, n: usize) {
+#[inline(never)]
+unsafe fn fill_vec_avx2_nt(dest: *mut u8, pattern32: u32, n: usize) -> *mut u8 {
     // SAFETY: the caller upholds this function's pointer contract.
     unsafe {
-        let v = crate::arch::opaque_vec(v);
+        let v = crate::arch::opaque_m256(_mm256_set1_epi32(pattern32 as i32));
 
         // Alignment prologue
         let mut ptr = dest;
@@ -253,6 +285,8 @@ unsafe fn fill_vec_avx2_nt(dest: *mut u8, v: __m256i, n: usize) {
             // scalar tail loop, which LLVM could turn back into a memset call).
             store_128u_avx2(dest.add(n - 128), v);
         }
+
+        crate::arch::opaque(dest)
     }
 }
 

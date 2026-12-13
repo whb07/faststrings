@@ -43,8 +43,8 @@ pub(crate) trait Vector: Copy {
     unsafe fn copy(d: *mut u8, s: *const u8, n: usize);
     /// `memset` kernel of this width.
     unsafe fn fill(d: *mut u8, c: u8, n: usize);
-    /// Vector-fill kernel of this width (`n >= Self::BYTES`).
-    unsafe fn fill_vec(self, d: *mut u8, n: usize);
+    /// Fills `n >= Self::BYTES` bytes at `d` with a repeating 32-bit pattern.
+    unsafe fn fill_u32(d: *mut u8, pattern32: u32, n: usize);
 }
 
 macro_rules! impl_vector {
@@ -52,7 +52,7 @@ macro_rules! impl_vector {
      $set1_8:ident, $set1_16:ident, $set1_32:ident,
      $load:ident, $store:ident, $eq8:ident, $eq16:ident, $eq32:ident, $gt8:ident,
      $or:ident, $and:ident, $andnot:ident, $xor:ident, $min8:ident, $min32:path, $sub:ident,
-     $mask:ident, $copy:path, $fill:path, $fill_vec:path) => {
+     $mask:ident, $copy:path, $fill:path, $fill_u32:path) => {
         impl Vector for $ty {
             const BYTES: usize = $bytes;
             const ALL_MASK: u32 = $all_mask;
@@ -134,8 +134,8 @@ macro_rules! impl_vector {
                 unsafe { $fill(d, c, n) };
             }
             #[inline(always)]
-            unsafe fn fill_vec(self, d: *mut u8, n: usize) {
-                unsafe { $fill_vec(d, self, n) };
+            unsafe fn fill_u32(d: *mut u8, pattern32: u32, n: usize) {
+                unsafe { $fill_u32(d, pattern32, n) };
             }
         }
     };
@@ -165,7 +165,7 @@ impl_vector!(
     _mm_movemask_epi8,
     crate::memcpy::memcpy_sse2,
     crate::memset::memset_sse2,
-    crate::memset::fill_vec_sse2
+    crate::memset::fill_u32_sse2
 );
 impl_vector!(
     __m256i,
@@ -191,7 +191,7 @@ impl_vector!(
     _mm256_movemask_epi8,
     crate::memcpy::memcpy_avx2,
     crate::memset::memset_avx2,
-    crate::memset::fill_vec_avx2
+    crate::memset::fill_u32_avx2
 );
 
 /// Lower-cases ASCII `A`-`Z` in every byte lane (C-locale `tolower`).

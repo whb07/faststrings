@@ -19,7 +19,7 @@ compile_error!("faststrings needs SSE2 (part of the x86-64 baseline)");
 // `--cfg faststrings_force_sse2` (in RUSTFLAGS) disables the AVX2 kernels so
 // the SSE2 fallback can be tested on AVX2 machines.
 
-#[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
+#[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2), not(miri)))]
 mod detect {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
     use core::sync::atomic::{AtomicI8, Ordering};
@@ -85,9 +85,13 @@ pub fn has_avx2() -> bool {
     {
         true
     }
-    #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
+    #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2), not(miri)))]
     {
         detect::has_avx2()
+    }
+    #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2), miri))]
+    {
+        false
     }
 }
 
@@ -183,19 +187,54 @@ macro_rules! simd_api {
 /// tail-call them instead of keeping the pointer alive across the call.
 #[inline(always)]
 pub(crate) fn opaque(p: *mut u8) -> *mut u8 {
-    p.with_addr(opaque_usize(p.addr()))
+    #[cfg(miri)]
+    {
+        p
+    }
+    #[cfg(not(miri))]
+    {
+        p.with_addr(opaque_usize(p.addr()))
+    }
 }
 
-/// Returns `v` unchanged, hiding its value from the optimizer (no
-/// instructions). Fill kernels store through this so LLVM cannot recognize
-/// a store loop of a known byte pattern and replace it with a call to the
-/// system `memset`.
+/// Returns `v` unchanged, hiding its value from the optimizer in an XMM
+/// register (zero instructions, zero stack spill). Fill kernels store through
+/// this so LLVM cannot recognize a store loop and lower it to libc `memset`.
 #[inline(always)]
-pub(crate) fn opaque_vec<T: Copy>(mut v: T) -> T {
-    // SAFETY: the asm is empty; it only claims to read and modify `v`, which
-    // lives on the stack or in a register.
+pub(crate) unsafe fn opaque_m128(
+    #[allow(unused_mut)] mut v: core::arch::x86_64::__m128i,
+) -> core::arch::x86_64::__m128i {
+    #[cfg(not(miri))]
+    // SAFETY: empty asm hiding `v` in an XMM register.
     unsafe {
-        core::arch::asm!("/* {0} */", in(reg) &raw mut v, options(nostack, preserves_flags));
+        core::arch::asm!(
+            "/* {0} */",
+            inout(xmm_reg) v,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    v
+}
+
+/// Returns `v` unchanged, hiding its value from the optimizer in a YMM
+/// register (zero instructions, zero stack spill).
+///
+/// # Safety
+///
+/// Must be called from a context with AVX enabled.
+#[target_feature(enable = "avx")]
+#[inline]
+pub(crate) unsafe fn opaque_m256(
+    #[allow(unused_mut)] mut v: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    #[cfg(not(miri))]
+    // SAFETY: empty asm hiding `v` in a YMM register.
+    unsafe {
+        core::arch::asm!(
+            "/* {0} */",
+            inout(ymm_reg) v,
+            options(nomem, nostack, preserves_flags),
+        );
     }
     v
 }
@@ -206,7 +245,8 @@ pub(crate) fn opaque_vec<T: Copy>(mut v: T) -> T {
 /// vectors alive to reuse them (which would stop it folding the loads into
 /// the compare instructions).
 #[inline(always)]
-pub(crate) fn opaque_usize(mut x: usize) -> usize {
+pub(crate) fn opaque_usize(#[allow(unused_mut)] mut x: usize) -> usize {
+    #[cfg(not(miri))]
     // SAFETY: the asm is empty.
     unsafe {
         core::arch::asm!("/* {0} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags))
@@ -217,7 +257,8 @@ pub(crate) fn opaque_usize(mut x: usize) -> usize {
 /// Prevents LLVM from lowering `vpmovmskb + test` on 32-bit lane masks into
 /// `vtestps` (which crosses into the FP domain and cannot macro-fuse).
 #[inline(always)]
-pub(crate) fn opaque_u32(mut x: u32) -> u32 {
+pub(crate) fn opaque_u32(#[allow(unused_mut)] mut x: u32) -> u32 {
+    #[cfg(not(miri))]
     // SAFETY: the asm is empty.
     unsafe {
         core::arch::asm!("/* {0:e} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags))

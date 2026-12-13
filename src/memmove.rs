@@ -75,8 +75,8 @@ pub(crate) unsafe fn memmove_sse2(dest: *mut u8, src: *const u8, n: usize) -> *m
             copy_tiny(dest, src, n);
             return crate::arch::opaque(dest);
         }
-        let (d, s) = (dest as usize, src as usize);
-        if d <= s || d >= s + n {
+        let (d, s) = (dest.addr(), src.addr());
+        if d <= s || d - s >= n {
             // Disjoint, or a forward overlap that memcpy_sse2 handles.
             return crate::memcpy::memcpy_sse2(dest, src, n);
         }
@@ -138,8 +138,8 @@ unsafe fn memmove_exact_257_avx2(dest: *mut u8, src: *const u8) {
 unsafe fn memmove_large_avx2(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the caller upholds this function's pointer contract.
     unsafe {
-        let d = dest as usize;
-        let s = src as usize;
+        let d = dest.addr();
+        let s = src.addr();
 
         if d.abs_diff(s) >= n {
             if n == 512 {
@@ -191,7 +191,7 @@ unsafe fn memmove_forward_avx2(dest: *mut u8, src: *const u8, n: usize) {
 
         let dst0 = dest;
         // Align dest up to 32B; adjust src by the same byte delta.
-        let align = 32 - ((dest as usize) & 31);
+        let align = 32 - (dest.addr() & 31);
         let mut d = dest.add(align);
         let mut s = src.add(align);
         // End pointer: last store address for the 128B tail window (glibc rdx).
@@ -227,10 +227,11 @@ unsafe fn memmove_backward_avx2(dest: *mut u8, src: *const u8, n: usize) {
         let tail = _mm256_loadu_si256(src.add(n - 32) as *const __m256i);
 
         // glibc: lea -129(dst,n), and $-32 → start of last aligned 128B block.
-        let mut d = (((dest as usize) + n - 129) & !31) as *mut u8;
-        let mut s = src.add(d as usize - dest as usize);
+        let mut off = ((dest.addr() + n - 129) & !31) - dest.addr();
 
-        while (d as usize) > (dest as usize) {
+        loop {
+            let d = dest.add(off);
+            let s = src.add(off);
             // High→low within the block (glibc `loop_4x_vec_backward`).
             let v3 = _mm256_loadu_si256(s.add(96) as *const __m256i);
             let v2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
@@ -240,8 +241,10 @@ unsafe fn memmove_backward_avx2(dest: *mut u8, src: *const u8, n: usize) {
             _mm256_store_si256(d.add(64) as *mut __m256i, v2);
             _mm256_store_si256(d.add(32) as *mut __m256i, v1);
             _mm256_store_si256(d as *mut __m256i, v0);
-            d = d.sub(128);
-            s = s.sub(128);
+            if off <= 128 {
+                break;
+            }
+            off -= 128;
         }
 
         _mm256_storeu_si256(dest as *mut __m256i, h0);
@@ -352,6 +355,21 @@ mod tests {
         ] {
             let buf_len = src_off.max(dst_off) + n + 64;
             check_case(buf_len, src_off, dst_off, n);
+        }
+    }
+
+    #[test]
+    fn test_memmove_backward_start_of_allocation() {
+        // Regression: backward AVX2 loop previously did `d = d.sub(128)` past
+        // the start of the allocation (flagged as UB by Miri strict provenance).
+        for &(shift, n) in &[
+            (1usize, 258usize),
+            (1, 384),
+            (16, 259),
+            (31, 512),
+            (64, 1025),
+        ] {
+            check_case(n + shift, 0, shift, n);
         }
     }
 

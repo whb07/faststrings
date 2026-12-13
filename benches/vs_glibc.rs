@@ -12,11 +12,14 @@
 //!
 //! Run (pinning to one core steadies the numbers):
 //!   taskset -c 2 cargo bench --bench vs_glibc
-//!   taskset -c 2 cargo bench --bench vs_glibc -- strcmp     # substring filter
+//!   taskset -c 2 cargo bench --bench vs_glibc -- strcmp       # substring filter
+//!   taskset -c 2 cargo bench --bench vs_glibc -- --wide       # wide input-length matrix
+//!   FASTSTRINGS_BENCH_WIDE=1 taskset -c 2 cargo bench --bench vs_glibc
 //! This measures the generic x86-64 build that downstream crates get (AVX2
 //! detected at run time); add RUSTFLAGS="-C target-cpu=x86-64-v3" to measure
 //! a build with AVX2 enabled at compile time.
 //! FASTSTRINGS_MAX_RATIO=<r> exits non-zero when any median ratio exceeds r.
+//! FASTSTRINGS_BENCH_SAMPLE_US=<us> overrides the per-sample target (default 400).
 //!
 //! Buffers are hot in cache. Source and destination sit 2 KiB apart modulo
 //! 4 KiB (no 4K aliasing) unless a case says otherwise.
@@ -74,8 +77,8 @@ unsafe extern "C" {
 }
 
 const REPEATS: usize = 11;
-/// Target duration of one sample.
-const SAMPLE: Duration = Duration::from_micros(400);
+/// Default target duration of one sample.
+const DEFAULT_SAMPLE_US: u64 = 400;
 
 struct Row {
     group: &'static str,
@@ -84,10 +87,16 @@ struct Row {
 
 struct Bench {
     filter: Option<String>,
+    wide: bool,
+    sample: Duration,
     rows: Vec<Row>,
 }
 
 impl Bench {
+    fn pick<'a, T>(&self, default: &'a [T], wide: &'a [T]) -> &'a [T] {
+        if self.wide { wide } else { default }
+    }
+
     fn case(
         &mut self,
         group: &'static str,
@@ -106,7 +115,7 @@ impl Bench {
             for _ in 0..iters {
                 libc();
             }
-            if t.elapsed() >= SAMPLE / 2 || iters >= 1 << 26 {
+            if t.elapsed() >= self.sample / 2 || iters >= 1 << 26 {
                 break;
             }
             iters *= 2;
@@ -198,20 +207,33 @@ impl Arena {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn main() {
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let wide = args.iter().any(|a| a == "--wide")
+        || std::env::var("FASTSTRINGS_BENCH_WIDE")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+    let filter = args.into_iter().find(|a| !a.starts_with('-'));
+    let sample_us = std::env::var("FASTSTRINGS_BENCH_SAMPLE_US")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&us| us > 0)
+        .unwrap_or(if wide { 250 } else { DEFAULT_SAMPLE_US });
     let mut b = Bench {
         filter,
+        wide,
+        sample: Duration::from_micros(sample_us),
         rows: Vec::new(),
     };
     let start = Instant::now();
     println!(
-        "faststrings vs glibc — AVX2 {} ({}), {} samples/case, median per call",
+        "faststrings vs glibc — AVX2 {} ({}), {} suite, {} samples/case, median per call",
         if fs::has_avx2() { "on" } else { "off" },
         if cfg!(target_feature = "avx2") {
             "compile time"
         } else {
             "run-time dispatch"
         },
+        if wide { "wide" } else { "default" },
         REPEATS
     );
     println!(
@@ -242,8 +264,12 @@ fn main() {
         rows.len() - win - loss,
         geo(&mut rows.iter().map(|r| r.ratio))
     );
-    let mut groups: Vec<&str> = rows.iter().map(|r| r.group).collect();
-    groups.dedup();
+    let mut groups: Vec<&str> = Vec::new();
+    for r in rows {
+        if !groups.contains(&r.group) {
+            groups.push(r.group);
+        }
+    }
     for g in groups {
         let mut it = rows.iter().filter(|r| r.group == g).map(|r| r.ratio);
         print!("{g}={:.2} ", geo(&mut it));
@@ -298,75 +324,82 @@ fn mem_benches(b: &mut Bench, a: &Arena) {
         1 << 20,
         32 << 20,
     ];
-    for &n in &sizes {
-        let (d, s) = (a.dst(0), a.src(3));
-        b.case(
-            "memcpy",
-            &format!("{n} src+3"),
-            || unsafe {
-                bb(f_cpy(bb(d), bb(s), n));
-            },
-            || unsafe {
-                bb(g_cpy(bb(d).cast(), bb(s).cast(), n));
-            },
+    let wide = b.wide;
+    let mut run_cpy = |tag: &str, d: *mut u8, s: *mut u8, ns: &[usize]| {
+        for &n in ns {
+            b.case(
+                "memcpy",
+                &format!("{n} {tag}"),
+                || unsafe {
+                    bb(f_cpy(bb(d), bb(s), n));
+                },
+                || unsafe {
+                    bb(g_cpy(bb(d).cast(), bb(s).cast(), n));
+                },
+            );
+        }
+    };
+    run_cpy("src+3", a.dst(0), a.src(3), &sizes);
+    run_cpy("aligned", a.dst(0), a.src(0), &[64, 256, 1024, 4096]);
+    if wide {
+        run_cpy(
+            "unaligned",
+            a.dst(1),
+            a.src(5),
+            &[
+                2,
+                4,
+                15,
+                17,
+                48,
+                96,
+                192,
+                384,
+                768,
+                1280,
+                2048,
+                8192,
+                256 << 10,
+                4 << 20,
+            ],
         );
     }
-    for &n in &[64usize, 256, 1024, 4096] {
-        let (d, s) = (a.dst(0), a.src(0));
-        b.case(
-            "memcpy",
-            &format!("{n} aligned"),
-            || unsafe {
-                bb(f_cpy(bb(d), bb(s), n));
-            },
-            || unsafe {
-                bb(g_cpy(bb(d).cast(), bb(s).cast(), n));
-            },
-        );
-    }
-    for &n in &[4096usize, 8192] {
-        // dst - src == 16 (mod 4096): adjacent heap buffers often look like this.
-        let (d, s) = (a.src(8192 + 16), a.src(0));
-        b.case(
-            "memcpy",
-            &format!("{n} 4K-alias"),
-            || unsafe {
-                bb(f_cpy(bb(d), bb(s), n));
-            },
-            || unsafe {
-                bb(g_cpy(bb(d).cast(), bb(s).cast(), n));
-            },
-        );
-    }
+    // dst - src == 16 (mod 4096): adjacent heap buffers often look like this.
+    run_cpy("4K-alias", a.src(8192 + 16), a.src(0), &[4096, 8192]);
 
     let f_mov = bb(fs::raw::memmove as unsafe fn(*mut u8, *const u8, usize) -> *mut u8);
     let g_mov =
         bb(memmove as unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void);
-    for &n in &[
-        32usize,
-        64,
-        100,
-        128,
-        200,
-        256,
-        257,
-        500,
-        4096,
-        65536,
-        1 << 20,
-    ] {
-        for (label, d, s) in [("fwd", a.src(0), a.src(1)), ("bwd", a.src(1), a.src(0))] {
-            b.case(
-                "memmove",
-                &format!("{n} overlap {label}"),
-                || unsafe {
-                    bb(f_mov(bb(d), bb(s), n));
-                },
-                || unsafe {
-                    bb(g_mov(bb(d).cast(), bb(s).cast(), n));
-                },
-            );
+    let mut run_mov = |tag: &str, shift: usize, ns: &[usize]| {
+        for &n in ns {
+            for (label, d, s) in [
+                ("fwd", a.src(0), a.src(shift)),
+                ("bwd", a.src(shift), a.src(0)),
+            ] {
+                b.case(
+                    "memmove",
+                    &format!("{n} {tag} {label}"),
+                    || unsafe {
+                        bb(f_mov(bb(d), bb(s), n));
+                    },
+                    || unsafe {
+                        bb(g_mov(bb(d).cast(), bb(s).cast(), n));
+                    },
+                );
+            }
         }
+    };
+    run_mov(
+        "overlap",
+        1,
+        &[32, 64, 100, 128, 200, 256, 257, 500, 4096, 65536, 1 << 20],
+    );
+    if wide {
+        run_mov(
+            "overlap+17",
+            17,
+            &[1, 7, 16, 31, 63, 65, 127, 129, 255, 512, 1024, 16384],
+        );
     }
     let (d, s) = (a.dst(0), a.src(0));
     b.case(
@@ -382,40 +415,79 @@ fn mem_benches(b: &mut Bench, a: &Arena) {
 
     let f_set = bb(fs::raw::memset as unsafe fn(*mut u8, u8, usize) -> *mut u8);
     let g_set = bb(memset as unsafe extern "C" fn(*mut c_void, c_int, usize) -> *mut c_void);
-    for &n in &[
-        1usize,
-        8,
-        16,
-        31,
-        32,
-        64,
-        65,
-        100,
-        128,
-        256,
-        512,
-        1000,
-        4096,
-        65536,
-        1 << 20,
-        4 << 20,
-    ] {
-        let d = a.dst(1);
-        b.case(
-            "memset",
-            &format!("{n}"),
-            || unsafe {
-                bb(f_set(bb(d), 0x41, n));
-            },
-            || unsafe {
-                bb(g_set(bb(d).cast(), 0x41, n));
-            },
+    let mut run_set = |suffix: &str, d: *mut u8, ns: &[usize]| {
+        for &n in ns {
+            let name = if suffix.is_empty() {
+                format!("{n}")
+            } else {
+                format!("{n} {suffix}")
+            };
+            b.case(
+                "memset",
+                &name,
+                || unsafe {
+                    bb(f_set(bb(d), 0x41, n));
+                },
+                || unsafe {
+                    bb(g_set(bb(d).cast(), 0x41, n));
+                },
+            );
+        }
+    };
+    run_set(
+        "",
+        a.dst(1),
+        &[
+            1,
+            8,
+            16,
+            31,
+            32,
+            64,
+            65,
+            100,
+            128,
+            256,
+            512,
+            1000,
+            4096,
+            65536,
+            1 << 20,
+            4 << 20,
+        ],
+    );
+    if wide {
+        run_set(
+            "dst+3",
+            a.dst(3),
+            &[
+                0,
+                3,
+                15,
+                33,
+                48,
+                96,
+                192,
+                257,
+                384,
+                513,
+                768,
+                2048,
+                16384,
+                256 << 10,
+            ],
         );
     }
 
     let f_cmp = bb(fs::mem::memcmp as fn(&[u8], &[u8]) -> i32);
     let g_cmp = bb(memcmp as unsafe extern "C" fn(*const c_void, *const c_void, usize) -> c_int);
-    for &n in &[1usize, 8, 16, 32, 64, 128, 256, 1024, 4096, 65536] {
+    for &n in b.pick(
+        &[1, 8, 16, 32, 64, 128, 256, 1024, 4096, 65536],
+        &[
+            1, 3, 7, 8, 15, 16, 24, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 129, 192, 255, 256,
+            257, 384, 512, 768, 1024, 2048, 4096, 16384, 65536,
+        ],
+    ) {
         let x = text(n, 1);
         let y = x.clone();
         b.case(
@@ -445,7 +517,13 @@ fn mem_benches(b: &mut Bench, a: &Arena) {
 
     let f_chr = bb(fs::mem::memchr as fn(&[u8], u8) -> Option<usize>);
     let g_chr = bb(memchr as unsafe extern "C" fn(*const c_void, c_int, usize) -> *mut c_void);
-    for &n in &[1usize, 8, 16, 32, 64, 128, 256, 1024, 4096, 65536] {
+    for &n in b.pick(
+        &[1, 8, 16, 32, 64, 128, 256, 1024, 4096, 65536],
+        &[
+            1, 3, 7, 8, 15, 16, 24, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 129, 192, 255, 256,
+            257, 512, 1024, 4096, 16384, 65536,
+        ],
+    ) {
         let x = text(n, 2);
         b.case(
             "memchr",
@@ -472,7 +550,10 @@ fn mem_benches(b: &mut Bench, a: &Arena) {
     );
     let f_rchr = bb(fs::mem::memrchr as fn(&[u8], u8) -> Option<usize>);
     let g_rchr = bb(memrchr as unsafe extern "C" fn(*const c_void, c_int, usize) -> *mut c_void);
-    for &n in &[64usize, 4096] {
+    for &n in b.pick(
+        &[64, 4096],
+        &[1, 8, 16, 31, 32, 64, 128, 256, 512, 1024, 4096, 65536],
+    ) {
         let x = text(n, 3);
         b.case(
             "memrchr",
@@ -540,9 +621,15 @@ fn mem_benches(b: &mut Bench, a: &Arena) {
 fn str_benches(b: &mut Bench) {
     let f_len = bb(fs::str::strlen as fn(&[u8]) -> usize);
     let g_len = bb(strlen as unsafe extern "C" fn(*const c_char) -> usize);
-    for &n in &[
-        0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 100, 128, 256, 1024, 4096, 65536,
-    ] {
+    for &n in b.pick(
+        &[
+            0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 100, 128, 256, 1024, 4096, 65536,
+        ],
+        &[
+            0, 1, 3, 7, 8, 15, 16, 24, 31, 32, 33, 48, 63, 64, 65, 96, 100, 127, 128, 129, 192,
+            255, 256, 257, 384, 512, 768, 1024, 2048, 4096, 16384, 65536,
+        ],
+    ) {
         let s = text(n, 5);
         b.case(
             "strlen",
@@ -558,20 +645,28 @@ fn str_benches(b: &mut Bench) {
     let f_nlen = bb(fs::str::strnlen as fn(&[u8], usize) -> usize);
     let g_nlen = bb(strnlen as unsafe extern "C" fn(*const c_char, usize) -> usize);
     let s = text(4096, 5);
-    b.case(
-        "strnlen",
-        "4096, max 100",
-        || {
-            bb(f_nlen(bb(&s), 100));
-        },
-        || unsafe {
-            bb(g_nlen(bb(s.as_ptr()).cast(), 100));
-        },
-    );
+    for &cap in b.pick(&[100], &[8, 32, 100, 256, 1024, 4096]) {
+        b.case(
+            "strnlen",
+            &format!("4096, max {cap}"),
+            || {
+                bb(f_nlen(bb(&s), cap));
+            },
+            || unsafe {
+                bb(g_nlen(bb(s.as_ptr()).cast(), cap));
+            },
+        );
+    }
 
     let f_cmp = bb(fs::str::strcmp as fn(&[u8], &[u8]) -> i32);
     let g_cmp = bb(strcmp as unsafe extern "C" fn(*const c_char, *const c_char) -> c_int);
-    for &n in &[1usize, 8, 16, 31, 32, 64, 128, 1024, 4096] {
+    for &n in b.pick(
+        &[1, 8, 16, 31, 32, 64, 128, 1024, 4096],
+        &[
+            1, 3, 7, 8, 15, 16, 24, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 129, 256, 512, 1024,
+            4096, 16384,
+        ],
+    ) {
         let x = text(n, 6);
         let y = x.clone();
         b.case(
@@ -601,7 +696,7 @@ fn str_benches(b: &mut Bench) {
     let f_ncmp = bb(fs::str::strncmp as fn(&[u8], &[u8], usize) -> i32);
     let g_ncmp = bb(strncmp as unsafe extern "C" fn(*const c_char, *const c_char, usize) -> c_int);
     let y = x.clone();
-    for &n in &[16usize, 512] {
+    for &n in b.pick(&[16, 512], &[8, 16, 64, 128, 256, 512, 1024]) {
         b.case(
             "strncmp",
             &format!("1024 equal, n={n}"),
@@ -615,7 +710,10 @@ fn str_benches(b: &mut Bench) {
     }
     let f_case = bb(fs::str::strcasecmp as fn(&[u8], &[u8]) -> i32);
     let g_case = bb(strcasecmp as unsafe extern "C" fn(*const c_char, *const c_char) -> c_int);
-    for &n in &[16usize, 128, 1024] {
+    for &n in b.pick(
+        &[16, 128, 1024],
+        &[1, 8, 16, 32, 64, 128, 256, 512, 1024, 4096],
+    ) {
         let x = text(n, 7);
         let y: Vec<u8> = x.iter().map(|c| c.to_ascii_uppercase()).collect();
         b.case(
@@ -648,7 +746,13 @@ fn str_benches(b: &mut Bench) {
 
     let f_cpy = bb(fs::str::strcpy as fn(&mut [u8], &[u8]) -> usize);
     let g_cpy = bb(strcpy as unsafe extern "C" fn(*mut c_char, *const c_char) -> *mut c_char);
-    for &n in &[8usize, 16, 31, 32, 64, 256, 1024, 4096] {
+    for &n in b.pick(
+        &[8, 16, 31, 32, 64, 256, 1024, 4096],
+        &[
+            1, 4, 8, 15, 16, 24, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 129, 256, 512, 1024,
+            4096, 16384,
+        ],
+    ) {
         let s = text(n, 8);
         let mut d = vec![0u8; n + 64];
         let dp = d.as_mut_ptr();
@@ -688,38 +792,59 @@ fn str_benches(b: &mut Bench) {
     );
     let f_cat = bb(fs::str::strcat as fn(&mut [u8], &[u8]) -> usize);
     let g_cat = bb(strcat as unsafe extern "C" fn(*mut c_char, *const c_char) -> *mut c_char);
-    let s = text(100, 9);
-    let mut d = vec![0u8; 512];
-    let dp = d.as_mut_ptr();
-    b.case(
-        "strcat",
-        "100 + 100",
-        || unsafe {
-            *dp.add(100) = 0;
-            bb(f_cat(bb(std::slice::from_raw_parts_mut(dp, 512)), bb(&s)));
-        },
-        || unsafe {
-            *dp.add(100) = 0;
-            bb(g_cat(bb(dp).cast(), bb(s.as_ptr()).cast()));
-        },
-    );
+    for &(dlen, slen) in b.pick(
+        &[(100, 100)],
+        &[
+            (8, 8),
+            (16, 16),
+            (32, 32),
+            (64, 64),
+            (100, 100),
+            (256, 256),
+            (1024, 64),
+            (1024, 1024),
+        ],
+    ) {
+        let s = text(slen, 9);
+        let cap = dlen + slen + 64;
+        let mut d = vec![b'a'; cap];
+        let dp = d.as_mut_ptr();
+        b.case(
+            "strcat",
+            &format!("{dlen} + {slen}"),
+            || unsafe {
+                *dp.add(dlen) = 0;
+                bb(f_cat(bb(std::slice::from_raw_parts_mut(dp, cap)), bb(&s)));
+            },
+            || unsafe {
+                *dp.add(dlen) = 0;
+                bb(g_cat(bb(dp).cast(), bb(s.as_ptr()).cast()));
+            },
+        );
+    }
     let f_lcpy = bb(fs::str::strlcpy as fn(&mut [u8], &[u8]) -> usize);
     let g_lcpy = bb(strlcpy as unsafe extern "C" fn(*mut c_char, *const c_char, usize) -> usize);
-    let s = text(256, 9);
-    b.case(
-        "strlcpy",
-        "256 into 512",
-        || {
-            bb(f_lcpy(
-                bb(unsafe { std::slice::from_raw_parts_mut(dp, 512) }),
-                bb(&s),
-            ));
-        },
-        || unsafe {
-            bb(g_lcpy(bb(dp).cast(), bb(s.as_ptr()).cast(), 512));
-        },
-    );
-    drop(d);
+    for &(slen, cap) in b.pick(
+        &[(256, 512)],
+        &[(16, 64), (64, 128), (256, 512), (1024, 64), (4096, 8192)],
+    ) {
+        let s = text(slen, 9);
+        let mut d = vec![0u8; cap];
+        let dp = d.as_mut_ptr();
+        b.case(
+            "strlcpy",
+            &format!("{slen} into {cap}"),
+            || {
+                bb(f_lcpy(
+                    bb(unsafe { std::slice::from_raw_parts_mut(dp, cap) }),
+                    bb(&s),
+                ));
+            },
+            || unsafe {
+                bb(g_lcpy(bb(dp).cast(), bb(s.as_ptr()).cast(), cap));
+            },
+        );
+    }
 
     // strtok_r over a whole 16 KiB string with a token every 8 bytes.
     let f_tok =
@@ -758,13 +883,24 @@ fn str_benches(b: &mut Bench) {
 fn search_benches(b: &mut Bench) {
     let f_chr = bb(fs::search::strchr as fn(&[u8], u8) -> Option<usize>);
     let g_chr = bb(strchr as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_char);
-    for &(n, pos) in &[
-        (16usize, 15usize),
-        (64, 63),
-        (1024, 1023),
-        (1 << 20, 0),
-        (1 << 20, 3),
-    ] {
+    for &(n, pos) in b.pick(
+        &[(16, 15), (64, 63), (1024, 1023), (1 << 20, 0), (1 << 20, 3)],
+        &[
+            (1, 0),
+            (8, 7),
+            (16, 15),
+            (31, 30),
+            (32, 31),
+            (64, 63),
+            (128, 127),
+            (256, 255),
+            (1024, 1023),
+            (4096, 4095),
+            (65536, 65535),
+            (1 << 20, 0),
+            (1 << 20, 3),
+        ],
+    ) {
         let mut s = text(n, 11);
         s[pos] = b'#';
         b.case(
@@ -791,7 +927,10 @@ fn search_benches(b: &mut Bench) {
     );
     let f_rchr = bb(fs::search::strrchr as fn(&[u8], u8) -> Option<usize>);
     let g_rchr = bb(strrchr as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_char);
-    for &n in &[16usize, 64, 1024] {
+    for &n in b.pick(
+        &[16, 64, 1024],
+        &[1, 8, 16, 31, 32, 64, 128, 256, 1024, 4096, 65536],
+    ) {
         let s = text(n, 12);
         b.case(
             "strrchr",
@@ -969,7 +1108,10 @@ fn search_benches(b: &mut Bench) {
 fn wide_benches(b: &mut Bench) {
     let f_len = bb(fs::wide::wcslen as fn(&[W]) -> usize);
     let g_len = bb(wcslen as unsafe extern "C" fn(*const W) -> usize);
-    for &n in &[8usize, 64, 1024] {
+    for &n in b.pick(
+        &[8, 64, 1024],
+        &[1, 4, 8, 16, 32, 64, 128, 256, 1024, 4096, 16384],
+    ) {
         let s = wide(n);
         b.case(
             "wcslen",
@@ -984,7 +1126,7 @@ fn wide_benches(b: &mut Bench) {
     }
     let f_cmp = bb(fs::wide::wcscmp as fn(&[W], &[W]) -> i32);
     let g_cmp = bb(wcscmp as unsafe extern "C" fn(*const W, *const W) -> c_int);
-    for &n in &[16usize, 1024] {
+    for &n in b.pick(&[16, 1024], &[1, 4, 8, 16, 32, 64, 128, 256, 1024, 4096]) {
         let (x, y) = (wide(n), wide(n));
         b.case(
             "wcscmp",
@@ -1012,85 +1154,104 @@ fn wide_benches(b: &mut Bench) {
     );
     let f_chr = bb(fs::wide::wcschr as fn(&[W], W) -> Option<usize>);
     let g_chr = bb(wcschr as unsafe extern "C" fn(*const W, W) -> *mut W);
-    b.case(
-        "wcschr",
-        "1024 miss",
-        || {
-            bb(f_chr(bb(&x), 0x3b1));
-        },
-        || unsafe {
-            bb(g_chr(bb(x.as_ptr()), 0x3b1));
-        },
-    );
+    let wchr_sizes = b.pick(&[1024], &[8, 32, 64, 256, 1024, 4096]);
+    for &n in wchr_sizes {
+        let s = wide(n);
+        b.case(
+            "wcschr",
+            &format!("{n} miss"),
+            || {
+                bb(f_chr(bb(&s), 0x3b1));
+            },
+            || unsafe {
+                bb(g_chr(bb(s.as_ptr()), 0x3b1));
+            },
+        );
+    }
     let f_rchr = bb(fs::wide::wcsrchr as fn(&[W], W) -> Option<usize>);
     let g_rchr = bb(wcsrchr as unsafe extern "C" fn(*const W, W) -> *mut W);
-    b.case(
-        "wcsrchr",
-        "1024 frequent char",
-        || {
-            bb(f_rchr(bb(&x), 'c' as W));
-        },
-        || unsafe {
-            bb(g_rchr(bb(x.as_ptr()), 'c' as W));
-        },
-    );
+    for &n in wchr_sizes {
+        let s = wide(n);
+        b.case(
+            "wcsrchr",
+            &format!("{n} frequent char"),
+            || {
+                bb(f_rchr(bb(&s), 'c' as W));
+            },
+            || unsafe {
+                bb(g_rchr(bb(s.as_ptr()), 'c' as W));
+            },
+        );
+    }
     let f_mchr = bb(fs::wmem::wmemchr as fn(&[W], W) -> Option<usize>);
     let g_mchr = bb(wmemchr as unsafe extern "C" fn(*const W, W, usize) -> *mut W);
-    b.case(
-        "wmemchr",
-        "1024 miss",
-        || {
-            bb(f_mchr(bb(&x[..1024]), 0x3b1));
-        },
-        || unsafe {
-            bb(g_mchr(bb(x.as_ptr()), 0x3b1, 1024));
-        },
-    );
+    for &n in wchr_sizes {
+        let s = wide(n);
+        b.case(
+            "wmemchr",
+            &format!("{n} miss"),
+            || {
+                bb(f_mchr(bb(&s[..n]), 0x3b1));
+            },
+            || unsafe {
+                bb(g_mchr(bb(s.as_ptr()), 0x3b1, n));
+            },
+        );
+    }
     let f_mcmp = bb(fs::wmem::wmemcmp as fn(&[W], &[W]) -> i32);
     let g_mcmp = bb(wmemcmp as unsafe extern "C" fn(*const W, *const W, usize) -> c_int);
-    b.case(
-        "wmemcmp",
-        "1024 equal",
-        || {
-            bb(f_mcmp(bb(&x[..1024]), bb(&y[..1024])));
-        },
-        || unsafe {
-            bb(g_mcmp(bb(x.as_ptr()), bb(y.as_ptr()), 1024));
-        },
-    );
+    for &n in wchr_sizes {
+        let (a, c) = (wide(n), wide(n));
+        b.case(
+            "wmemcmp",
+            &format!("{n} equal"),
+            || {
+                bb(f_mcmp(bb(&a[..n]), bb(&c[..n])));
+            },
+            || unsafe {
+                bb(g_mcmp(bb(a.as_ptr()), bb(c.as_ptr()), n));
+            },
+        );
+    }
     let f_mset = bb(fs::wmem::wmemset as fn(&mut [W], W) -> usize);
     let g_mset = bb(wmemset as unsafe extern "C" fn(*mut W, W, usize) -> *mut W);
-    let mut d = vec![0 as W; 1100];
-    let dp = d.as_mut_ptr();
-    b.case(
-        "wmemset",
-        "1024",
-        || {
-            bb(f_mset(
-                bb(unsafe { std::slice::from_raw_parts_mut(dp, 1024) }),
-                0x3b1,
-            ));
-        },
-        || unsafe {
-            bb(g_mset(bb(dp), 0x3b1, 1024));
-        },
-    );
+    for &n in wchr_sizes {
+        let mut d = vec![0 as W; n + 64];
+        let dp = d.as_mut_ptr();
+        b.case(
+            "wmemset",
+            &format!("{n}"),
+            || {
+                bb(f_mset(
+                    bb(unsafe { std::slice::from_raw_parts_mut(dp, n) }),
+                    0x3b1,
+                ));
+            },
+            || unsafe {
+                bb(g_mset(bb(dp), 0x3b1, n));
+            },
+        );
+    }
     let f_cpy = bb(fs::wide::wcscpy as fn(&mut [W], &[W]) -> usize);
     let g_cpy = bb(wcscpy as unsafe extern "C" fn(*mut W, *const W) -> *mut W);
-    b.case(
-        "wcscpy",
-        "1024",
-        || {
-            bb(f_cpy(
-                bb(unsafe { std::slice::from_raw_parts_mut(dp, 1100) }),
-                bb(&x),
-            ));
-        },
-        || unsafe {
-            bb(g_cpy(bb(dp), bb(x.as_ptr())));
-        },
-    );
-    drop(d);
+    for &n in wchr_sizes {
+        let s = wide(n);
+        let mut d = vec![0 as W; n + 64];
+        let dp = d.as_mut_ptr();
+        b.case(
+            "wcscpy",
+            &format!("{n}"),
+            || {
+                bb(f_cpy(
+                    bb(unsafe { std::slice::from_raw_parts_mut(dp, n + 64) }),
+                    bb(&s),
+                ));
+            },
+            || unsafe {
+                bb(g_cpy(bb(dp), bb(s.as_ptr())));
+            },
+        );
+    }
     let f_str = bb(fs::wide::wcsstr as fn(&[W], &[W]) -> Option<usize>);
     let g_str = bb(wcsstr as unsafe extern "C" fn(*const W, *const W) -> *mut W);
     let hay = wide(4096);

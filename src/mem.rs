@@ -176,8 +176,13 @@ pub fn explicit_bzero(s: &mut [u8]) {
     memset(s, 0);
     // The empty asm takes the pointer and may read memory, so the stores
     // above are observable and cannot be eliminated as dead.
+    #[cfg(not(miri))]
     // SAFETY: the asm block does nothing.
-    unsafe { core::arch::asm!("/* {0} */", in(reg) s.as_ptr(), options(nostack, preserves_flags)) };
+    unsafe {
+        core::arch::asm!("/* {0} */", in(reg) s.as_ptr(), options(nostack, preserves_flags))
+    };
+    #[cfg(miri)]
+    core::hint::black_box(s.as_ptr());
 }
 
 /// BSD `bzero`: zeroes `s`.

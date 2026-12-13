@@ -5,10 +5,10 @@
 //! Comparisons order elements as `wchar_t` values.
 
 use crate::arch::simd_api;
-use crate::scan::{WEq, WMismatch, first, wide_eq};
+use crate::scan::{WEq, WMismatch, WNul, first, wide_eq};
 use crate::types::wchar_t;
 use crate::vector::{Vector, mask_from};
-use crate::wmem::{U, copy_g, fill_g, wmemchr_g, wmemrchr_g};
+use crate::wmem::{U, copy_g, fill_g, wmemrchr_g};
 
 #[inline(always)]
 fn at(s: &[wchar_t], i: usize) -> wchar_t {
@@ -81,10 +81,25 @@ pub fn wcscoll(s1: &[wchar_t], s2: &[wchar_t]) -> i32 {
     wcscmp(s1, s2)
 }
 
+/// Index of the first zero `wchar_t` in `s`, if any.
+#[inline(always)]
+fn find_wnul_g<V: Vector>(s: &[wchar_t]) -> Option<usize> {
+    // SAFETY: `s` is readable for `s.len() * U` bytes.
+    unsafe {
+        first::<V, _>(
+            WNul {
+                p: s.as_ptr().cast(),
+            },
+            s.len() * U,
+        )
+    }
+    .map(|b| b / U)
+}
+
 /// `wcslen` body.
 #[inline(always)]
 pub(crate) fn wcslen_g<V: Vector>(s: &[wchar_t]) -> usize {
-    wmemchr_g::<V>(s, 0).unwrap_or(s.len())
+    find_wnul_g::<V>(s).unwrap_or(s.len())
 }
 
 #[inline(always)]
@@ -113,7 +128,7 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
             return elems;
         }
         let v = V::load(s);
-        let z = wide_eq(v, zero).mask();
+        let z = crate::arch::opaque_u32(wide_eq(v, zero).mask());
         if z != 0 {
             let k_bytes = z.trailing_zeros() as usize + U;
             if k_bytes == w {
@@ -131,13 +146,14 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
             let c = V::load(s.add(i + 2 * w));
             let e = V::load(s.add(i + 3 * w));
             let hit = if V::HAS_MIN_U32 && U == 4 {
-                a.min_u32(b).min_u32(c.min_u32(e)).eq32(zero).mask() != 0
+                crate::arch::opaque_u32(a.min_u32(b).min_u32(c.min_u32(e)).eq32(zero).mask()) != 0
             } else {
-                wide_eq(a, zero)
-                    .or(wide_eq(b, zero))
-                    .or(wide_eq(c, zero).or(wide_eq(e, zero)))
-                    .mask()
-                    != 0
+                crate::arch::opaque_u32(
+                    wide_eq(a, zero)
+                        .or(wide_eq(b, zero))
+                        .or(wide_eq(c, zero).or(wide_eq(e, zero)))
+                        .mask(),
+                ) != 0
             };
             if hit {
                 break;
@@ -148,9 +164,20 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
             e.store(d.add(i + 3 * w));
             i += 4 * w;
         }
+        if i + 3 * w <= m_bytes && V::HAS_MIN_U32 && U == 4 {
+            let v1 = V::load(s.add(i));
+            let v2 = V::load(s.add(i + w));
+            let v3 = V::load(s.add(i + 2 * w));
+            if crate::arch::opaque_u32(v1.min_u32(v2).min_u32(v3).eq32(zero).mask()) == 0 {
+                v1.store(d.add(i));
+                v2.store(d.add(i + w));
+                v3.store(d.add(i + 2 * w));
+                i += 3 * w;
+            }
+        }
         while i + w <= m_bytes {
             let v = V::load(s.add(i));
-            let z = wide_eq(v, zero).mask();
+            let z = crate::arch::opaque_u32(wide_eq(v, zero).mask());
             if z != 0 {
                 let j = i + z.trailing_zeros() as usize;
                 V::load(s.add(j + U - w)).store(d.add(j + U - w));
@@ -162,7 +189,7 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
         if i < m_bytes {
             let off = m_bytes - w;
             let v = V::load(s.add(off));
-            let z = mask_from(wide_eq(v, zero).mask(), i - off);
+            let z = mask_from(crate::arch::opaque_u32(wide_eq(v, zero).mask()), i - off);
             if z != 0 {
                 let j = off + z.trailing_zeros() as usize;
                 if j + U == m_bytes {
@@ -274,7 +301,7 @@ fn chr_or_nul<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
 #[inline(always)]
 fn wcschr_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
     if c == 0 {
-        return wmemchr_g::<V>(s, 0);
+        return find_wnul_g::<V>(s);
     }
     chr_or_nul::<V>(s, c).filter(|&i| unsafe { *s.as_ptr().add(i) } == c)
 }
@@ -290,7 +317,7 @@ fn wcschrnul_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> usize {
 #[inline(always)]
 fn wcsrchr_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
     if c == 0 {
-        return wmemchr_g::<V>(s, 0);
+        return find_wnul_g::<V>(s);
     }
     let len = wcslen_g::<V>(s);
     wmemrchr_g::<V>(&s[..len], c)

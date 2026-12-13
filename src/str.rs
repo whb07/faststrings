@@ -532,72 +532,9 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
             return finish_first_nul(d, s, v, z);
         }
         v.store(d);
-        // Every class sits out of line behind one taken branch, and inside
-        // a class the NUL-in-the-last-vector case falls through.
-        if m <= 32 {
-            out_of_line();
-            return copy_str_tail::<V>(d, s, m, zero, 0);
-        }
-        if m <= 48 {
-            out_of_line();
-            let v1 = V::load(s.add(16));
-            if v1.has_zero_u8() {
-                out_of_line();
-                return finish_nul::<V>(d, s, 16, v1.eq8(zero).mask());
-            }
-            v1.store(d.add(16));
-            return copy_str_tail::<V>(d, s, m, zero, 0);
-        }
-        if m <= 64 {
-            out_of_line();
-            let v1 = V::load(s.add(16));
-            let v2 = V::load(s.add(32));
-            if v1.min_u8(v2).has_zero_u8() {
-                out_of_line();
-                let z1 = v1.eq8(zero).mask();
-                if !z1.is_zero() {
-                    return finish_nul::<V>(d, s, 16, z1);
-                }
-                v1.store(d.add(16));
-                return finish_nul::<V>(d, s, 32, v2.eq8(zero).mask());
-            }
-            v1.store(d.add(16));
-            v2.store(d.add(32));
-            return copy_str_tail::<V>(d, s, m, zero, 0);
-        }
-        if m <= 80 {
-            out_of_line();
-            let v1 = V::load(s.add(16));
-            let v2 = V::load(s.add(32));
-            let v3 = V::load(s.add(48));
-            if v1.min_u8(v2).min_u8(v3).has_zero_u8() {
-                out_of_line();
-                let z1 = v1.eq8(zero).mask();
-                if !z1.is_zero() {
-                    return finish_nul::<V>(d, s, 16, z1);
-                }
-                v1.store(d.add(16));
-                let z2 = v2.eq8(zero).mask();
-                if !z2.is_zero() {
-                    return finish_nul::<V>(d, s, 32, z2);
-                }
-                v2.store(d.add(32));
-                return finish_nul::<V>(d, s, 48, v3.eq8(zero).mask());
-            }
-            v1.store(d.add(16));
-            v2.store(d.add(32));
-            v3.store(d.add(48));
-            return copy_str_tail::<V>(d, s, m, zero, 0);
-        }
-        if m <= 144 {
-            out_of_line();
-            if let Some(j) = copy_4vec_at(d, s, 16, m) {
-                return j;
-            }
-            return copy_4vec_at(d, s, m - 64, m).unwrap_or(m);
-        }
-        // `m > 144`: check `[16..32)` and align `d + i` up to 32 bytes so
-        // paired `stp q, q` stores in the 128B loop are always 32B-aligned.
+        // `m > 144` (anything from 80 works): check `[16..32)` and align
+        // `d + i` up to 32 bytes so paired `stp q, q` stores in the 128B
+        // loop are always 32B-aligned.
         let v1 = V::load(s.add(16));
         let z1 = v1.eq8(zero).mask();
         if !z1.is_zero() {
@@ -833,8 +770,41 @@ unsafe fn copy_str_small(d: *mut u8, s: *const u8, m: usize) -> usize {
     }
 }
 
+/// AArch64 path for `m >= V::BYTES` when `s[..m - 1]` contains a NUL: one
+/// vector at a time, finishing with a vector that ends at the NUL.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn copy_str_mid<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
+    let w = V::BYTES;
+    // SAFETY: reads stay in s[..m] and writes in d[..=NUL] within d[..m].
+    unsafe {
+        let zero = V::splat8(0);
+        let v = V::load(s);
+        let z = v.eq8(zero).mask();
+        if !z.is_zero() {
+            return finish_first_nul(d, s, v, z);
+        }
+        v.store(d);
+        let mut i = w;
+        while i + w <= m {
+            let v = V::load(s.add(i));
+            let z = v.eq8(zero).mask();
+            if !z.is_zero() {
+                return finish_nul::<V>(d, s, i, z);
+            }
+            v.store(d.add(i));
+            i += w;
+        }
+        if i < m {
+            return copy_str_tail::<V>(d, s, m, zero, i - (m - w));
+        }
+        m
+    }
+}
+
 /// AArch64 `8 <= m < 16` (`W = u64`) and `4 <= m < 8` (`W = u32`): one
-/// checked head word, then the tail word.
+/// checked head word, then the tail word. Evaluates to the NUL's index (or
+/// `m`); leaves `$mid` when the head word holds a NUL.
 ///
 /// When the NUL is the last byte (or absent) the tail is stored at the fixed
 /// offset `m - W`. Only a NUL in the middle uses an address computed from the
@@ -842,12 +812,12 @@ unsafe fn copy_str_small(d: *mut u8, s: *const u8, m: usize) -> usize {
 /// destination soon afterwards (`strcat`, or `strlen` on the copy).
 #[cfg(target_arch = "aarch64")]
 macro_rules! copy_str_words {
-    ($d:ident, $s:ident, $m:ident, $ty:ty, $has_zero:ident) => {{
+    ($d:ident, $s:ident, $m:ident, $ty:ty, $has_zero:ident, $mid:lifetime) => {{
         const W: usize = core::mem::size_of::<$ty>();
         let x0 = core::ptr::read_unaligned($s.cast::<$ty>());
         if $has_zero(x0) != 0 {
             out_of_line();
-            return copy_str_small($d, $s, $m);
+            break $mid;
         }
         core::ptr::write_unaligned($d.cast::<$ty>(), x0);
         let off = $m - W;
@@ -865,26 +835,157 @@ macro_rules! copy_str_words {
     }};
 }
 
+/// AArch64 size class `16 * K < m <= 16 * K + 16`: when `s[..m - 1]` has no
+/// NUL, copies all `m` bytes with `K + 1` stores and returns `true`;
+/// otherwise writes nothing and returns `false`.
+///
+/// One combined check covers `[0, 16 * K)` and `[m - 17, m - 1)`; the last
+/// byte rides along in the tail vector `[m - 16, m)` unexamined.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn copy_str_class<V: Vector, const K: usize>(d: *mut u8, s: *const u8, m: usize) -> bool {
+    // SAFETY: caller guarantees `16 * K < m <= 16 * K + 16` readable and
+    // writable bytes; all accesses stay inside `[0, m)`.
+    unsafe {
+        let mut a = [V::load(s); K];
+        let mut mn = a[0].min_u8(V::load(s.add(m - 17)));
+        let mut i = 1;
+        while i < K {
+            a[i] = V::load(s.add(16 * i));
+            mn = mn.min_u8(a[i]);
+            i += 1;
+        }
+        if mn.has_zero_u8() {
+            return false;
+        }
+        let t = V::load(s.add(m - 16));
+        let mut i = 0;
+        while i < K {
+            a[i].store(d.add(16 * i));
+            i += 1;
+        }
+        t.store(d.add(m - 16));
+        true
+    }
+}
+
+/// AArch64 copy-until-NUL. Returns the NUL's index (or `m` when there is
+/// none); with `END`, the number of bytes copied instead (`strcpy`'s result,
+/// which the fast paths know without looking at the last byte).
+///
+/// The expected call has its NUL as the last byte of the source slice (or
+/// no NUL at all). From 17 to 144 bytes every 16-byte size class makes one
+/// combined check that `s[..m - 1]` is NUL-free and then copies all `m`
+/// bytes with `ceil(m / 16)` stores at fixed, length-derived addresses and
+/// no branch on the data: on current cores a short copy costs about a cycle
+/// per store and per taken branch, and little else. (A store whose address
+/// is computed from loaded data resolves late and stalls loads that read the
+/// destination soon afterwards: `strcat`, or `strlen` on the copy.) A NUL
+/// anywhere earlier takes a slower out-of-line path.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn copy_str_a64<V: Vector, const END: bool>(d: *mut u8, s: *const u8, m: usize) -> usize {
+    // Converts a NUL index (or `m`) to the result.
+    macro_rules! fin {
+        ($r:expr) => {{
+            let r = $r;
+            if END && r < m { r + 1 } else { r }
+        }};
+    }
+    // Result of a fast path: all `m` bytes were copied and only the last one
+    // can be a NUL. The barrier keeps LLVM from merging the class epilogues
+    // behind an extra jump.
+    macro_rules! done {
+        () => {{
+            let m = crate::arch::opaque_usize(m);
+            if END {
+                m
+            } else {
+                m - (*s.add(m - 1) == 0) as usize
+            }
+        }};
+    }
+    macro_rules! class {
+        ($k:literal, $mid:lifetime) => {{
+            if !copy_str_class::<V, $k>(d, s, m) {
+                out_of_line();
+                break $mid;
+            }
+            return done!();
+        }};
+    }
+    // SAFETY: both buffers hold `m` non-aliasing bytes. Each class reads and
+    // writes only `[0, m)`, and writes past a NUL only when that NUL is the
+    // last byte.
+    unsafe {
+        'mid: {
+            if m < 4 {
+                out_of_line();
+                break 'mid;
+            }
+            if m < 8 {
+                out_of_line();
+                return fin!(copy_str_words!(d, s, m, u32, has_zero32, 'mid));
+            }
+            if m < 16 {
+                out_of_line();
+                return fin!(copy_str_words!(d, s, m, u64, has_zero64, 'mid));
+            }
+            if m == 16 {
+                out_of_line();
+                let v = V::load(s);
+                if !v.eq8(V::splat8(0)).mask().low_bytes(15).is_zero() {
+                    out_of_line();
+                    break 'mid;
+                }
+                v.store(d);
+                return done!();
+            }
+            // The short classes get one taken branch each.
+            if m <= 32 {
+                out_of_line();
+                class!(1, 'mid)
+            }
+            if m <= 48 {
+                out_of_line();
+                class!(2, 'mid)
+            }
+            if m <= 64 {
+                out_of_line();
+                class!(3, 'mid)
+            }
+            if m > 144 {
+                out_of_line();
+                return fin!(copy_str_raw::<V>(d, s, m));
+            }
+            // 65..=144: a `match` (LLVM lowers it to a short compare tree)
+            // instead of a ladder that would cost the later classes a
+            // branch per step; not-taken branches are not free either.
+            match (m - 1) >> 4 {
+                4 => class!(4, 'mid),
+                5 => class!(5, 'mid),
+                6 => class!(6, 'mid),
+                7 => class!(7, 'mid),
+                8 => class!(8, 'mid),
+                // SAFETY: `65 <= m <= 144` here.
+                _ => core::hint::unreachable_unchecked(),
+            }
+        }
+        // `m < 4`, or a NUL before the last byte. One shared copy of the
+        // slow paths and no calls, so the function needs no frame.
+        fin!(if m < 16 {
+            copy_str_small(d, s, m)
+        } else {
+            copy_str_mid::<V>(d, s, m)
+        })
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn copy_str_ptr<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
-    // SAFETY: forwarded; both buffers hold `m` non-aliasing bytes. One taken
-    // branch per size class below 16 bytes.
-    unsafe {
-        if m < 4 {
-            out_of_line();
-            return copy_str_small(d, s, m);
-        }
-        if m < 8 {
-            out_of_line();
-            return copy_str_words!(d, s, m, u32, has_zero32);
-        }
-        if m < 16 {
-            out_of_line();
-            return copy_str_words!(d, s, m, u64, has_zero64);
-        }
-        copy_str_raw::<V>(d, s, m)
-    }
+    // SAFETY: forwarded.
+    unsafe { copy_str_a64::<V, false>(d, s, m) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -910,11 +1011,20 @@ pub(crate) fn copy_str_g<V: Vector>(dest: &mut [u8], src: &[u8], limit: usize) -
     unsafe { copy_str_ptr::<V>(dest.as_mut_ptr(), src.as_ptr(), m) }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn strcpy_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
     let m = dest.len().min(src.len());
     let r = copy_str_g::<V>(dest, src, m);
     if r < m { r + 1 } else { m }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn strcpy_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
+    let m = dest.len().min(src.len());
+    // SAFETY: both slices hold at least `m` bytes and cannot alias.
+    unsafe { copy_str_a64::<V, true>(dest.as_mut_ptr(), src.as_ptr(), m) }
 }
 
 #[inline(always)]
@@ -1159,6 +1269,44 @@ mod tests {
         d[..3].copy_from_slice(b"ab\0");
         assert_eq!(strlcat(&mut d, b"cdefg\0"), 7);
         assert_eq!(&d, b"abcde\0");
+    }
+
+    /// Every slice length across the size classes with the first NUL at
+    /// every position (and absent): exact results, nothing written past the
+    /// NUL or outside the destination slice.
+    #[test]
+    fn copy_every_length_and_nul_position() {
+        const MAX: usize = 200;
+        let mut buf = [0u8; MAX + 32];
+        for m in 0..=MAX {
+            for p in 0..=m {
+                let mut src: std::vec::Vec<u8> = (0..m).map(|i| b'a' + (i % 23) as u8).collect();
+                if p < m {
+                    src[p] = 0;
+                    if p + 3 < m {
+                        src[p + 3] = 0; // a later NUL must not matter
+                    }
+                }
+                for stp in [false, true] {
+                    buf.fill(0xAA);
+                    let dest = &mut buf[16..16 + m];
+                    let r = if stp {
+                        stpcpy(dest, &src)
+                    } else {
+                        strcpy(dest, &src)
+                    };
+                    let copied = if p < m { p + 1 } else { m };
+                    let want = if stp { p } else { copied };
+                    assert_eq!(r, want, "m={m} p={p} stp={stp}");
+                    assert_eq!(&buf[16..16 + copied], &src[..copied], "m={m} p={p}");
+                    assert!(
+                        buf[..16].iter().all(|&b| b == 0xAA)
+                            && buf[16 + copied..].iter().all(|&b| b == 0xAA),
+                        "stray write: m={m} p={p} stp={stp}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

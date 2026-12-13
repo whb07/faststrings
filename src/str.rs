@@ -149,6 +149,10 @@ fn strnlen_g<V: Vector>(s: &[u8], maxlen: usize) -> usize {
 #[inline(always)]
 fn compare<V: Vector, const FOLD: bool>(s1: &[u8], s2: &[u8], n: usize) -> i32 {
     let m = s1.len().min(s2.len()).min(n);
+    #[cfg(target_arch = "aarch64")]
+    if !FOLD {
+        return compare_exact_aarch64::<V>(s1, s2, n, m);
+    }
     // SAFETY: both slices hold at least `m` bytes.
     let (a, b) = match unsafe {
         first::<V, _>(
@@ -170,6 +174,127 @@ fn compare<V: Vector, const FOLD: bool>(s1: &[u8], s2: &[u8], n: usize) -> i32 {
         a.to_ascii_lowercase() as i32 - b.to_ascii_lowercase() as i32
     } else {
         a as i32 - b as i32
+    }
+}
+
+/// Evaluates to the `i32` it is given, through an empty assembly block that
+/// is unique to the call site (`$tag`). Return paths that end in the same
+/// few instructions keep their own copy this way; otherwise LLVM merges them
+/// and all but one pay a taken branch to reach it.
+#[cfg(target_arch = "aarch64")]
+macro_rules! unmerged {
+    ($tag:literal, $e:expr) => {{
+        #[allow(unused_mut)]
+        let mut r: i32 = $e;
+        #[cfg(not(miri))]
+        // SAFETY: the asm is empty.
+        #[allow(unused_unsafe)]
+        unsafe {
+            core::arch::asm!(
+                concat!("/* ", $tag, " {0:w} */"),
+                inout(reg) r,
+                options(nomem, nostack, preserves_flags)
+            )
+        };
+        r
+    }};
+}
+
+/// Difference of the bytes of `x` and `y` at the lowest set bit of `d`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn byte_diff(x: u64, y: u64, d: u64) -> i32 {
+    let sh = d.trailing_zeros() & 56;
+    ((x >> sh) & 0xff) as i32 - ((y >> sh) & 0xff) as i32
+}
+
+/// Nonzero when `x` holds a NUL or differs from `y`; the lowest set bit lies
+/// in the first such byte.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn nul_or_diff(x: u64, y: u64) -> u64 {
+    // Kept opaque so the subtraction is not rewritten into an addition of
+    // `-LO`, a constant that takes two instructions to build.
+    let lo = crate::arch::opaque_usize(0x0101_0101_0101_0101) as u64;
+    (x ^ y) | (x.wrapping_sub(lo) & !x & 0x8080_8080_8080_8080)
+}
+
+/// [`compare`] without case folding on AArch64 (`m` is the number of bytes
+/// both slices hold, capped by `n`).
+///
+/// Up to 16 bytes are compared in general-purpose registers, one class per
+/// load width (bytes, 4 and 8) and without a data-dependent branch inside a
+/// class: the result comes from the words already loaded. Longer strings
+/// are the fall-through path into the NEON scan.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn compare_exact_aarch64<V: Vector>(s1: &[u8], s2: &[u8], n: usize, m: usize) -> i32 {
+    use crate::arch::{out_of_line, pin};
+    let (a, b) = (s1.as_ptr(), s2.as_ptr());
+    // No NUL and no difference in `[0, m)`: equal when that is all of `n`
+    // (each caller keeps its own copy of that return), else the strings end
+    // with their slices.
+    let ends = || at(s1, m) as i32 - at(s2, m) as i32;
+    macro_rules! none {
+        ($tag:literal) => {{
+            if m == n {
+                return unmerged!($tag, 0);
+            }
+            return ends();
+        }};
+    }
+    let word =
+        |p: *const u8, i: usize| unsafe { core::ptr::read_unaligned(p.add(i).cast::<u64>()) };
+    let half = |p: *const u8, i: usize| unsafe {
+        core::ptr::read_unaligned(p.add(i).cast::<u32>()) as u64
+    };
+    // SAFETY: every read lies inside `[0, m)`.
+    unsafe {
+        // Below 16 bytes the loads of a class overlap and are combined
+        // without a branch; they are in string order, so the first hit found
+        // is the first hit of the strings.
+        if m < 8 {
+            out_of_line();
+            if m < 4 {
+                out_of_line();
+                if m == 0 {
+                    none!("n0");
+                }
+                // First, middle and last byte; the rest is equal and not NUL.
+                let (h, l) = (m >> 1, m - 1);
+                let x = *a as u64 | (*a.add(h) as u64) << 8 | (*a.add(l) as u64) << 16;
+                let y = *b as u64 | (*b.add(h) as u64) << 8 | (*b.add(l) as u64) << 16;
+                let (x, y) = (x | !0 << 24, y | !0 << 24);
+                let d = nul_or_diff(x, y);
+                if d == 0 {
+                    none!("n1");
+                }
+                return unmerged!("tiny", byte_diff(x, y, d));
+            }
+            let x = half(a, 0) | half(a, m - 4) << 32;
+            let y = half(b, 0) | half(b, m - 4) << 32;
+            let d = nul_or_diff(x, y);
+            if d == 0 {
+                none!("n2");
+            }
+            return unmerged!("small", byte_diff(x, y, d));
+        }
+        if m <= 16 {
+            out_of_line();
+            let (x, y) = (word(a, 0), word(b, 0));
+            let d = nul_or_diff(x, y);
+            let (x1, y1) = (pin(word(a, m - 8)), pin(word(b, m - 8)));
+            let d1 = pin(nul_or_diff(x1, y1));
+            let (x, y, d) = if d != 0 { (x, y, d) } else { (x1, y1, d1) };
+            if d == 0 {
+                none!("n3");
+            }
+            return unmerged!("mid", byte_diff(x, y, d));
+        }
+        if let Some(i) = first::<V, _>(StrMismatch::<false> { a, b }, m) {
+            return *a.add(i) as i32 - *b.add(i) as i32;
+        }
+        none!("n5");
     }
 }
 
@@ -1044,5 +1169,62 @@ mod tests {
         assert!(strverscmp(b"a01\0", b"a1\0") < 0);
         assert!(strverscmp(b"v000\0", b"v0\0") < 0);
         assert_eq!(strverscmp(b"1.2.3\0", b"1.2.3\0"), 0);
+    }
+
+    #[test]
+    fn cmp_short_strings_every_length_hit_and_limit() {
+        // Reference on the same slice semantics.
+        fn reference(a: &[u8], b: &[u8], n: usize) -> i32 {
+            for i in 0..n {
+                let (x, y) = (at(a, i), at(b, i));
+                if x != y || x == 0 {
+                    return x as i32 - y as i32;
+                }
+            }
+            0
+        }
+        let base: std::vec::Vec<u8> = (0..48u8).map(|i| b'a' + i % 23).collect();
+        for len in 0..=40usize {
+            for off in [0usize, 1, 7] {
+                let mut a = base[off..off + len].to_vec();
+                let mut b = a.clone();
+                // No NUL: the strings end with their slices.
+                for n in [0, 1, len.saturating_sub(1), len, len + 1, usize::MAX] {
+                    assert_eq!(strncmp(&a, &b, n), 0, "len={len} n={n}");
+                    assert_eq!(
+                        strncmp(&a, &b[..len / 2], n),
+                        reference(&a, &b[..len / 2], n),
+                        "short len={len} n={n}"
+                    );
+                }
+                for p in 0..len {
+                    for (xa, xb) in [(0u8, 0u8), (0, b'z'), (b'z', 0), (0xff, 1), (1, 0xff)] {
+                        let (sa, sb) = (a[p], b[p]);
+                        (a[p], b[p]) = (xa, xb);
+                        // A later, opposite-sign difference must not win.
+                        let last = (p + 1 < len).then(|| (a[len - 1], b[len - 1]));
+                        if p + 1 < len {
+                            (a[len - 1], b[len - 1]) = (xb | 1, xa | 2);
+                        }
+                        assert_eq!(
+                            strcmp(&a, &b),
+                            reference(&a, &b, usize::MAX),
+                            "len={len} p={p}"
+                        );
+                        for n in [p, p + 1, len, len + 3] {
+                            assert_eq!(
+                                strncmp(&a, &b, n),
+                                reference(&a, &b, n),
+                                "len={len} p={p} n={n}"
+                            );
+                        }
+                        if let Some((la, lb)) = last {
+                            (a[len - 1], b[len - 1]) = (la, lb);
+                        }
+                        (a[p], b[p]) = (sa, sb);
+                    }
+                }
+            }
+        }
     }
 }

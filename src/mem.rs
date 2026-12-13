@@ -110,6 +110,40 @@ fn memset_g<V: Vector>(dest: &mut [u8], c: u8) -> usize {
 
 #[inline(always)]
 fn memcmp_g<V: Vector>(s1: &[u8], s2: &[u8]) -> i32 {
+    // Equal lengths (the C use of `memcmp`) return the kernel's result as
+    // is: no `min`, and "equal" ends in a two-instruction epilogue that
+    // LLVM duplicates into every size class instead of branching to a
+    // shared one. Slices of different lengths take one tail jump.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let n = s1.len();
+        // Both rare cases leave the hot path together (the kernel's own
+        // `n < 8` test folds into this one).
+        if (n != s2.len()) | (n < 8) {
+            crate::arch::out_of_line();
+            if n != s2.len() {
+                return memcmp_uneven(s1, s2);
+            }
+        }
+        // SAFETY: both slices hold `n` bytes.
+        unsafe { raw::memcmp_g::<V>(s1.as_ptr(), s2.as_ptr(), n) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        memcmp_len_g::<V>(s1, s2)
+    }
+}
+
+/// [`memcmp`] for slices of different lengths (kept out of line).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn memcmp_uneven(s1: &[u8], s2: &[u8]) -> i32 {
+    memcmp_len_g::<core::arch::aarch64::uint8x16_t>(s1, s2)
+}
+
+/// `memcmp` over the common prefix, then by length.
+#[inline(always)]
+fn memcmp_len_g<V: Vector>(s1: &[u8], s2: &[u8]) -> i32 {
     let n = s1.len().min(s2.len());
     // SAFETY: both slices hold at least `n` bytes.
     let cmp = unsafe { raw::memcmp_g::<V>(s1.as_ptr(), s2.as_ptr(), n) };
@@ -298,5 +332,24 @@ mod tests {
         bzero(&mut buf);
         assert_eq!(buf, [0; 3]);
         assert_eq!(bcmp(b"abc", b"abc"), 0);
+    }
+
+    #[test]
+    fn memcmp_orders_unequal_lengths() {
+        let a: Vec<u8> = (0..80u8).map(|i| i | 1).collect();
+        for n in (0usize..=40).chain([63, 64, 65]) {
+            for extra in 1..=3usize {
+                let (short, long) = (&a[..n], &a[..n + extra]);
+                assert_eq!(memcmp(short, long), -1, "n={n}");
+                assert_eq!(memcmp(long, short), 1, "n={n}");
+                if n > 0 {
+                    // A difference in the common prefix wins over the lengths.
+                    let mut b = long.to_vec();
+                    b[n - 1] = b[n - 1].wrapping_add(2);
+                    assert_eq!(memcmp(short, &b), -2, "n={n}");
+                    assert_eq!(memcmp(&b, short), 2, "n={n}");
+                }
+            }
+        }
     }
 }

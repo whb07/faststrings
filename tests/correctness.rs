@@ -1244,6 +1244,14 @@ fn test_memchr_and_memrchr_exhaustive() {
                     expect,
                     "memchr single pos={pos} len={len} al={al}"
                 );
+                // C11 §7.24.5.1: `n` may exceed allocation (including `usize::MAX`) when `c` is present.
+                for &huge_n in &[len + 64, isize::MAX as usize, usize::MAX] {
+                    assert_eq!(
+                        unsafe { faststrings::memchr(s, i32::from(b'Q'), huge_n) },
+                        expect,
+                        "memchr huge_n={huge_n} pos={pos} len={len} al={al}"
+                    );
+                }
                 assert_eq!(
                     unsafe { faststrings::memrchr(s, i32::from(b'Q'), len) },
                     expect,
@@ -1460,6 +1468,23 @@ unsafe fn check_guard_string(s: *const u8, len: usize, side: &str) {
             "{side} guard strnlen len={len} bound={bound}"
         );
     }
+    // C11 §7.24.5.1: `memchr` must stop at the terminating NUL without touching a right PROT_NONE
+    // guard page even when `bound` extends well past the allocation (including `usize::MAX`).
+    for &bound in &[
+        len + 1,
+        len + 32,
+        len + 64,
+        len + 256,
+        len + 4096,
+        isize::MAX as usize,
+        usize::MAX,
+    ] {
+        assert_eq!(
+            unsafe { faststrings::memchr(s, 0, bound) },
+            unsafe { s.add(len) },
+            "{side} guard memchr NUL stop len={len} bound={bound}"
+        );
+    }
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
@@ -1628,6 +1653,30 @@ fn test_bounded_and_memmove_guard_pages_no_sigsegv() {
                     );
                 }
             }
+            // C11 sequential-stop right against PROT_NONE: when `/` is present in `[0..len)`,
+            // oversized `n` (including `usize::MAX`) must find it without faulting on `s_end`.
+            if len > 5 {
+                for &huge_n in &[len + 1, len + 64, len + 4096, usize::MAX] {
+                    assert_eq!(
+                        faststrings::memchr(s_r, i32::from(b'/'), huge_n),
+                        s_r.add(5),
+                        "guard memchr early hit huge_n={huge_n} len={len}"
+                    );
+                }
+            }
+            // Match on the exact last mapped byte `s_end - 1` with `n` extending into `PROT_NONE`.
+            if len > 0 {
+                let saved = *s_r.add(len - 1);
+                *s_r.add(len - 1) = b'!';
+                for &huge_n in &[len, len + 1, len + 32, len + 128, len + 4096, usize::MAX] {
+                    assert_eq!(
+                        faststrings::memchr(s_r, i32::from(b'!'), huge_n),
+                        s_r.add(len - 1),
+                        "guard memchr last-byte hit huge_n={huge_n} len={len}"
+                    );
+                }
+                *s_r.add(len - 1) = saved;
+            }
 
             // memmove flush-left & flush-right (disjoint + in-place forward/backward overlap).
             faststrings::memmove(d_r, s_r, len);
@@ -1673,6 +1722,10 @@ fn test_page_cross_handoff_no_sigsegv() {
                 assert_eq!(faststrings::strlen(s), total_len);
                 assert_eq!(faststrings::strnlen(s, total_len + 64), total_len);
                 assert_eq!(faststrings::strnlen(s, start_back), start_back);
+                assert_eq!(faststrings::memchr(s, 0, total_len + 1), s.add(total_len));
+                assert_eq!(faststrings::memchr(s, 0, usize::MAX), s.add(total_len));
+                assert!(faststrings::memchr(s, 0, total_len).is_null());
+                assert!(faststrings::memchr(s, i32::from(b'!'), total_len + 1).is_null());
                 assert!(faststrings::strchr(s, i32::from(b'!')).is_null());
                 assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(total_len));
                 assert!(faststrings::strrchr(s, i32::from(b'!')).is_null());
@@ -1680,6 +1733,10 @@ fn test_page_cross_handoff_no_sigsegv() {
                 // Case 2: match ONLY before the page boundary (tests `strrchr` 80: -> State 2 handoff).
                 let pre = start_back / 2;
                 *s.add(pre) = b'!';
+                assert_eq!(
+                    faststrings::memchr(s, i32::from(b'!'), usize::MAX),
+                    s.add(pre)
+                );
                 assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(pre));
                 assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(pre));
                 assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(pre));
@@ -1688,12 +1745,24 @@ fn test_page_cross_handoff_no_sigsegv() {
                 if tail > 0 {
                     let post = start_back + tail - 1;
                     *s.add(post) = b'!';
+                    assert_eq!(
+                        faststrings::memchr(s, i32::from(b'!'), usize::MAX),
+                        s.add(pre)
+                    );
                     assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(pre));
                     assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(pre));
                     assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(post));
 
                     // Case 4: match ONLY after the page boundary (tests `strrchr` 80: -> State 1 handoff).
                     *s.add(pre) = b'm';
+                    assert_eq!(
+                        faststrings::memchr(s, i32::from(b'!'), usize::MAX),
+                        s.add(post)
+                    );
+                    assert_eq!(
+                        faststrings::memchr(s, i32::from(b'!'), post),
+                        core::ptr::null()
+                    );
                     assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(post));
                     assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(post));
                     assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(post));

@@ -116,11 +116,14 @@ pub use arch::memmove;
 /// Finds the first occurrence of `c as u8` in the first `n` bytes of `s`.
 ///
 /// Returns null if not found or when `n == 0` (without dereferencing `s`).
-/// Never reads outside `[s, s + n)`.
+/// Obeys the C11 §7.24.5.1 / POSIX sequential-stop guarantee: stops as soon as `c as u8` is
+/// found without faulting on unmapped pages past the match, even when `n` exceeds the
+/// allocation size (including `usize::MAX`).
 ///
 /// # Safety
 ///
-/// - When `n > 0`, `s` must be valid for reads of `n` bytes.
+/// - When `n > 0`, `s` must be valid for reads up to `n` bytes or the first occurrence of
+///   `c as u8`, whichever comes first.
 pub use arch::memchr;
 
 /// Finds the last occurrence of `c as u8` in the first `n` bytes of `s`.

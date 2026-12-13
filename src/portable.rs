@@ -145,9 +145,9 @@ pub unsafe extern "C" fn memchr(s: *const u8, c: i32, n: usize) -> *const u8 {
     let target = c as u8;
     let mut i = 0;
     while i < n {
-        // SAFETY: Caller guarantees `[s, s + n)` is valid for reads.
+        // SAFETY: Caller guarantees readable bytes up to `n` or the first `target` byte.
         if unsafe { ptr::read_volatile(s.add(i)) } == target {
-            // SAFETY: `i < n` stays within `[s, s + n)`.
+            // SAFETY: `i < n` stays within the readable prefix ending at `target`.
             return unsafe { s.add(i) };
         }
         i += 1;

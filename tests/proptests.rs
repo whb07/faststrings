@@ -90,23 +90,26 @@ fn cstr_vec() -> impl Strategy<Value = Vec<u8>> {
 }
 
 fn non_nul_wchar() -> impl Strategy<Value = wchar_t> {
+    let sign_bit: wchar_t = (1 as wchar_t) << (wchar_t::BITS - 1);
+    let samples = vec![
+        b'@' as wchar_t,
+        b'A' as wchar_t,
+        b'Z' as wchar_t,
+        b'a' as wchar_t,
+        b'z' as wchar_t,
+        b'0' as wchar_t,
+        0x7f as wchar_t,
+        0x80 as wchar_t,
+        0x3b1 as wchar_t,
+        0x1_0042u32 as wchar_t,
+        (-1i32) as wchar_t,
+        (-128i32) as wchar_t,
+        sign_bit,
+        wchar_t::MAX,
+    ];
+    assert!(samples.iter().all(|&w| w != 0));
     prop_oneof![
-        6 => prop::sample::select(vec![
-            b'@' as wchar_t,
-            b'A' as wchar_t,
-            b'Z' as wchar_t,
-            b'a' as wchar_t,
-            b'z' as wchar_t,
-            b'0' as wchar_t,
-            0x7f as wchar_t,
-            0x80 as wchar_t,
-            0x3b1 as wchar_t,
-            0x10000 as wchar_t,
-            -1 as wchar_t,
-            -128 as wchar_t,
-            wchar_t::MIN,
-            wchar_t::MAX,
-        ]),
+        6 => prop::sample::select(samples),
         3 => any::<wchar_t>().prop_map(|w| if w == 0 { 1 } else { w }),
     ]
 }
@@ -615,7 +618,7 @@ proptest! {
         prop_assert_eq!(fs::wmem::wmemrchr(&a, c), a.iter().rposition(|&x| x == c));
         prop_assert_eq!(fs::wmem::wmemcmp(&a, &b).cmp(&0), (*a).cmp(&*b));
 
-        let mut wd = vec![-99 as wchar_t; b.len()];
+        let mut wd = vec![(-99i32) as wchar_t; b.len()];
         let copied = fs::wmem::wmemcpy(&mut wd, &a);
         prop_assert_eq!(copied, a.len().min(b.len()));
         prop_assert_eq!(&wd[..copied], &a[..copied]);
@@ -659,27 +662,28 @@ proptest! {
         prop_assert_eq!(fs::wide::wcscspn(&a, &b), exp_wcspn);
         prop_assert_eq!(fs::wide::wcspbrk(&a, &b), exp_wpbrk);
 
+        const FILL: wchar_t = (-77i32) as wchar_t;
         let m = b.len().min(a.len());
         let has_nul_in_m = wa.len() < m;
         let exp_written = if has_nul_in_m { wa.len() + 1 } else { m };
-        let mut d1 = vec![-77 as wchar_t; b.len()];
+        let mut d1 = vec![FILL; b.len()];
         prop_assert_eq!(fs::wide::wcscpy(&mut d1, &a), exp_written);
         prop_assert_eq!(&d1[..exp_written], &a[..exp_written]);
-        prop_assert!(d1[exp_written..].iter().all(|&x| x == -77));
+        prop_assert!(d1[exp_written..].iter().all(|&x| x == FILL));
 
         let lim = b.len().min(n_lim);
         let cn = wa.len().min(lim);
-        let mut d2 = vec![-77 as wchar_t; b.len()];
+        let mut d2 = vec![FILL; b.len()];
         prop_assert_eq!(fs::wide::wcsncpy(&mut d2, &a, n_lim), lim);
         prop_assert_eq!(&d2[..cn], &a[..cn]);
         prop_assert!(d2[cn..lim].iter().all(|&x| x == 0));
-        prop_assert!(d2[lim..].iter().all(|&x| x == -77));
+        prop_assert!(d2[lim..].iter().all(|&x| x == FILL));
 
-        let mut d3 = vec![-77 as wchar_t; b.len()];
+        let mut d3 = vec![FILL; b.len()];
         prop_assert_eq!(fs::wide::wcpncpy(&mut d3, &a, n_lim), cn);
         prop_assert_eq!(d3, d2);
 
-        let mut d4 = vec![-77 as wchar_t; b.len()];
+        let mut d4 = vec![FILL; b.len()];
         prop_assert_eq!(fs::wide::wcslcpy(&mut d4, &a), wa.len());
         if !b.is_empty() {
             let k = wa.len().min(b.len() - 1);
@@ -691,7 +695,7 @@ proptest! {
         prop_assert_eq!(&wdup[..wa.len()], &a[..wa.len()]);
         prop_assert_eq!(wdup[wa.len()], 0);
 
-        let mut d5 = vec![-77 as wchar_t; b.len()];
+        let mut d5 = vec![FILL; b.len()];
         prop_assert_eq!(fs::wcsxfrm::wcsxfrm(&mut d5, &a), wa.len());
 
         let exp_wtoks: Vec<&[wchar_t]> = wa

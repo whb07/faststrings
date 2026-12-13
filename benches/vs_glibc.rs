@@ -24,6 +24,11 @@
 //! Buffers are hot in cache. Source and destination sit 2 KiB apart modulo
 //! 4 KiB (no 4K aliasing) unless a case says otherwise.
 
+#![cfg_attr(
+    not(all(target_os = "linux", target_env = "gnu")),
+    allow(dead_code, unused_imports)
+)]
+
 use core::ffi::{c_char, c_int, c_void};
 use faststrings as fs;
 use faststrings::types::wchar_t;
@@ -225,6 +230,7 @@ fn main() {
         rows: Vec::new(),
     };
     let start = Instant::now();
+    #[cfg(target_arch = "x86_64")]
     println!(
         "faststrings vs glibc — AVX2 {} ({}), {} suite, {} samples/case, median per call",
         if fs::has_avx2() { "on" } else { "off" },
@@ -233,6 +239,12 @@ fn main() {
         } else {
             "run-time dispatch"
         },
+        if wide { "wide" } else { "default" },
+        REPEATS
+    );
+    #[cfg(target_arch = "aarch64")]
+    println!(
+        "faststrings vs glibc — AArch64 NEON (compile time), {} suite, {} samples/case, median per call",
         if wide { "wide" } else { "default" },
         REPEATS
     );

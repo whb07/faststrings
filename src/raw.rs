@@ -4,7 +4,9 @@
 //! and write exactly the `n` bytes named (never past them), so they are safe
 //! to use on any valid allocation, including at the end of a page.
 
-use crate::scan::{Eq, Mismatch, first, last};
+#[cfg(target_arch = "x86_64")]
+use crate::scan::Mismatch;
+use crate::scan::{Eq, first, last};
 use crate::vector::Vector;
 
 /// C `memcpy`: copies `n` bytes from `src` to `dest`; returns `dest`.
@@ -64,6 +66,7 @@ crate::arch::simd_kernel! {
 }
 
 /// `memcmp` body: byte difference at the first mismatch.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) unsafe fn memcmp_g<V: Vector>(a: *const u8, b: *const u8, n: usize) -> i32 {
     // SAFETY: forwarded from the caller.
@@ -71,6 +74,279 @@ pub(crate) unsafe fn memcmp_g<V: Vector>(a: *const u8, b: *const u8, n: usize) -
         match first::<V, _>(Mismatch { a, b }, n) {
             Some(i) => *a.add(i) as i32 - *b.add(i) as i32,
             None => 0,
+        }
+    }
+}
+
+/// `memcmp` body on AArch64: GPR `ldp`/`cmp`/`ccmp` for short/medium buffers
+/// and early mismatches, plus an unpaired-`ldr q` 128-byte NEON loop for large
+/// buffers.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn memcmp_g<V: Vector>(a: *const u8, b: *const u8, n: usize) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe { aarch64_memcmp::memcmp_aarch64(a, b, n) }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64_memcmp {
+    use core::arch::aarch64::*;
+
+    use crate::arch::load_q_off;
+
+    #[inline(always)]
+    fn diff_u64(x: u64, y: u64) -> i32 {
+        debug_assert!(x != y);
+        let sh = (x ^ y).trailing_zeros() & !7;
+        let d = ((x >> sh) & 0xff) as i32 - ((y >> sh) & 0xff) as i32;
+        // SAFETY: `x != y` guarantees the lowest differing byte has `a != b`, so `d != 0`.
+        if d == 0 {
+            unsafe { core::hint::unreachable_unchecked() }
+        }
+        d
+    }
+
+    #[inline(always)]
+    fn diff_u128(x: u128, y: u128) -> i32 {
+        let (x0, y0) = (x as u64, y as u64);
+        if x0 != y0 {
+            diff_u64(x0, y0)
+        } else {
+            diff_u64((x >> 64) as u64, (y >> 64) as u64)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn cmp16_ne(a: *const u8, b: *const u8) -> Option<i32> {
+        unsafe {
+            let x = core::ptr::read_unaligned(a.cast::<u128>());
+            let y = core::ptr::read_unaligned(b.cast::<u128>());
+            if x == y { None } else { Some(diff_u128(x, y)) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn cmp64_umaxp(a: *const u8, b: *const u8) -> u64 {
+        unsafe {
+            let d0 = veorq_u8(load_q_off::<0>(a), load_q_off::<0>(b));
+            let d1 = veorq_u8(load_q_off::<16>(a), load_q_off::<16>(b));
+            let m0 = vpmaxq_u8(d0, d1);
+            let d2 = veorq_u8(load_q_off::<32>(a), load_q_off::<32>(b));
+            let d3 = veorq_u8(load_q_off::<48>(a), load_q_off::<48>(b));
+            let m1 = vpmaxq_u8(d2, d3);
+            let m = vpmaxq_u8(m0, m1);
+            let p = vpmaxq_u8(m, m);
+            vgetq_lane_u64(vreinterpretq_u64_u8(p), 0)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn resolve_umaxp64(a: *const u8, b: *const u8, mask: u64) -> i32 {
+        unsafe {
+            let off = (mask.trailing_zeros() & !7) as usize;
+            let x = core::ptr::read_unaligned(a.add(off).cast::<u64>());
+            let y = core::ptr::read_unaligned(b.add(off).cast::<u64>());
+            diff_u64(x, y)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn cmp64_ne(a: *const u8, b: *const u8) -> Option<i32> {
+        unsafe {
+            let m = cmp64_umaxp(a, b);
+            (m != 0).then(|| resolve_umaxp64(a, b, m))
+        }
+    }
+
+    /// 64-byte diff accumulator using unpaired `ldr q` on both inputs so
+    /// unaligned pointers never emit page-straddling `ldp q, q`.
+    #[inline(always)]
+    unsafe fn diff_vec_64_unpaired(pa: *const u8, pb: *const u8) -> uint8x16_t {
+        unsafe {
+            let d0 = veorq_u8(load_q_off::<0>(pa), load_q_off::<0>(pb));
+            let d1 = veorq_u8(load_q_off::<16>(pa), load_q_off::<16>(pb));
+            let d2 = veorq_u8(load_q_off::<32>(pa), load_q_off::<32>(pb));
+            let d3 = veorq_u8(load_q_off::<48>(pa), load_q_off::<48>(pb));
+            vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))
+        }
+    }
+
+    /// 64-byte diff accumulator where `pa` is 32B-aligned (`vld1q_u8` -> `ldp q, q`)
+    /// and `pb` uses unpaired `ldr q`.
+    #[inline(always)]
+    unsafe fn diff_vec_64_aligned_a(pa: *const u8, pb: *const u8) -> uint8x16_t {
+        unsafe {
+            let d0 = veorq_u8(vld1q_u8(pa), load_q_off::<0>(pb));
+            let d1 = veorq_u8(vld1q_u8(pa.add(16)), load_q_off::<16>(pb));
+            let d2 = veorq_u8(vld1q_u8(pa.add(32)), load_q_off::<32>(pb));
+            let d3 = veorq_u8(vld1q_u8(pa.add(48)), load_q_off::<48>(pb));
+            vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn vec_nonzero(acc: uint8x16_t) -> bool {
+        unsafe {
+            let p = vpmaxq_u32(vreinterpretq_u32_u8(acc), vreinterpretq_u32_u8(acc));
+            vgetq_lane_u64(vreinterpretq_u64_u32(p), 0) != 0
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn any_diff_64_aligned_a(pa: *const u8, pb: *const u8) -> bool {
+        unsafe { vec_nonzero(diff_vec_64_aligned_a(pa, pb)) }
+    }
+
+    #[inline(always)]
+    unsafe fn diff_vec_128_unpaired(pa: *const u8, pb: *const u8) -> uint8x16_t {
+        unsafe {
+            vorrq_u8(
+                diff_vec_64_unpaired(pa, pb),
+                diff_vec_64_unpaired(pa.add(64), pb.add(64)),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn resolve_diff_128(pa: *const u8, pb: *const u8) -> i32 {
+        unsafe {
+            if let Some(d) = cmp64_ne(pa, pb) {
+                return d;
+            }
+            let m = cmp64_umaxp(pa.add(64), pb.add(64));
+            resolve_umaxp64(pa.add(64), pb.add(64), m)
+        }
+    }
+
+    /// Pure leaf `memcmp` on AArch64 (zero stack frame, zero callee-saved spills).
+    #[inline(always)]
+    pub(super) unsafe fn memcmp_aarch64(a: *const u8, b: *const u8, n: usize) -> i32 {
+        // SAFETY: all loads lie inside [0, n).
+        unsafe {
+            if n < 16 {
+                if n >= 8 {
+                    let a0 = core::ptr::read_unaligned(a.cast::<u64>());
+                    let b0 = core::ptr::read_unaligned(b.cast::<u64>());
+                    let a1 = core::ptr::read_unaligned(a.add(n - 8).cast::<u64>());
+                    let b1 = core::ptr::read_unaligned(b.add(n - 8).cast::<u64>());
+                    if (a0 == b0) & (a1 == b1) {
+                        return 0;
+                    }
+                    let (x, y) = if a0 != b0 { (a0, b0) } else { (a1, b1) };
+                    return diff_u64(x, y);
+                }
+                if n >= 4 {
+                    let a0 = core::ptr::read_unaligned(a.cast::<u32>()) as u64;
+                    let b0 = core::ptr::read_unaligned(b.cast::<u32>()) as u64;
+                    let a1 = core::ptr::read_unaligned(a.add(n - 4).cast::<u32>()) as u64;
+                    let b1 = core::ptr::read_unaligned(b.add(n - 4).cast::<u32>()) as u64;
+                    if (a0 == b0) & (a1 == b1) {
+                        return 0;
+                    }
+                    let (x, y) = if a0 != b0 { (a0, b0) } else { (a1, b1) };
+                    return diff_u64(x, y);
+                }
+                if n >= 2 {
+                    let a0 = core::ptr::read_unaligned(a.cast::<u16>()) as u64;
+                    let b0 = core::ptr::read_unaligned(b.cast::<u16>()) as u64;
+                    let a1 = core::ptr::read_unaligned(a.add(n - 2).cast::<u16>()) as u64;
+                    let b1 = core::ptr::read_unaligned(b.add(n - 2).cast::<u16>()) as u64;
+                    if (a0 == b0) & (a1 == b1) {
+                        return 0;
+                    }
+                    let (x, y) = if a0 != b0 { (a0, b0) } else { (a1, b1) };
+                    return diff_u64(x, y);
+                }
+                return if n == 1 { *a as i32 - *b as i32 } else { 0 };
+            }
+
+            if n <= 256 {
+                if n <= 32 {
+                    if let Some(d) = cmp16_ne(a, b) {
+                        return d;
+                    }
+                    return cmp16_ne(a.add(n - 16), b.add(n - 16)).unwrap_or(0);
+                }
+                if n <= 64 {
+                    if let Some(d) = cmp16_ne(a, b) {
+                        return d;
+                    }
+                    if let Some(d) = cmp16_ne(a.add(16), b.add(16)) {
+                        return d;
+                    }
+                    if n <= 48 {
+                        return cmp16_ne(a.add(n - 16), b.add(n - 16)).unwrap_or(0);
+                    }
+                    if let Some(d) = cmp16_ne(a.add(32), b.add(32)) {
+                        return d;
+                    }
+                    return cmp16_ne(a.add(n - 16), b.add(n - 16)).unwrap_or(0);
+                }
+                if n <= 128 {
+                    let acc = vorrq_u8(
+                        diff_vec_64_unpaired(a, b),
+                        diff_vec_64_unpaired(a.add(n - 64), b.add(n - 64)),
+                    );
+                    if !vec_nonzero(acc) {
+                        return 0;
+                    }
+                    if let Some(d) = cmp64_ne(a, b) {
+                        return d;
+                    }
+                    return cmp64_ne(a.add(n - 64), b.add(n - 64)).unwrap_or(0);
+                }
+                if n <= 192 {
+                    let a0 = diff_vec_64_unpaired(a, b);
+                    let a1 = diff_vec_64_unpaired(a.add(64), b.add(64));
+                    let a2 = diff_vec_64_unpaired(a.add(n - 64), b.add(n - 64));
+                    if !vec_nonzero(vorrq_u8(vorrq_u8(a0, a1), a2)) {
+                        return 0;
+                    }
+                    if let Some(d) = cmp64_ne(a, b) {
+                        return d;
+                    }
+                    if let Some(d) = cmp64_ne(a.add(64), b.add(64)) {
+                        return d;
+                    }
+                    return cmp64_ne(a.add(n - 64), b.add(n - 64)).unwrap_or(0);
+                }
+                let acc0 = diff_vec_128_unpaired(a, b);
+                let ta = a.add(n - 128);
+                let tb = b.add(n - 128);
+                let acc1 = diff_vec_128_unpaired(ta, tb);
+                if !vec_nonzero(vorrq_u8(acc0, acc1)) {
+                    return 0;
+                }
+                if vec_nonzero(acc0) {
+                    return resolve_diff_128(a, b);
+                }
+                return resolve_diff_128(ta, tb);
+            }
+
+            // Large buffers (`n > 256`): check `[0..32)` via GPR `ldp` for fast
+            // early-mismatch exit (`differ@0..31`), then align `pa` to 32B and
+            // stream 64B NEON chunks (`ldp q, q` on `pa`, unpaired `ldr q` on `pb`).
+            if let Some(d) = cmp16_ne(a, b) {
+                return d;
+            }
+            if let Some(d) = cmp16_ne(a.add(16), b.add(16)) {
+                return d;
+            }
+            let adv = 32 - (a.addr() & 31);
+            let mut pa = a.add(adv);
+            let mut pb = b.add(adv);
+            let mut rem = n - adv;
+
+            while rem > 64 {
+                if any_diff_64_aligned_a(pa, pb) {
+                    let m = cmp64_umaxp(pa, pb);
+                    return resolve_umaxp64(pa, pb, m);
+                }
+                pa = pa.add(64);
+                pb = pb.add(64);
+                rem -= 64;
+            }
+            cmp64_ne(a.add(n - 64), b.add(n - 64)).unwrap_or(0)
         }
     }
 }

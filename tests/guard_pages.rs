@@ -6,7 +6,7 @@
 //! page (starting on the first valid byte after `PROT_NONE`) turns even a
 //! 1-byte SIMD over-read or over-write into an immediate SIGSEGV.
 
-#![cfg(all(target_os = "linux", not(miri)))]
+#![cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 
 use core::ffi::{c_int, c_long, c_void};
 use faststrings as fs;
@@ -16,8 +16,14 @@ const PROT_NONE: c_int = 0;
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_PRIVATE: c_int = 0x02;
+#[cfg(target_os = "linux")]
 const MAP_ANONYMOUS: c_int = 0x20;
+#[cfg(target_os = "macos")]
+const MAP_ANONYMOUS: c_int = 0x1000;
+#[cfg(target_os = "linux")]
 const SC_PAGESIZE: c_int = 30;
+#[cfg(target_os = "macos")]
+const SC_PAGESIZE: c_int = 29;
 
 unsafe extern "C" {
     fn mmap(
@@ -163,7 +169,7 @@ fn fill_pattern(buf: &mut [u8], seed: u8) {
 fn fill_wpattern(buf: &mut [wchar_t], seed: i32) {
     for (i, w) in buf.iter_mut().enumerate() {
         let v = ((i as i32).wrapping_mul(31) ^ seed).wrapping_rem(1000);
-        *w = if v == 0 { 1 } else { v };
+        *w = if v == 0 { 1 } else { v as wchar_t };
     }
 }
 
@@ -321,6 +327,18 @@ fn byte_and_string_scans_never_cross_guard_pages() {
             assert_eq!(fs::search::strchr(s1, 0), None);
             assert_eq!(fs::search::strchrnul(s1, 0), n);
             assert_eq!(fs::search::strrchr(s1, 0), None);
+            assert_eq!(
+                fs::search::strchr(s1, b'a'),
+                s1.iter().position(|&b| b == b'a')
+            );
+            assert_eq!(
+                fs::search::strchrnul(s1, b'a'),
+                s1.iter().position(|&b| b == b'a').unwrap_or(n)
+            );
+            assert_eq!(
+                fs::search::strrchr(s1, b'a'),
+                s1.iter().rposition(|&b| b == b'a')
+            );
             assert_eq!(fs::search::strspn(s1, b"Zz"), 0);
             assert_eq!(fs::search::strcspn(s1, b"\0"), n);
             assert_eq!(fs::search::strpbrk(s1, b"\0"), None);
@@ -335,6 +353,11 @@ fn byte_and_string_scans_never_cross_guard_pages() {
             assert_eq!(fs::stpncpy::stpncpy(dst, s1, n), n);
             assert_eq!(fs::str::strlcpy(dst, s1), n);
             assert_eq!(fs::mem::memset(dst, 0xAB), n);
+            // Non-NUL full-scan miss and final-byte hit right against guard pages.
+            assert_eq!(fs::search::strchr(dst, 0xCD), None);
+            assert_eq!(fs::search::strchrnul(dst, 0xCD), n);
+            assert_eq!(fs::search::strrchr(dst, 0xCD), None);
+            assert_eq!(fs::search::strrchr(dst, 0xAB), n.checked_sub(1));
 
             if n > 0 {
                 dst[0] = 0;
@@ -358,6 +381,14 @@ fn byte_and_string_scans_never_cross_guard_pages() {
                 assert_eq!(fs::mem::memrchr(s1, 0), Some(n - 1));
                 assert_eq!(fs::search::strchr(s1, 0), Some(n - 1));
                 assert_eq!(fs::search::strrchr(s1, 0), Some(n - 1));
+                assert_eq!(
+                    fs::search::strrchr(s1, b'a'),
+                    s1[..n - 1].iter().rposition(|&b| b == b'a')
+                );
+                fs::mem::memset(dst, 0xAB);
+                dst[n - 1] = 0;
+                assert_eq!(fs::search::strrchr(dst, 0xCD), None);
+                assert_eq!(fs::search::strrchr(dst, 0xAB), n.checked_sub(2));
                 assert_eq!(fs::str::strcmp(s1, s2), 0);
                 assert_eq!(fs::str::strcasecmp(s1, s2), 0);
                 assert_eq!(fs::str::strcpy(dst, s1), n);
@@ -451,8 +482,22 @@ fn wide_kernels_never_cross_guard_pages() {
             assert_eq!(fs::wmem::wmemcmp(s1, s2), 0);
             assert_eq!(fs::wmem::wmemcpy(dst, s1), n);
             assert_eq!(dst, s1);
-            assert_eq!(fs::wmem::wmemset(dst, -42), n);
-            assert!(dst.iter().all(|&x| x == -42));
+            assert_eq!(fs::wmem::wmemset(dst, (-42i32) as wchar_t), n);
+            assert!(dst.iter().all(|&x| x == (-42i32) as wchar_t));
+            // Non-NUL wide miss and hit scans right against guard pages.
+            assert_eq!(fs::wide::wcschr(dst, 77), None);
+            assert_eq!(fs::wide::wcschrnul(dst, 77), n);
+            assert_eq!(fs::wide::wcsrchr(dst, 77), None);
+            assert_eq!(fs::wmem::wmemchr(dst, 77), None);
+            assert_eq!(fs::wmem::wmemrchr(dst, 77), None);
+            assert_eq!(
+                fs::wide::wcschr(dst, (-42i32) as wchar_t),
+                (n > 0).then_some(0)
+            );
+            assert_eq!(
+                fs::wide::wcsrchr(dst, (-42i32) as wchar_t),
+                n.checked_sub(1)
+            );
             assert_eq!(fs::wide::wcscpy(dst, s1), n);
             assert_eq!(fs::wide::wcsncpy(dst, s1, n), n);
             assert_eq!(fs::wide::wcpcpy(dst, s1), n.saturating_sub(1));
@@ -471,6 +516,15 @@ fn wide_kernels_never_cross_guard_pages() {
                 assert_eq!(fs::wide::wcscmp(s1, s2), 0);
                 assert_eq!(fs::wide::wcschr(s1, 0), Some(n - 1));
                 assert_eq!(fs::wide::wcsrchr(s1, 0), Some(n - 1));
+                fs::wmem::wmemset(dst, (-42i32) as wchar_t);
+                dst[n - 1] = 0;
+                assert_eq!(fs::wide::wcschr(dst, 77), None);
+                assert_eq!(fs::wide::wcschrnul(dst, 77), n - 1);
+                assert_eq!(fs::wide::wcsrchr(dst, 77), None);
+                assert_eq!(
+                    fs::wide::wcsrchr(dst, (-42i32) as wchar_t),
+                    n.checked_sub(2)
+                );
                 assert_eq!(fs::wide::wcscpy(dst, s1), n);
                 let needle = [s1[0], 0];
                 let _ = fs::wide::wcsstr(s1, &needle);

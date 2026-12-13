@@ -7,7 +7,7 @@ use crate::arch::simd_api;
 use crate::mem::{copy_g, fill_g};
 use crate::memcpy::copy_tiny;
 use crate::scan::{Nul, StrMismatch, first, has_zero32, has_zero64};
-use crate::vector::{Vector, mask_from};
+use crate::vector::{Mask, V128, Vector};
 
 #[inline(always)]
 fn at(s: &[u8], i: usize) -> u8 {
@@ -243,6 +243,47 @@ fn strverscmp_g<V: Vector>(s1: &[u8], s2: &[u8]) -> i32 {
 // Copying
 // ---------------------------------------------------------------------------
 
+/// Writes `s[..=k]` when the first vector `[0..V::BYTES)` contains a NUL
+/// (`!z.is_zero()`) and returns the NUL's index.
+#[inline(always)]
+unsafe fn finish_first_nul<V: Vector>(d: *mut u8, s: *const u8, v: V, z: V::Mask) -> usize {
+    let k = z.first_byte() + 1;
+    // SAFETY: `1 <= k <= V::BYTES <= m`; writes stay inside `d[..=NUL]`.
+    unsafe {
+        if k == V::BYTES {
+            v.store(d);
+        } else {
+            copy_tiny(d, s, k);
+        }
+    }
+    k - 1
+}
+
+/// Writes the final vector for a NUL found in the tail window `[m - w, m)`
+/// (`!z.is_zero()`) after at least `w` bytes were already written, returning
+/// the NUL's index.
+#[inline(always)]
+unsafe fn finish_tail_nul<V: Vector>(
+    d: *mut u8,
+    s: *const u8,
+    m: usize,
+    v: V,
+    z: V::Mask,
+) -> usize {
+    let w = V::BYTES;
+    let off = m - w;
+    let j = off + z.first_byte();
+    // SAFETY: `off + w == m` and `j + 1 >= w`, so both stores lie in `[0, m)`.
+    unsafe {
+        if j + 1 == m {
+            v.store(d.add(off));
+        } else {
+            V::load(s.add(j + 1 - w)).store(d.add(j + 1 - w));
+        }
+    }
+    j
+}
+
 /// Finishes copying the final `V::BYTES`-byte overlapping window `[m - w, m)`
 /// after at least `w` bytes of `s` have already been copied into `d`.
 /// Ignores any NUL bytes strictly before `m - w + skip` (`skip < w`).
@@ -261,32 +302,88 @@ unsafe fn copy_str_tail<V: Vector>(
     unsafe {
         let v = V::load(s.add(off));
         let raw = v.eq8(zero).mask();
-        let z = if skip == 0 { raw } else { mask_from(raw, skip) };
-        if z == 0 {
+        let z = if skip == 0 {
+            raw
+        } else {
+            raw.starting_at(skip)
+        };
+        if z.is_zero() {
             v.store(d.add(off));
             return m;
         }
-        let j = off + z.trailing_zeros() as usize;
-        if j + 1 == m {
-            v.store(d.add(off));
-        } else {
-            V::load(s.add(j + 1 - w)).store(d.add(j + 1 - w));
-        }
-        j
+        finish_tail_nul(d, s, m, v, z)
     }
 }
 
 /// Writes the final overlapping `V::BYTES`-byte vector ending at the NUL byte
-/// at `base + z.trailing_zeros()` and returns that index.
+/// at `base + z.first_byte()` and returns that index.
 #[inline(always)]
-unsafe fn finish_nul<V: Vector>(d: *mut u8, s: *const u8, base: usize, z: u32) -> usize {
-    let j = base + z.trailing_zeros() as usize;
+unsafe fn finish_nul<V: Vector>(d: *mut u8, s: *const u8, base: usize, z: V::Mask) -> usize {
+    let j = base + z.first_byte();
     let off = j + 1 - V::BYTES;
-    // SAFETY: caller guarantees `base >= V::BYTES` and `z != 0`, so `off + V::BYTES <= m`.
+    // SAFETY: caller guarantees `!z.is_zero()` and the NUL lies at index
+    // `>= V::BYTES - 1` (everything before it was already verified NUL-free),
+    // so `off + V::BYTES <= m`.
     unsafe {
         V::load(s.add(off)).store(d.add(off));
     }
     j
+}
+
+/// AArch64 64-byte copy-until-NUL block starting at `off` (`off + 64 <= m`),
+/// assuming `s[0..16)` was already verified NUL-free and `s[0..off]` copied.
+/// Returns `Some(nul_idx)` if a NUL was found in `[off..off+64)`, or `None`
+/// after storing all 64 bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn copy_4vec_at(d: *mut u8, s: *const u8, off: usize, m: usize) -> Option<usize> {
+    use core::arch::aarch64::*;
+    // SAFETY: caller guarantees `off + 64 <= m` and `s[0..16)` has no NUL.
+    unsafe {
+        let p = s.add(off);
+        let v0 = crate::arch::load_q_off::<0>(p);
+        let v1 = crate::arch::load_q_off::<16>(p);
+        let v2 = crate::arch::load_q_off::<32>(p);
+        let v3 = crate::arch::load_q_off::<48>(p);
+        let m01 = vminq_u8(v0, v1);
+        let m012 = vminq_u8(m01, v2);
+        if vminvq_u8(vminq_u8(m012, v3)) != 0 {
+            vst1q_u8(d.add(off), v0);
+            vst1q_u8(d.add(off + 16), v1);
+            vst1q_u8(d.add(off + 32), v2);
+            vst1q_u8(d.add(off + 48), v3);
+            return None;
+        }
+        // Fast path for NUL in the 4th vector (the common case at the end of a string):
+        // no reload of `v3` and no redundant load in `finish_tail_nul` when `j + 1 == m`.
+        if vminvq_u8(m012) != 0 {
+            vst1q_u8(d.add(off), v0);
+            vst1q_u8(d.add(off + 16), v1);
+            vst1q_u8(d.add(off + 32), v2);
+            let z3 = vceqzq_u8(v3).mask();
+            return Some(if off + 64 == m {
+                finish_tail_nul::<uint8x16_t>(d, s, m, v3, z3)
+            } else {
+                finish_nul::<uint8x16_t>(d, s, off + 48, z3)
+            });
+        }
+        let z0 = vceqzq_u8(v0).mask();
+        if !z0.is_zero() {
+            return Some(finish_nul::<uint8x16_t>(d, s, off, z0));
+        }
+        vst1q_u8(d.add(off), v0);
+        let z1 = vceqzq_u8(v1).mask();
+        if !z1.is_zero() {
+            return Some(finish_nul::<uint8x16_t>(d, s, off + 16, z1));
+        }
+        vst1q_u8(d.add(off + 16), v1);
+        Some(finish_nul::<uint8x16_t>(
+            d,
+            s,
+            off + 32,
+            vceqzq_u8(v2).mask(),
+        ))
+    }
 }
 
 /// Copies `s[..m]` (`m >= V::BYTES`) to `d` up to and including the first
@@ -297,20 +394,127 @@ unsafe fn finish_nul<V: Vector>(d: *mut u8, s: *const u8, base: usize, z: u32) -
 /// same data), so nothing past the NUL is ever written.
 #[inline(always)]
 unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
-    let w = V::BYTES;
     // SAFETY: reads stay in s[..m] and writes in d[..=NUL] within d[..m].
+    #[cfg(target_arch = "aarch64")]
     unsafe {
         let zero = V::splat8(0);
         let v = V::load(s);
         let z = v.eq8(zero).mask();
-        if z != 0 {
-            let k = z.trailing_zeros() as usize + 1;
-            if k == w {
-                v.store(d);
-            } else {
-                copy_tiny(d, s, k);
+        if !z.is_zero() {
+            return finish_first_nul(d, s, v, z);
+        }
+        v.store(d);
+        if m <= 32 {
+            return copy_str_tail::<V>(d, s, m, zero, 0);
+        }
+        if m <= 80 {
+            let v1 = V::load(s.add(16));
+            if m <= 48 {
+                if !v1.has_zero_u8() {
+                    v1.store(d.add(16));
+                    return copy_str_tail::<V>(d, s, m, zero, 0);
+                }
+                return finish_nul::<V>(d, s, 16, v1.eq8(zero).mask());
             }
-            return k - 1;
+            let v2 = V::load(s.add(32));
+            if m <= 64 {
+                if !v1.min_u8(v2).has_zero_u8() {
+                    v1.store(d.add(16));
+                    v2.store(d.add(32));
+                    return copy_str_tail::<V>(d, s, m, zero, 0);
+                }
+                let z1 = v1.eq8(zero).mask();
+                if !z1.is_zero() {
+                    return finish_nul::<V>(d, s, 16, z1);
+                }
+                v1.store(d.add(16));
+                return finish_nul::<V>(d, s, 32, v2.eq8(zero).mask());
+            }
+            let v3 = V::load(s.add(48));
+            if !v1.min_u8(v2).min_u8(v3).has_zero_u8() {
+                v1.store(d.add(16));
+                v2.store(d.add(32));
+                v3.store(d.add(48));
+                return copy_str_tail::<V>(d, s, m, zero, 0);
+            }
+            let z1 = v1.eq8(zero).mask();
+            if !z1.is_zero() {
+                return finish_nul::<V>(d, s, 16, z1);
+            }
+            v1.store(d.add(16));
+            let z2 = v2.eq8(zero).mask();
+            if !z2.is_zero() {
+                return finish_nul::<V>(d, s, 32, z2);
+            }
+            v2.store(d.add(32));
+            return finish_nul::<V>(d, s, 48, v3.eq8(zero).mask());
+        }
+        if m <= 144 {
+            if let Some(j) = copy_4vec_at(d, s, 16, m) {
+                return j;
+            }
+            return copy_4vec_at(d, s, m - 64, m).unwrap_or(m);
+        }
+        // `m > 144`: check `[16..32)` and align `d + i` up to 32 bytes so
+        // paired `stp q, q` stores in the 128B loop are always 32B-aligned.
+        let v1 = V::load(s.add(16));
+        let z1 = v1.eq8(zero).mask();
+        if !z1.is_zero() {
+            return finish_nul::<V>(d, s, 16, z1);
+        }
+        v1.store(d.add(16));
+        let mut i = 32 - (d.addr() & 31);
+        while i + 128 <= m {
+            let p = s.add(i);
+            let a = V::load_off::<0>(p);
+            let b = V::load_off::<16>(p);
+            let c = V::load_off::<32>(p);
+            let e = V::load_off::<48>(p);
+            let f = V::load_off::<64>(p);
+            let g = V::load_off::<80>(p);
+            let h = V::load_off::<96>(p);
+            let k = V::load_off::<112>(p);
+            let mn0 = a.min_u8(b).min_u8(c.min_u8(e));
+            let mn1 = f.min_u8(g).min_u8(h.min_u8(k));
+            if mn0.min_u8(mn1).has_zero_u8() {
+                if !mn0.has_zero_u8() {
+                    a.store(d.add(i));
+                    b.store(d.add(i + 16));
+                    c.store(d.add(i + 32));
+                    e.store(d.add(i + 48));
+                    i += 64;
+                }
+                return copy_4vec_at(d, s, i, m).unwrap_or(m);
+            }
+            a.store(d.add(i));
+            b.store(d.add(i + 16));
+            c.store(d.add(i + 32));
+            e.store(d.add(i + 48));
+            f.store(d.add(i + 64));
+            g.store(d.add(i + 80));
+            h.store(d.add(i + 96));
+            k.store(d.add(i + 112));
+            i += 128;
+        }
+        if i + 64 <= m {
+            if let Some(j) = copy_4vec_at(d, s, i, m) {
+                return j;
+            }
+            i += 64;
+        }
+        if i < m {
+            return copy_4vec_at(d, s, m - 64, m).unwrap_or(m);
+        }
+        m
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let w = V::BYTES;
+        let zero = V::splat8(0);
+        let v = V::load(s);
+        let z = v.eq8(zero).mask();
+        if !z.is_zero() {
+            return finish_first_nul(d, s, v, z);
         }
         v.store(d);
         if m <= 2 * w {
@@ -320,7 +524,7 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
             let v1 = V::load(s.add(w));
             if m <= 3 * w {
                 let z1 = v1.eq8(zero).mask();
-                if z1 != 0 {
+                if !z1.is_zero() {
                     return finish_nul::<V>(d, s, w, z1);
                 }
                 v1.store(d.add(w));
@@ -328,13 +532,13 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
             }
             let v2 = V::load(s.add(2 * w));
             if m <= 4 * w {
-                if v1.min_u8(v2).eq8(zero).mask() == 0 {
+                if !v1.min_u8(v2).has_zero_u8() {
                     v1.store(d.add(w));
                     v2.store(d.add(2 * w));
                     return copy_str_tail::<V>(d, s, m, zero, 0);
                 }
                 let z1 = v1.eq8(zero).mask();
-                if z1 != 0 {
+                if !z1.is_zero() {
                     return finish_nul::<V>(d, s, w, z1);
                 }
                 v1.store(d.add(w));
@@ -343,19 +547,19 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
             // 4*w < m <= 5*w (129..=160 B on AVX2): one combined check covers
             // `[w..4*w)` so 128-byte strings take 3 checks instead of 5.
             let v3 = V::load(s.add(3 * w));
-            if v1.min_u8(v2).min_u8(v3).eq8(zero).mask() == 0 {
+            if !v1.min_u8(v2).min_u8(v3).has_zero_u8() {
                 v1.store(d.add(w));
                 v2.store(d.add(2 * w));
                 v3.store(d.add(3 * w));
                 return copy_str_tail::<V>(d, s, m, zero, 0);
             }
             let z1 = v1.eq8(zero).mask();
-            if z1 != 0 {
+            if !z1.is_zero() {
                 return finish_nul::<V>(d, s, w, z1);
             }
             v1.store(d.add(w));
             let z2 = v2.eq8(zero).mask();
-            if z2 != 0 {
+            if !z2.is_zero() {
                 return finish_nul::<V>(d, s, 2 * w, z2);
             }
             v2.store(d.add(2 * w));
@@ -365,7 +569,7 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
         while i + 4 * w <= m {
             let (a, b) = (V::load(s.add(i)), V::load(s.add(i + w)));
             let (c, e) = (V::load(s.add(i + 2 * w)), V::load(s.add(i + 3 * w)));
-            if a.min_u8(b).min_u8(c.min_u8(e)).eq8(zero).mask() != 0 {
+            if a.min_u8(b).min_u8(c.min_u8(e)).has_zero_u8() {
                 break; // the block loop below finds the NUL
             }
             a.store(d.add(i));
@@ -378,7 +582,7 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
             let v1 = V::load(s.add(i));
             let v2 = V::load(s.add(i + w));
             let v3 = V::load(s.add(i + 2 * w));
-            if v1.min_u8(v2).min_u8(v3).eq8(zero).mask() == 0 {
+            if !v1.min_u8(v2).min_u8(v3).has_zero_u8() {
                 v1.store(d.add(i));
                 v2.store(d.add(i + w));
                 v3.store(d.add(i + 2 * w));
@@ -388,7 +592,7 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
         while i + w <= m {
             let v = V::load(s.add(i));
             let z = v.eq8(zero).mask();
-            if z != 0 {
+            if !z.is_zero() {
                 return finish_nul::<V>(d, s, i, z);
             }
             v.store(d.add(i));
@@ -405,24 +609,17 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
 /// already-loaded bytes.
 #[inline(always)]
 unsafe fn copy_str_small(d: *mut u8, s: *const u8, m: usize) -> usize {
-    use core::arch::x86_64::__m128i;
     // SAFETY: forwarded; m < 32, reads in s[..m], writes in d[..=NUL].
     unsafe {
         if m >= 16 {
-            let zero = __m128i::splat8(0);
-            let v0 = __m128i::load(s);
+            let zero = V128::splat8(0);
+            let v0 = V128::load(s);
             let z0 = v0.eq8(zero).mask();
-            if z0 != 0 {
-                let k = z0.trailing_zeros() as usize + 1;
-                if k == 16 {
-                    v0.store(d);
-                } else {
-                    copy_tiny(d, s, k);
-                }
-                return k - 1;
+            if !z0.is_zero() {
+                return finish_first_nul(d, s, v0, z0);
             }
             v0.store(d);
-            return copy_str_tail::<__m128i>(d, s, m, zero, 0);
+            return copy_str_tail::<V128>(d, s, m, zero, 0);
         }
         if m >= 8 {
             let x0 = core::ptr::read_unaligned(s.cast::<u64>());
@@ -499,7 +696,7 @@ unsafe fn copy_str_small(d: *mut u8, s: *const u8, m: usize) -> usize {
 unsafe fn copy_str_ptr<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
     // SAFETY: forwarded; both buffers hold `m` non-aliasing bytes.
     unsafe {
-        if m < 32 {
+        if m < V::BYTES {
             copy_str_small(d, s, m)
         } else {
             copy_str_raw::<V>(d, s, m)
@@ -555,37 +752,39 @@ fn find_dest_end<V: Vector>(dest: &[u8]) -> usize {
     unsafe {
         let zero = V::splat8(0);
         'tail: {
+            macro_rules! check_block {
+                ($k:expr) => {
+                    if n < ($k + 1) * w {
+                        break 'tail;
+                    }
+                    let z = V::load(p.add($k * w)).eq8(zero).mask();
+                    if !z.is_zero() {
+                        return $k * w + z.first_byte();
+                    }
+                };
+            }
             let z0 = V::load(p).eq8(zero).mask();
-            if z0 != 0 {
-                return z0.trailing_zeros() as usize;
+            if !z0.is_zero() {
+                return z0.first_byte();
             }
-            if n < 2 * w {
-                break 'tail;
+            check_block!(1);
+            check_block!(2);
+            check_block!(3);
+            // On 16-byte vectors (AArch64/SSE2), unroll to 128 bytes so medium
+            // `strcat` destinations avoid entering the 128B-aligned loop and
+            // triggering store-forwarding reloads on the terminating NUL.
+            if w == 16 {
+                check_block!(4);
+                check_block!(5);
+                check_block!(6);
+                check_block!(7);
             }
-            let z1 = V::load(p.add(w)).eq8(zero).mask();
-            if z1 != 0 {
-                return w + z1.trailing_zeros() as usize;
-            }
-            if n < 3 * w {
-                break 'tail;
-            }
-            let z2 = V::load(p.add(2 * w)).eq8(zero).mask();
-            if z2 != 0 {
-                return 2 * w + z2.trailing_zeros() as usize;
-            }
-            if n < 4 * w {
-                break 'tail;
-            }
-            let z3 = V::load(p.add(3 * w)).eq8(zero).mask();
-            if z3 != 0 {
-                return 3 * w + z3.trailing_zeros() as usize;
-            }
-            return 4 * w + strlen_g::<V>(&dest[4 * w..]);
+            return 128 + strlen_g::<V>(&dest[128..]);
         }
         let off = n - w;
         let z = V::load(p.add(off)).eq8(zero).mask();
-        if z != 0 {
-            off + z.trailing_zeros() as usize
+        if !z.is_zero() {
+            off + z.first_byte()
         } else {
             n
         }
@@ -619,12 +818,16 @@ fn strncat_g<V: Vector>(dest: &mut [u8], src: &[u8], n: usize) -> usize {
 
 #[inline(always)]
 fn strlcpy_g<V: Vector>(dest: &mut [u8], src: &[u8]) -> usize {
-    let len = strlen_g::<V>(src);
-    if let Some(cap) = dest.len().checked_sub(1) {
-        let k = copy_g::<V>(dest, src, len.min(cap));
-        dest[k] = 0;
+    let Some(cap) = dest.len().checked_sub(1) else {
+        return strlen_g::<V>(src);
+    };
+    let m = dest.len().min(src.len());
+    let r = copy_str_g::<V>(dest, src, m);
+    if r < m {
+        return r;
     }
-    len
+    dest[m.min(cap)] = 0;
+    m + strlen_g::<V>(&src[m..])
 }
 
 #[inline(always)]

@@ -15,9 +15,12 @@
 //!
 //! # CPU features
 //!
-//! Builds with AVX2 enabled at compile time (`-C target-cpu=x86-64-v3` or
-//! `native`) call the AVX2 kernels directly so they inline. Generic x86-64
-//! builds detect AVX2 once at run time; see [`has_avx2`].
+//! - **x86-64**: Builds with AVX2 enabled at compile time
+//!   (`-C target-cpu=x86-64-v3` or `native`) call the AVX2 kernels directly so
+//!   they inline. Generic x86-64 builds detect AVX2 once at run time; see
+//!   [`has_avx2`].
+//! - **AArch64**: NEON (AdvSIMD) is part of the AArch64 baseline, so all NEON
+//!   kernels are called directly and inlined with no runtime dispatch.
 //!
 //! # Features
 //!

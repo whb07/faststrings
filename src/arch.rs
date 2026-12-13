@@ -1,25 +1,34 @@
 //! CPU feature selection.
 //!
-//! Builds that enable AVX2 at compile time (`-C target-cpu=x86-64-v3`,
-//! `-C target-cpu=native`, or `-C target-feature=+avx2`) call the AVX2
-//! kernels directly, so they inline into callers with no dispatch.
-//!
-//! Generic x86-64 builds (what a downstream crate gets by default) detect
-//! AVX2 once with CPUID/XGETBV and cache the answer in an atomic. Each public
-//! entry point then costs one relaxed load and a predictable branch before
-//! calling an out-of-line `#[target_feature(enable = "avx2")]` kernel. CPUs
-//! without AVX2 get a plain SSE2 kernel (SSE2 is part of the x86-64
-//! baseline). That path exists for correctness only and is not tuned.
+//! - **x86-64**: Builds that enable AVX2 at compile time
+//!   (`-C target-cpu=x86-64-v3`, `-C target-cpu=native`, or
+//!   `-C target-feature=+avx2`) call the AVX2 kernels directly, so they inline
+//!   into callers with no dispatch. Generic x86-64 builds detect AVX2 once
+//!   with CPUID/XGETBV and cache the answer in an atomic; CPUs without AVX2
+//!   get an SSE2 fallback.
+//! - **AArch64**: NEON (AdvSIMD) is part of the AArch64 baseline, so NEON
+//!   kernels are compiled directly with zero runtime dispatch.
 
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("faststrings currently supports x86_64 only");
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("faststrings currently supports x86_64 and aarch64 only");
+#[cfg(not(target_endian = "little"))]
+compile_error!("faststrings requires a little-endian target");
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("faststrings requires a 64-bit target");
 #[cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))]
 compile_error!("faststrings needs SSE2 (part of the x86-64 baseline)");
+#[cfg(all(target_arch = "aarch64", not(target_feature = "neon")))]
+compile_error!("faststrings needs NEON (part of the aarch64 baseline)");
 
-// `--cfg faststrings_force_sse2` (in RUSTFLAGS) disables the AVX2 kernels so
-// the SSE2 fallback can be tested on AVX2 machines.
+// `--cfg faststrings_force_sse2` (in RUSTFLAGS) disables the AVX2 kernels on
+// x86_64 so the SSE2 fallback can be tested on AVX2 machines.
 
-#[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2), not(miri)))]
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_feature = "avx2"),
+    not(faststrings_force_sse2),
+    not(miri)
+))]
 mod detect {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
     use core::sync::atomic::{AtomicI8, Ordering};
@@ -74,24 +83,33 @@ mod detect {
     }
 }
 
-/// Whether the AVX2 kernels may run on this CPU.
+/// Whether the AVX2 kernels may run on this CPU (`false` on non-x86_64).
 #[inline(always)]
 pub fn has_avx2() -> bool {
-    #[cfg(faststrings_force_sse2)]
+    #[cfg(any(
+        not(target_arch = "x86_64"),
+        faststrings_force_sse2,
+        all(not(target_feature = "avx2"), miri)
+    ))]
     {
         false
     }
-    #[cfg(all(target_feature = "avx2", not(faststrings_force_sse2)))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(faststrings_force_sse2)
+    ))]
     {
         true
     }
-    #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2), not(miri)))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(target_feature = "avx2"),
+        not(faststrings_force_sse2),
+        not(miri)
+    ))]
     {
         detect::has_avx2()
-    }
-    #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2), miri))]
-    {
-        false
     }
 }
 
@@ -100,6 +118,7 @@ pub fn has_avx2() -> bool {
 /// Both callees are `unsafe fn`s with the same signature; `$avx2` must be
 /// `#[target_feature(enable = "avx2")]`. With AVX2 enabled at compile time
 /// `$sse2` is never referenced.
+#[cfg(target_arch = "x86_64")]
 macro_rules! dispatch {
     ($avx2:path, $sse2:path; $($arg:expr),* $(,)?) => {{
         #[cfg(all(target_feature = "avx2", not(faststrings_force_sse2)))]
@@ -123,11 +142,9 @@ macro_rules! dispatch {
 }
 
 /// Defines `unsafe fn $name(args) -> ret` that runs the width-generic kernel
-/// `$generic::<V>` with `V = __m256i` (AVX2) or `V = __m128i` (SSE2).
-///
-/// The AVX2 instantiation is a `#[target_feature(enable = "avx2")]` function,
-/// so every vector operation inside it inlines; generic builds pick it at run
-/// time through [`dispatch!`].
+/// `$generic::<V>` with the platform's SIMD vector type (`__m256i`/`__m128i`
+/// on x86_64, `uint8x16_t` on aarch64).
+#[cfg(target_arch = "x86_64")]
 macro_rules! simd_kernel {
     ($(
         $(#[$meta:meta])*
@@ -153,12 +170,26 @@ macro_rules! simd_kernel {
     )*};
 }
 
+/// Defines `unsafe fn $name(args) -> ret` running `$generic::<uint8x16_t>`
+/// directly on AArch64 NEON (no runtime dispatch).
+#[cfg(target_arch = "aarch64")]
+macro_rules! simd_kernel {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis unsafe fn $name:ident$(<$($lt:lifetime),*>)?($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = $generic:ident;
+    )*) => {$(
+        $(#[$meta])*
+        #[inline(always)]
+        $vis unsafe fn $name$(<$($lt),*>)?($($arg: $ty),*) -> $ret {
+            // SAFETY: forwarded from the caller.
+            unsafe { $generic::<core::arch::aarch64::uint8x16_t>($($arg),*) }
+        }
+    )*};
+}
+
 /// Defines a safe `fn $name(args) -> ret` whose whole body, `$generic::<V>`,
-/// is instantiated for AVX2 (`__m256i`) and SSE2 (`__m128i`) and picked once
-/// per call (the same role glibc's IFUNC plays).
-///
-/// The AVX2 instance is compiled with AVX2 enabled throughout, so every
-/// kernel it reaches, including memcpy and small-size paths, inlines into it.
+/// is instantiated for the platform's SIMD vector type(s).
+#[cfg(target_arch = "x86_64")]
 macro_rules! simd_api {
     ($(
         $(#[$meta:meta])*
@@ -182,6 +213,22 @@ macro_rules! simd_api {
     )*};
 }
 
+/// Defines a safe `fn $name(args) -> ret` running `$generic::<uint8x16_t>`
+/// directly on AArch64 NEON (no runtime dispatch).
+#[cfg(target_arch = "aarch64")]
+macro_rules! simd_api {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident$(<$($lt:lifetime),*>)?($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = $generic:ident;
+    )*) => {$(
+        $(#[$meta])*
+        #[inline]
+        $vis fn $name$(<$($lt),*>)?($($arg: $ty),*) -> $ret {
+            $generic::<core::arch::aarch64::uint8x16_t>($($arg),*)
+        }
+    )*};
+}
+
 /// Returns `p` unchanged, hiding that from the optimizer (the asm emits no
 /// instructions). Kernels return their destination through this so callers
 /// tail-call them instead of keeping the pointer alive across the call.
@@ -200,6 +247,7 @@ pub(crate) fn opaque(p: *mut u8) -> *mut u8 {
 /// Returns `v` unchanged, hiding its value from the optimizer in an XMM
 /// register (zero instructions, zero stack spill). Fill kernels store through
 /// this so LLVM cannot recognize a store loop and lower it to libc `memset`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) unsafe fn opaque_m128(
     #[allow(unused_mut)] mut v: core::arch::x86_64::__m128i,
@@ -222,6 +270,7 @@ pub(crate) unsafe fn opaque_m128(
 /// # Safety
 ///
 /// Must be called from a context with AVX enabled.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 #[inline]
 pub(crate) unsafe fn opaque_m256(
@@ -239,11 +288,60 @@ pub(crate) unsafe fn opaque_m256(
     v
 }
 
+/// Returns `v` unchanged, hiding its value from the optimizer in a NEON V
+/// register (zero instructions, zero stack spill). Fill kernels store through
+/// this so LLVM cannot recognize a store loop and lower it to libc `memset`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn opaque_v128(
+    #[allow(unused_mut)] mut v: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    #[cfg(not(miri))]
+    // SAFETY: empty asm hiding `v` in a NEON vector register.
+    unsafe {
+        core::arch::asm!(
+            "/* {0:q} */",
+            inout(vreg) v,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    v
+}
+
+/// Loads 16 bytes from `p + OFF` via a single `ldr q` instruction that LLVM
+/// will not fuse into a 32-byte `ldp q, q`. On Apple Silicon / Arm64, an
+/// unaligned `ldp q, q` straddling a 4 KiB/16 KiB page boundary incurs a large
+/// hardware replay penalty, whereas individual `ldr q` loads avoid it.
+///
+/// # Safety
+///
+/// `p.add(OFF)` must be valid for reads of 16 bytes, and `OFF` must be a
+/// multiple of 16 less than 65536.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn load_q_off<const OFF: usize>(p: *const u8) -> core::arch::aarch64::uint8x16_t {
+    #[cfg(miri)]
+    unsafe {
+        core::arch::aarch64::vld1q_u8(p.add(OFF))
+    }
+    #[cfg(not(miri))]
+    unsafe {
+        let v: core::arch::aarch64::uint8x16_t;
+        core::arch::asm!(
+            "ldr {v:q}, [{p}, #{off}]",
+            p = in(reg) p,
+            off = const OFF,
+            v = lateout(vreg) v,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        v
+    }
+}
+
 /// Returns `x` unchanged, hiding its value from the optimizer (no
 /// instructions). Scan loops pass their exit index through this before
 /// re-reading the block that matched, so LLVM does not keep the loop's
-/// vectors alive to reuse them (which would stop it folding the loads into
-/// the compare instructions).
+/// vectors alive to reuse them.
 #[inline(always)]
 pub(crate) fn opaque_usize(#[allow(unused_mut)] mut x: usize) -> usize {
     #[cfg(not(miri))]
@@ -256,6 +354,7 @@ pub(crate) fn opaque_usize(#[allow(unused_mut)] mut x: usize) -> usize {
 
 /// Prevents LLVM from lowering `vpmovmskb + test` on 32-bit lane masks into
 /// `vtestps` (which crosses into the FP domain and cannot macro-fuse).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn opaque_u32(#[allow(unused_mut)] mut x: u32) -> u32 {
     #[cfg(not(miri))]
@@ -266,4 +365,6 @@ pub(crate) fn opaque_u32(#[allow(unused_mut)] mut x: u32) -> u32 {
     x
 }
 
-pub(crate) use {dispatch, simd_api, simd_kernel};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use dispatch;
+pub(crate) use {simd_api, simd_kernel};

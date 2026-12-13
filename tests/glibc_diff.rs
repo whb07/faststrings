@@ -6,9 +6,10 @@
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 use core::ffi::{c_char, c_int, c_void};
 use faststrings as fs;
+use faststrings::types::wchar_t;
 use std::collections::BTreeMap;
 
-type W = i32;
+type W = wchar_t;
 
 unsafe extern "C" {
     fn memchr(s: *const c_void, c: c_int, n: usize) -> *mut c_void;
@@ -101,8 +102,15 @@ fn cstr(r: &mut Rng, n: usize) -> Vec<u8> {
     v
 }
 fn wbody(r: &mut Rng, n: usize) -> Vec<W> {
+    // On x86_64 Linux (`wchar_t = i32`) include a negative value; on aarch64
+    // Linux (`wchar_t = u32`) glibc's `wcscmp`/`wcscasecmp` subtract as `int`
+    // and overflow on values >= 0x8000_0000, so test max Unicode (0x10_FFFF).
+    #[cfg(target_arch = "x86_64")]
+    const EXTRA: W = -5;
+    #[cfg(not(target_arch = "x86_64"))]
+    const EXTRA: W = 0x10_FFFF;
     const WA: [W; 9] = [
-        b'a' as W, b'A' as W, b'b' as W, b'B' as W, 0x80, 0x3B1, 0x10000, b'9' as W, -5,
+        b'a' as W, b'A' as W, b'b' as W, b'B' as W, 0x80, 0x3B1, 0x10000, b'9' as W, EXTRA,
     ];
     (0..n).map(|_| WA[r.below(WA.len())]).collect()
 }

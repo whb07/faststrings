@@ -7,7 +7,7 @@
 use crate::arch::simd_api;
 use crate::scan::{WEq, WMismatch, WNul, first, wide_eq};
 use crate::types::wchar_t;
-use crate::vector::{Vector, mask_from};
+use crate::vector::{Mask, Vector};
 use crate::wmem::{U, copy_g, fill_g, wmemrchr_g};
 
 #[inline(always)]
@@ -128,9 +128,9 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
             return elems;
         }
         let v = V::load(s);
-        let z = crate::arch::opaque_u32(wide_eq(v, zero).mask());
-        if z != 0 {
-            let k_bytes = z.trailing_zeros() as usize + U;
+        let z = wide_eq(v, zero).mask().opaque_x86();
+        if !z.is_zero() {
+            let k_bytes = z.first_byte() + U;
             if k_bytes == w {
                 v.store(d);
             } else {
@@ -139,6 +139,24 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
             return (k_bytes - U) / U;
         }
         v.store(d);
+        #[cfg(target_arch = "aarch64")]
+        let mut i = if m_bytes >= 2 * w {
+            // Copy `[w..2*w)` and align `d + i` up to 32 bytes so paired
+            // `stp q, q` stores in the 64B loop are 32B-aligned. `d` is
+            // `wchar_t`-aligned so `32 - (d.addr() & 31)` is a multiple of `U`.
+            let v1 = V::load(s.add(w));
+            let z1 = wide_eq(v1, zero).mask();
+            if !z1.is_zero() {
+                let j = w + z1.first_byte();
+                V::load(s.add(j + U - w)).store(d.add(j + U - w));
+                return j / U;
+            }
+            v1.store(d.add(w));
+            32 - (d.addr() & 31)
+        } else {
+            w
+        };
+        #[cfg(not(target_arch = "aarch64"))]
         let mut i = w;
         while i + 4 * w <= m_bytes {
             let a = V::load(s.add(i));
@@ -146,14 +164,13 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
             let c = V::load(s.add(i + 2 * w));
             let e = V::load(s.add(i + 3 * w));
             let hit = if V::HAS_MIN_U32 && U == 4 {
-                crate::arch::opaque_u32(a.min_u32(b).min_u32(c.min_u32(e)).eq32(zero).mask()) != 0
+                a.min_u32(b).min_u32(c.min_u32(e)).has_zero_u32()
             } else {
-                crate::arch::opaque_u32(
+                crate::vector::any_nonzero_opaque(
                     wide_eq(a, zero)
                         .or(wide_eq(b, zero))
-                        .or(wide_eq(c, zero).or(wide_eq(e, zero)))
-                        .mask(),
-                ) != 0
+                        .or(wide_eq(c, zero).or(wide_eq(e, zero))),
+                )
             };
             if hit {
                 break;
@@ -168,7 +185,7 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
             let v1 = V::load(s.add(i));
             let v2 = V::load(s.add(i + w));
             let v3 = V::load(s.add(i + 2 * w));
-            if crate::arch::opaque_u32(v1.min_u32(v2).min_u32(v3).eq32(zero).mask()) == 0 {
+            if !v1.min_u32(v2).min_u32(v3).has_zero_u32() {
                 v1.store(d.add(i));
                 v2.store(d.add(i + w));
                 v3.store(d.add(i + 2 * w));
@@ -177,9 +194,9 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
         }
         while i + w <= m_bytes {
             let v = V::load(s.add(i));
-            let z = crate::arch::opaque_u32(wide_eq(v, zero).mask());
-            if z != 0 {
-                let j = i + z.trailing_zeros() as usize;
+            let z = wide_eq(v, zero).mask().opaque_x86();
+            if !z.is_zero() {
+                let j = i + z.first_byte();
                 V::load(s.add(j + U - w)).store(d.add(j + U - w));
                 return j / U;
             }
@@ -189,9 +206,9 @@ unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> u
         if i < m_bytes {
             let off = m_bytes - w;
             let v = V::load(s.add(off));
-            let z = mask_from(crate::arch::opaque_u32(wide_eq(v, zero).mask()), i - off);
-            if z != 0 {
-                let j = off + z.trailing_zeros() as usize;
+            let z = wide_eq(v, zero).mask().opaque_x86().starting_at(i - off);
+            if !z.is_zero() {
+                let j = off + z.first_byte();
                 if j + U == m_bytes {
                     v.store(d.add(off));
                 } else {

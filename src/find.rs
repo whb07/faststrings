@@ -6,11 +6,14 @@
 //! haystack scanned so far; inputs that exhaust it (periodic, low-entropy, or
 //! adversarial text) continue with Two-Way, so every search is O(n + m).
 
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::uint8x16_t;
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{__m128i, __m256i};
 
 use crate::scan::{Eq, InSet2OrNul, Mismatch, StrMismatch, WEq, WMismatch, first};
 use crate::types::wchar_t;
-use crate::vector::{Vector, to_lower};
+use crate::vector::{Mask, Vector, to_lower};
 
 /// Verification work allowed per haystack byte before switching to Two-Way.
 const BUDGET_PER_BYTE: usize = 16;
@@ -76,81 +79,15 @@ fn critical_factorization<T: Copy + Ord>(
     (suffix, period, periodic)
 }
 
-/// Index of the first element of `needle` in `hay` under `canon`, in
-/// O(len(hay) + len(needle)) time and O(1) space.
-pub(crate) fn two_way<T: Copy + Ord>(
-    hay: &[T],
-    needle: &[T],
-    canon: impl Fn(T) -> T + Copy,
-) -> Option<usize> {
-    let (hl, m) = (hay.len(), needle.len());
-    if m == 0 {
-        return Some(0);
-    }
-    if m > hl {
-        return None;
-    }
-    let (suffix, period, periodic) = critical_factorization(needle, canon);
-    let eq = |i: usize, j: usize| canon(needle[i]) == canon(hay[i + j]);
-
-    let mut j = 0;
-    if periodic {
-        // A mismatch in the left half only advances by the period; remember
-        // how much of the right half is already known to match.
-        let mut memory = 0;
-        while j + m <= hl {
-            let mut i = suffix.max(memory);
-            while i < m && eq(i, j) {
-                i += 1;
-            }
-            if i >= m {
-                let mut i = suffix.wrapping_sub(1);
-                while memory < i.wrapping_add(1) && eq(i, j) {
-                    i = i.wrapping_sub(1);
-                }
-                if i.wrapping_add(1) < memory + 1 {
-                    return Some(j);
-                }
-                j += period;
-                memory = m - period;
-            } else {
-                j += i - suffix + 1;
-                memory = 0;
-            }
-        }
-    } else {
-        let shift = suffix.max(m - suffix) + 1;
-        while j + m <= hl {
-            let mut i = suffix;
-            while i < m && eq(i, j) {
-                i += 1;
-            }
-            if i >= m {
-                let mut i = suffix.wrapping_sub(1);
-                while i != usize::MAX && eq(i, j) {
-                    i = i.wrapping_sub(1);
-                }
-                if i == usize::MAX {
-                    return Some(j);
-                }
-                j += shift;
-            } else {
-                j += i - suffix + 1;
-            }
-        }
-    }
-    None
-}
-
-/// Offset of the first byte in `p[..rem]` matching `ns` (or `ns_up` when
-/// `FOLD`, on NUL-free C-string haystacks).
+/// Offset of the first byte in `p[..rem]` matching `ns` (or its ASCII
+/// uppercase when `FOLD`, on NUL-free C-string haystacks).
 #[inline(always)]
 unsafe fn skip_to_suffix<V: Vector, const FOLD: bool>(
     p: *const u8,
     rem: usize,
     ns: u8,
-    ns_up: u8,
 ) -> Option<usize> {
+    let ns_up = ns.to_ascii_uppercase();
     // SAFETY: forwarded; `p` is readable for `rem` bytes.
     unsafe {
         if !FOLD || ns == ns_up {
@@ -168,36 +105,142 @@ unsafe fn skip_to_suffix<V: Vector, const FOLD: bool>(
     }
 }
 
-#[target_feature(enable = "avx2")]
-#[cold]
-#[inline(never)]
-unsafe fn two_way_bytes_avx2<const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    two_way_bytes_impl::<__m256i, FOLD>(hay, needle)
+/// Defines out-of-line SIMD entry points (`*_avx2`, `*_sse2`, `*_neon`) and an
+/// `#[inline(always)]` width-dispatching wrapper around `$impl_fn`.
+macro_rules! outline_simd {
+    (
+        $(#[doc = $doc:expr])*
+        fn $name:ident <V $(, const $c:ident : $cty:ty)*> ($hay:ident : $hty:ty, $needle:ident : $nty:ty) -> Option<usize>
+            = $impl_fn:ident [$avx2:ident, $sse2:ident, $neon:ident];
+    ) => {
+        outline_simd!(@emit
+            [$(doc = $doc)*]
+            []
+            fn $name <V $(, const $c : $cty)*> ($hay : $hty, $needle : $nty) -> Option<usize>
+                = $impl_fn [$avx2, $sse2, $neon];
+        );
+    };
+    (
+        $(#[doc = $doc:expr])*
+        cold fn $name:ident <V $(, const $c:ident : $cty:ty)*> ($hay:ident : $hty:ty, $needle:ident : $nty:ty) -> Option<usize>
+            = $impl_fn:ident [$avx2:ident, $sse2:ident, $neon:ident];
+    ) => {
+        outline_simd!(@emit
+            [$(doc = $doc)*]
+            [cold]
+            fn $name <V $(, const $c : $cty)*> ($hay : $hty, $needle : $nty) -> Option<usize>
+                = $impl_fn [$avx2, $sse2, $neon];
+        );
+    };
+    (@emit
+        [$($doc:meta)*]
+        [$($cold:meta)*]
+        fn $name:ident <V $(, const $c:ident : $cty:ty)*> ($hay:ident : $hty:ty, $needle:ident : $nty:ty) -> Option<usize>
+            = $impl_fn:ident [$avx2:ident, $sse2:ident, $neon:ident];
+    ) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        $(#[$cold])*
+        #[inline(never)]
+        unsafe fn $avx2<$(const $c: $cty),*>($hay: $hty, $needle: $nty) -> Option<usize> {
+            $impl_fn::<__m256i $(, $c)*>($hay, $needle)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[cold]
+        #[inline(never)]
+        fn $sse2<$(const $c: $cty),*>($hay: $hty, $needle: $nty) -> Option<usize> {
+            $impl_fn::<__m128i $(, $c)*>($hay, $needle)
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        $(#[$cold])*
+        #[inline(never)]
+        fn $neon<$(const $c: $cty),*>($hay: $hty, $needle: $nty) -> Option<usize> {
+            $impl_fn::<uint8x16_t $(, $c)*>($hay, $needle)
+        }
+
+        $(#[$doc])*
+        #[inline(always)]
+        fn $name<V: Vector $(, const $c: $cty)*>($hay: $hty, $needle: $nty) -> Option<usize> {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if V::BYTES == 32 {
+                    // SAFETY: only reached from the AVX2 instantiation.
+                    unsafe { $avx2::<$($c),*>($hay, $needle) }
+                } else {
+                    $sse2::<$($c),*>($hay, $needle)
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                $neon::<$($c),*>($hay, $needle)
+            }
+        }
+    };
 }
 
-#[cold]
-#[inline(never)]
-fn two_way_bytes_sse2<const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    two_way_bytes_impl::<__m128i, FOLD>(hay, needle)
+outline_simd! {
+    /// Out-of-line SIMD-accelerated Two-Way search for byte slices: keeps the
+    /// fallback path and its stack frame out of the hot short-needle entry points.
+    cold fn two_way_bytes<V, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize>
+        = two_way_bytes_impl [two_way_bytes_avx2, two_way_bytes_sse2, two_way_bytes_neon];
 }
 
-/// Out-of-line SIMD-accelerated Two-Way search for byte slices: keeps the
-/// fallback path and its stack frame out of the hot short-needle entry points.
-#[inline(always)]
-fn two_way_bytes<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if V::BYTES == 32 {
-        // SAFETY: only reached from the AVX2 instantiation.
-        unsafe { two_way_bytes_avx2::<FOLD>(hay, needle) }
-    } else {
-        two_way_bytes_sse2::<FOLD>(hay, needle)
+/// Per-element behavior for `two_way_impl`, parameterized via a zero-sized
+/// trait rather than closures so `skip` can carry `#[inline(always)]` and
+/// stay inside the caller's `#[target_feature(enable = "avx2")]` body.
+trait TwoWaySpec {
+    type Elem: Copy + Ord;
+
+    fn canon(c: Self::Elem) -> Self::Elem;
+
+    /// Offset of the first element in `p[..rem]` whose canonical value matches `ns`.
+    ///
+    /// # Safety
+    /// `p` must be readable for `rem` elements.
+    unsafe fn skip(p: *const Self::Elem, rem: usize, ns: Self::Elem) -> Option<usize>;
+}
+
+struct BytesSpec<V, const FOLD: bool>(core::marker::PhantomData<V>);
+
+impl<V: Vector, const FOLD: bool> TwoWaySpec for BytesSpec<V, FOLD> {
+    type Elem = u8;
+
+    #[inline(always)]
+    fn canon(b: u8) -> u8 {
+        fold(b, FOLD)
+    }
+
+    #[inline(always)]
+    unsafe fn skip(p: *const u8, rem: usize, ns: u8) -> Option<usize> {
+        // SAFETY: forwarded from caller.
+        unsafe { skip_to_suffix::<V, FOLD>(p, rem, ns) }
     }
 }
 
-/// SIMD-accelerated Two-Way search for byte slices: skips non-matching runs
-/// of `needle[suffix]` via `scan::first` while remaining strictly O(n + m).
-/// When `FOLD` is true, `hay` must not contain NUL bytes.
+struct WideSpec<V>(core::marker::PhantomData<V>);
+
+impl<V: Vector> TwoWaySpec for WideSpec<V> {
+    type Elem = wchar_t;
+
+    #[inline(always)]
+    fn canon(c: wchar_t) -> wchar_t {
+        c
+    }
+
+    #[inline(always)]
+    unsafe fn skip(p: *const wchar_t, rem: usize, ns: wchar_t) -> Option<usize> {
+        const U: usize = core::mem::size_of::<wchar_t>();
+        // SAFETY: `p` is readable for `rem` wide characters (`rem * U` bytes).
+        unsafe { first::<V, _>(WEq::<false> { p: p.cast(), c: ns }, rem * U).map(|off| off / U) }
+    }
+}
+
+/// Generic SIMD-accelerated Two-Way search (Crochemore-Perrin): skips
+/// non-matching runs of `needle[suffix]` via `S::skip` while remaining O(n + m).
 #[inline(always)]
-fn two_way_bytes_impl<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
+fn two_way_impl<S: TwoWaySpec>(hay: &[S::Elem], needle: &[S::Elem]) -> Option<usize> {
     let (hl, m) = (hay.len(), needle.len());
     if m == 0 {
         return Some(0);
@@ -205,12 +248,10 @@ fn two_way_bytes_impl<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) ->
     if m > hl {
         return None;
     }
-    let canon = |b: u8| fold(b, FOLD);
-    let (suffix, period, periodic) = critical_factorization(needle, canon);
+    let (suffix, period, periodic) = critical_factorization(needle, S::canon);
 
     let (hp, np) = (hay.as_ptr(), needle.as_ptr());
-    let ns = canon(needle[suffix]);
-    let ns_up = ns.to_ascii_uppercase();
+    let ns = S::canon(needle[suffix]);
     let max_j = hl - m;
 
     // SAFETY: all accesses satisfy `j <= max_j` and `i < m`, so `j + i < hl`.
@@ -219,17 +260,19 @@ fn two_way_bytes_impl<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) ->
         if periodic {
             let mut memory = 0usize;
             while j <= max_j {
-                if memory <= suffix && canon(*hp.add(j + suffix)) != ns {
-                    j += skip_to_suffix::<V, FOLD>(hp.add(j + suffix), max_j - j + 1, ns, ns_up)?;
+                if memory <= suffix && S::canon(*hp.add(j + suffix)) != ns {
+                    j += S::skip(hp.add(j + suffix), max_j - j + 1, ns)?;
                     memory = 0;
                 }
                 let mut i = suffix.max(memory);
-                while i < m && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                while i < m && S::canon(*np.add(i)) == S::canon(*hp.add(j + i)) {
                     i += 1;
                 }
                 if i >= m {
                     let mut i = suffix.wrapping_sub(1);
-                    while memory < i.wrapping_add(1) && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                    while memory < i.wrapping_add(1)
+                        && S::canon(*np.add(i)) == S::canon(*hp.add(j + i))
+                    {
                         i = i.wrapping_sub(1);
                     }
                     if i.wrapping_add(1) < memory + 1 {
@@ -245,16 +288,16 @@ fn two_way_bytes_impl<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) ->
         } else {
             let shift = suffix.max(m - suffix) + 1;
             while j <= max_j {
-                if canon(*hp.add(j + suffix)) != ns {
-                    j += skip_to_suffix::<V, FOLD>(hp.add(j + suffix), max_j - j + 1, ns, ns_up)?;
+                if S::canon(*hp.add(j + suffix)) != ns {
+                    j += S::skip(hp.add(j + suffix), max_j - j + 1, ns)?;
                 }
                 let mut i = suffix + 1;
-                while i < m && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                while i < m && S::canon(*np.add(i)) == S::canon(*hp.add(j + i)) {
                     i += 1;
                 }
                 if i >= m {
                     let mut i = suffix.wrapping_sub(1);
-                    while i != usize::MAX && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                    while i != usize::MAX && S::canon(*np.add(i)) == S::canon(*hp.add(j + i)) {
                         i = i.wrapping_sub(1);
                     }
                     if i == usize::MAX {
@@ -268,6 +311,13 @@ fn two_way_bytes_impl<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) ->
         }
     }
     None
+}
+
+/// SIMD-accelerated Two-Way search for byte slices.
+/// When `FOLD` is true, `hay` must not contain NUL bytes.
+#[inline(always)]
+fn two_way_bytes_impl<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    two_way_impl::<BytesSpec<V, FOLD>>(hay, needle)
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +365,54 @@ unsafe fn verify<V: Vector, const FOLD: bool>(
     }
 }
 
+/// Verifies candidate positions in one prefilter vector `a` (`cv` holds
+/// first+last byte matches) starting at offset `i`, respecting NUL termination
+/// when `NUL` is true. Returns `Some(Pre)` to terminate search, or `None` to
+/// continue scanning.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn prefilter_check_vec<V: Vector, const FOLD: bool, const NUL: bool>(
+    h: *const u8,
+    nd: *const u8,
+    m: usize,
+    i: usize,
+    work: &mut usize,
+    a: V,
+    cv: V,
+    zero: V,
+) -> Option<Pre> {
+    // SAFETY: every load lies in `h[..hn]` or `nd[..m]` per caller's invariant.
+    unsafe {
+        let mut cand = cv.mask();
+        let z = if NUL {
+            a.eq8(zero).mask()
+        } else {
+            V::Mask::ZERO
+        };
+        if !z.is_zero() {
+            cand = cand.before_first(z);
+        }
+        if !cand.is_zero() {
+            let mut bits = cand.into_iter_bits();
+            while !bits.is_zero() {
+                let j = i + bits.first_byte();
+                match verify::<V, FOLD>(h.add(j + 1), nd.add(1), m - 2) {
+                    None => return Some(Pre::Found(j)),
+                    Some(k) => *work += k + 1,
+                }
+                if over_budget(*work, j) {
+                    return Some(Pre::Fallback(j));
+                }
+                bits = bits.clear_first();
+            }
+        }
+        if !z.is_zero() {
+            return Some(Pre::Missing);
+        }
+        None
+    }
+}
+
 /// Packed-pair scan of `h[..hn]` for `needle[..m]` (`2 <= m`, no NUL in the
 /// needle). With `NUL`, the haystack also ends at its first NUL byte.
 #[inline(always)]
@@ -333,6 +431,45 @@ unsafe fn prefilter<V: Vector, const FOLD: bool, const NUL: bool>(
         let (vf, vl, zero) = (V::splat8(f), V::splat8(l), V::splat8(0));
         let mut work = 0usize;
         let mut i = 0usize;
+        // On AArch64, `mask()` crosses NEON -> GPR (`shrn + fmov`), so scan
+        // 32 bytes at a time with unpaired loads and a single combined
+        // `any_nonzero()` (`umaxp + fmov`) check, only materializing masks on
+        // a candidate match or NUL byte.
+        #[cfg(target_arch = "aarch64")]
+        while i + last + 2 * w <= hn {
+            let p0 = h.add(i);
+            let p1 = h.add(i + last);
+            let a0 = V::load_off::<0>(p0);
+            let a1 = V::load_off::<16>(p0);
+            let b0 = V::load_off::<0>(p1);
+            let b1 = V::load_off::<16>(p1);
+            let (fa0, fb0, fa1, fb1) = if FOLD {
+                (to_lower(a0), to_lower(b0), to_lower(a1), to_lower(b1))
+            } else {
+                (a0, b0, a1, b1)
+            };
+            let c0 = fa0.eq8(vf).and(fb0.eq8(vl));
+            let c1 = fa1.eq8(vf).and(fb1.eq8(vl));
+            let mut hit = c0.or(c1);
+            if NUL {
+                hit = hit.or(a0.eq8(zero).or(a1.eq8(zero)));
+            }
+            if !hit.any_nonzero() {
+                i += 2 * w;
+                continue;
+            }
+            if let Some(res) =
+                prefilter_check_vec::<V, FOLD, NUL>(h, nd, m, i, &mut work, a0, c0, zero)
+            {
+                return res;
+            }
+            if let Some(res) =
+                prefilter_check_vec::<V, FOLD, NUL>(h, nd, m, i + w, &mut work, a1, c1, zero)
+            {
+                return res;
+            }
+            i += 2 * w;
+        }
         while i + last + w <= hn {
             let a = V::load(h.add(i));
             let b = V::load(h.add(i + last));
@@ -341,24 +478,16 @@ unsafe fn prefilter<V: Vector, const FOLD: bool, const NUL: bool>(
             } else {
                 (a, b)
             };
-            let mut cand = fa.eq8(vf).and(fb.eq8(vl)).mask();
-            let z = if NUL { a.eq8(zero).mask() } else { 0 };
-            if z != 0 {
-                cand &= (z & z.wrapping_neg()) - 1;
+            let cv = fa.eq8(vf).and(fb.eq8(vl));
+            #[cfg(target_arch = "aarch64")]
+            if NUL && !cv.or(a.eq8(zero)).any_nonzero() {
+                i += w;
+                continue;
             }
-            while cand != 0 {
-                let j = i + cand.trailing_zeros() as usize;
-                match verify::<V, FOLD>(h.add(j + 1), nd.add(1), m - 2) {
-                    None => return Pre::Found(j),
-                    Some(k) => work += k + 1,
-                }
-                if over_budget(work, j) {
-                    return Pre::Fallback(j);
-                }
-                cand &= cand - 1;
-            }
-            if z != 0 {
-                return Pre::Missing;
+            if let Some(res) =
+                prefilter_check_vec::<V, FOLD, NUL>(h, nd, m, i, &mut work, a, cv, zero)
+            {
+                return res;
             }
             i += w;
         }
@@ -422,6 +551,7 @@ impl<'a> Window<'a> {
     }
 
     /// The string's full length.
+    #[inline(always)]
     fn len<V: Vector>(&mut self) -> usize {
         if !self.ended {
             self.avail += crate::str::strlen_g::<V>(&self.hay[self.avail..]);
@@ -440,34 +570,11 @@ fn hash2<const FOLD: bool>(prev: u8, cur: u8) -> usize {
     (((p ^ (p >> 5)) << 5) ^ c) & 1023
 }
 
-#[target_feature(enable = "avx2")]
-#[inline(never)]
-unsafe fn skip_search_avx2<const FOLD: bool, const NUL: bool>(
-    hay: &[u8],
-    needle: &[u8],
-) -> Option<usize> {
-    skip_search_impl::<__m256i, FOLD, NUL>(hay, needle)
-}
-
-#[cold]
-#[inline(never)]
-fn skip_search_sse2<const FOLD: bool, const NUL: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    skip_search_impl::<__m128i, FOLD, NUL>(hay, needle)
-}
-
-/// Out-of-line long-needle skip search: keeps the 1 KiB shift table off the
-/// short-needle `strstr`/`memmem` stack frame.
-#[inline(always)]
-fn skip_search<V: Vector, const FOLD: bool, const NUL: bool>(
-    hay: &[u8],
-    needle: &[u8],
-) -> Option<usize> {
-    if V::BYTES == 32 {
-        // SAFETY: only reached from the AVX2 instantiation.
-        unsafe { skip_search_avx2::<FOLD, NUL>(hay, needle) }
-    } else {
-        skip_search_sse2::<FOLD, NUL>(hay, needle)
-    }
+outline_simd! {
+    /// Out-of-line long-needle skip search: keeps the 1 KiB shift table off the
+    /// short-needle `strstr`/`memmem` stack frame.
+    fn skip_search<V, const FOLD: bool, const NUL: bool>(hay: &[u8], needle: &[u8]) -> Option<usize>
+        = skip_search_impl [skip_search_avx2, skip_search_sse2, skip_search_neon];
 }
 
 /// Long-needle search after glibc's `string/memmem.c`: a 1024-entry shift
@@ -610,6 +717,17 @@ pub(crate) fn strstr<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> 
     }
 }
 
+outline_simd! {
+    cold fn two_way_wide<V>(hay: &[wchar_t], needle: &[wchar_t]) -> Option<usize>
+        = two_way_wide_impl [two_way_wide_avx2, two_way_wide_sse2, two_way_wide_neon];
+}
+
+/// SIMD-accelerated Two-Way search for `wchar_t` slices.
+#[inline(always)]
+fn two_way_wide_impl<V: Vector>(hay: &[wchar_t], needle: &[wchar_t]) -> Option<usize> {
+    two_way_impl::<WideSpec<V>>(hay, needle)
+}
+
 /// `wcsstr`: `needle` is non-empty and holds no 0; `hay` ends at its first
 /// 0 or slice end.
 #[inline(always)]
@@ -640,7 +758,7 @@ pub(crate) fn wcsstr<V: Vector>(hay: &[wchar_t], needle: &[wchar_t]) -> Option<u
         if over_budget(work, j) {
             let rest = &hay[j..];
             let end = crate::wide::wcslen_g::<V>(rest);
-            return two_way(&rest[..end], needle, |c| c).map(|i| i + j);
+            return two_way_wide::<V>(&rest[..end], needle).map(|i| i + j);
         }
         j += 1;
     }

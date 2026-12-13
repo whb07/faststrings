@@ -1,6 +1,9 @@
 //! C string search functions (`strchr`, `strstr`, `strspn`, ...) on byte
 //! slices. Each scans the string once and stops at its NUL.
 
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::*;
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
 use crate::arch::simd_api;
@@ -8,10 +11,10 @@ use crate::find;
 use crate::mem::memrchr_g;
 use crate::scan::{
     EqOrNul, InSet2OrNul, InSetOrNul, NotInSet, NotInSet2, first, has_zero_exact32,
-    has_zero_exact64, high, splat32, splat64,
+    has_zero_exact64, splat32, splat64,
 };
 use crate::str::{find_nul_g, strlen_g};
-use crate::vector::Vector;
+use crate::vector::{Mask, V128, Vector};
 
 simd_api! {
     /// C `strchr`: index of the first `c` in the string. For `c == 0` this
@@ -113,13 +116,9 @@ fn strchrnul_g<V: Vector>(s: &[u8], c: u8) -> usize {
 
 /// Last match strictly before the first NUL byte, from byte masks.
 #[inline(always)]
-fn resolve_before_nul(mc: u32, z: u32, base: usize) -> Option<usize> {
-    let mc = if z != 0 {
-        mc & ((z & z.wrapping_neg()) - 1)
-    } else {
-        mc
-    };
-    (mc != 0).then(|| base + high(mc, 1))
+fn resolve_before_nul<M: Mask>(mc: M, z: M, base: usize) -> Option<usize> {
+    let mc = if !z.is_zero() { mc.before_first(z) } else { mc };
+    (!mc.is_zero()).then(|| base + mc.last_elem(1))
 }
 
 /// Single-pass `strrchr` for `V::BYTES <= n <= 2 * V::BYTES` (`c != 0`).
@@ -132,7 +131,7 @@ unsafe fn strrchr_2vec<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize
         let vc = V::splat8(c);
         let v0 = V::load(p);
         let z0 = v0.eq8(zero).mask();
-        if z0 != 0 {
+        if !z0.is_zero() {
             return resolve_before_nul(v0.eq8(vc).mask(), z0, 0);
         }
         let v1 = V::load(p.add(n - w));
@@ -141,14 +140,14 @@ unsafe fn strrchr_2vec<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize
             return Some(pos);
         }
         let m0 = v0.eq8(vc).mask();
-        (m0 != 0).then(|| high(m0, 1))
+        (!m0.is_zero()).then(|| m0.last_elem(1))
     }
 }
 
-/// Fast single-pass `strrchr` for `n <= 4 * V::BYTES` (`c != 0`): avoids a
-/// second pass and keeps `n <= 32` off YMM registers.
+/// Single-pass `strrchr` for `n <= 32` (`c != 0`): SWAR for `< 16` bytes and
+/// two 128-bit vectors for `16..=32` (stays off YMM registers on x86-64).
 #[inline(always)]
-unsafe fn strrchr_short<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize> {
+unsafe fn strrchr_le32(p: *const u8, n: usize, c: u8) -> Option<usize> {
     // SAFETY: every read lies inside [0, n).
     unsafe {
         if n < 16 {
@@ -208,8 +207,19 @@ unsafe fn strrchr_short<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usiz
             }
             return found;
         }
+        strrchr_2vec::<V128>(p, n, c)
+    }
+}
+
+/// Fast single-pass `strrchr` for `n <= 4 * V::BYTES` (`c != 0`): avoids a
+/// second pass and keeps `n <= 32` off YMM registers.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn strrchr_short<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize> {
+    // SAFETY: every read lies inside [0, n).
+    unsafe {
         if n <= 32 {
-            return strrchr_2vec::<__m128i>(p, n, c);
+            return strrchr_le32(p, n, c);
         }
         let w = V::BYTES;
         if n <= 2 * w {
@@ -220,17 +230,17 @@ unsafe fn strrchr_short<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usiz
         let vc = V::splat8(c);
         let v0 = V::load(p);
         let z0 = v0.eq8(zero).mask();
-        if z0 != 0 {
+        if !z0.is_zero() {
             return resolve_before_nul(v0.eq8(vc).mask(), z0, 0);
         }
         let v1 = V::load(p.add(w));
         let z1 = v1.eq8(zero).mask();
-        if z1 != 0 {
+        if !z1.is_zero() {
             if let Some(pos) = resolve_before_nul(v1.eq8(vc).mask(), z1, w) {
                 return Some(pos);
             }
             let m0 = v0.eq8(vc).mask();
-            return (m0 != 0).then(|| high(m0, 1));
+            return (!m0.is_zero()).then(|| m0.last_elem(1));
         }
         if n <= 3 * w {
             let v2 = V::load(p.add(n - w));
@@ -239,24 +249,24 @@ unsafe fn strrchr_short<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usiz
                 return Some(pos);
             }
             let m1 = v1.eq8(vc).mask();
-            if m1 != 0 {
-                return Some(w + high(m1, 1));
+            if !m1.is_zero() {
+                return Some(w + m1.last_elem(1));
             }
             let m0 = v0.eq8(vc).mask();
-            return (m0 != 0).then(|| high(m0, 1));
+            return (!m0.is_zero()).then(|| m0.last_elem(1));
         }
         let v2 = V::load(p.add(2 * w));
         let z2 = v2.eq8(zero).mask();
-        if z2 != 0 {
+        if !z2.is_zero() {
             if let Some(pos) = resolve_before_nul(v2.eq8(vc).mask(), z2, 2 * w) {
                 return Some(pos);
             }
             let m1 = v1.eq8(vc).mask();
-            if m1 != 0 {
-                return Some(w + high(m1, 1));
+            if !m1.is_zero() {
+                return Some(w + m1.last_elem(1));
             }
             let m0 = v0.eq8(vc).mask();
-            return (m0 != 0).then(|| high(m0, 1));
+            return (!m0.is_zero()).then(|| m0.last_elem(1));
         }
         let v3 = V::load(p.add(n - w));
         let z3 = v3.eq8(zero).mask();
@@ -264,23 +274,122 @@ unsafe fn strrchr_short<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usiz
             return Some(pos);
         }
         let m2 = v2.eq8(vc).mask();
-        if m2 != 0 {
-            return Some(2 * w + high(m2, 1));
+        if !m2.is_zero() {
+            return Some(2 * w + m2.last_elem(1));
         }
         let m1 = v1.eq8(vc).mask();
-        if m1 != 0 {
-            return Some(w + high(m1, 1));
+        if !m1.is_zero() {
+            return Some(w + m1.last_elem(1));
         }
         let m0 = v0.eq8(vc).mask();
-        (m0 != 0).then(|| high(m0, 1))
+        (!m0.is_zero()).then(|| m0.last_elem(1))
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn strrchr_long_avx2(s: &[u8], c: u8) -> Option<usize> {
     let len = strlen_g::<__m256i>(s);
     memrchr_g::<__m256i>(&s[..len], c)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn strrchr_short_neon(p: *const u8, n: usize, c: u8) -> Option<usize> {
+    // Single-pass 32-byte-per-step NEON scan for `32 < n <= 128`: halves
+    // NEON->GPR `fmov` transfers compared to 16-byte stepping.
+    unsafe {
+        let zero = uint8x16_t::splat8(0);
+        let vc = uint8x16_t::splat8(c);
+        let mut last_off = 0usize;
+        let mut last_c0 = zero;
+        let mut last_c1 = zero;
+        let mut last_pm = 0u64;
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let v0 = uint8x16_t::load(p.add(i));
+            let v1 = uint8x16_t::load(p.add(i + 16));
+            if v0.min_u8(v1).has_zero_u8() {
+                let z0 = v0.eq8(zero).mask();
+                if !z0.is_zero() {
+                    if let Some(pos) = resolve_before_nul(v0.eq8(vc).mask(), z0, i) {
+                        return Some(pos);
+                    }
+                    return resolve_last_pair(last_off, last_c0, last_c1, last_pm);
+                }
+                let z1 = v1.eq8(zero).mask();
+                if let Some(pos) = resolve_before_nul(v1.eq8(vc).mask(), z1, i + 16) {
+                    return Some(pos);
+                }
+                let m0 = v0.eq8(vc).mask();
+                if !m0.is_zero() {
+                    return Some(i + m0.last_elem(1));
+                }
+                return resolve_last_pair(last_off, last_c0, last_c1, last_pm);
+            }
+            let c0 = v0.eq8(vc);
+            let c1 = v1.eq8(vc);
+            let pm = c0.pair_mask(c1);
+            if pm != 0 {
+                last_off = i;
+                last_c0 = c0;
+                last_c1 = c1;
+                last_pm = pm;
+            }
+            i += 32;
+        }
+        if i + 16 <= n {
+            let v = uint8x16_t::load(p.add(i));
+            let z = v.eq8(zero).mask();
+            if !z.is_zero() {
+                if let Some(pos) = resolve_before_nul(v.eq8(vc).mask(), z, i) {
+                    return Some(pos);
+                }
+                return resolve_last_pair(last_off, last_c0, last_c1, last_pm);
+            }
+            let c0 = v.eq8(vc);
+            if c0.any_nonzero() {
+                last_off = i;
+                last_c0 = c0;
+                last_pm = 1;
+            }
+            i += 16;
+        }
+        if i < n {
+            // `[0, i)` has no NUL bytes, so `[off, i)` has no NUL bits in `z`,
+            // and any `c` in `[off, i)` is strictly after `[0, off)` and before
+            // any NUL in `[i, n)`.
+            let off = n - 16;
+            let v = uint8x16_t::load(p.add(off));
+            if let Some(pos) = resolve_before_nul(v.eq8(vc).mask(), v.eq8(zero).mask(), off) {
+                return Some(pos);
+            }
+        }
+        resolve_last_pair(last_off, last_c0, last_c1, last_pm)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn resolve_last_pair(off: usize, c0: uint8x16_t, c1: uint8x16_t, pm: u64) -> Option<usize> {
+    if pm == 0 {
+        return None;
+    }
+    unsafe {
+        if (pm >> 32) != 0 {
+            Some(off + 16 + c1.mask().last_elem(1))
+        } else {
+            Some(off + c0.mask().last_elem(1))
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn strrchr_long_neon(s: &[u8], c: u8) -> Option<usize> {
+    let len = strlen_g::<uint8x16_t>(s);
+    memrchr_g::<uint8x16_t>(&s[..len], c)
 }
 
 #[inline(always)]
@@ -289,16 +398,31 @@ fn strrchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
         return find_nul_g::<V>(s);
     }
     let n = s.len();
-    if n <= 4 * V::BYTES {
-        // SAFETY: slice is readable for `n` bytes.
-        return unsafe { strrchr_short::<V>(s.as_ptr(), n, c) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        if n <= 32 {
+            // SAFETY: slice is readable for `n` bytes.
+            return unsafe { strrchr_le32(s.as_ptr(), n, c) };
+        }
+        if n <= 128 {
+            // SAFETY: slice is readable for `n` bytes.
+            return unsafe { strrchr_short_neon(s.as_ptr(), n, c) };
+        }
+        strrchr_long_neon(s, c)
     }
-    if V::BYTES == 32 {
-        // SAFETY: only reached from the AVX2 instantiation.
-        return unsafe { strrchr_long_avx2(s, c) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n <= 4 * V::BYTES {
+            // SAFETY: slice is readable for `n` bytes.
+            return unsafe { strrchr_short::<V>(s.as_ptr(), n, c) };
+        }
+        if V::BYTES == 32 {
+            // SAFETY: only reached from the AVX2 instantiation.
+            return unsafe { strrchr_long_avx2(s, c) };
+        }
+        let len = strlen_g::<V>(s);
+        memrchr_g::<V>(&s[..len], c)
     }
-    let len = strlen_g::<V>(s);
-    memrchr_g::<V>(&s[..len], c)
 }
 
 #[inline(always)]
@@ -385,6 +509,7 @@ fn parse_set(set: &[u8]) -> SmallSet {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn span_large_avx2(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
@@ -393,6 +518,7 @@ unsafe fn span_large_avx2(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
     unsafe { span_avx2(s.as_ptr(), s.len(), &lut, member) }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
 fn span_large_sse2(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
@@ -402,13 +528,29 @@ fn span_large_sse2(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
     unsafe { span_scalar(s.as_ptr(), s.len(), &lut, member) }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn span_large_neon(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
+    let set = &set[..strlen_g::<uint8x16_t>(set)];
+    let lut = Lut::new(set, member);
+    // SAFETY: reads stay in [0, s.len()).
+    unsafe { span_neon(s.as_ptr(), s.len(), &lut, member) }
+}
+
 #[inline(always)]
 fn span_large<V: Vector>(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
-    if V::BYTES == 32 {
-        // SAFETY: only reached from the AVX2 instantiation.
-        unsafe { span_large_avx2(s, set, member) }
-    } else {
-        span_large_sse2(s, set, member)
+    #[cfg(target_arch = "x86_64")]
+    {
+        if V::BYTES == 32 {
+            // SAFETY: only reached from the AVX2 instantiation.
+            unsafe { span_large_avx2(s, set, member) }
+        } else {
+            span_large_sse2(s, set, member)
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        span_large_neon(s, set, member)
     }
 }
 
@@ -490,6 +632,7 @@ unsafe fn span_scalar(p: *const u8, n: usize, lut: &Lut, member: bool) -> Option
 }
 
 /// Nibble-table classifier state (AVX2).
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct Classes {
     ta: __m128i,
@@ -499,6 +642,7 @@ struct Classes {
 }
 
 /// Match mask (one bit per byte) for the 32 bytes at `q`.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn classify32(c: Classes, q: *const u8) -> u32 {
@@ -523,6 +667,7 @@ unsafe fn classify32(c: Classes, q: *const u8) -> u32 {
 }
 
 /// Match mask for the 16 bytes at `q`.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn classify16(c: Classes, q: *const u8) -> u32 {
@@ -539,6 +684,7 @@ unsafe fn classify16(c: Classes, q: *const u8) -> u32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn span_avx2(p: *const u8, n: usize, lut: &Lut, member: bool) -> Option<usize> {
@@ -574,6 +720,106 @@ unsafe fn span_avx2(p: *const u8, n: usize, lut: &Lut, member: bool) -> Option<u
             let m = classify32(c, p.add(n - 32));
             if m != 0 {
                 return Some(n - 32 + m.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+}
+
+/// Nibble-table classifier state (AArch64 NEON): a single 32-byte `vqtbl2q_u8`
+/// table plus a 16-byte bitmask table.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct NeonClasses {
+    tbl: uint8x16x2_t,
+    bits: uint8x16_t,
+}
+
+/// Returns a `0x00`/`0xFF` byte vector where `0xFF` means "stopping byte".
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn stop_vec16_neon(c: NeonClasses, q: *const u8) -> uint8x16_t {
+    // SAFETY: caller guarantees 16 readable bytes at `q`.
+    unsafe {
+        let v = vld1q_u8(q);
+        // `idx = (v & 0x0f) | ((v >> 7) << 4)` in 0..32 via `ushr` + `sli`.
+        let idx = vsliq_n_u8(v, vshrq_n_u8(v, 7), 4);
+        let t = vqtbl2q_u8(c.tbl, idx);
+        let bit = vqtbl1q_u8(c.bits, vshrq_n_u8(v, 4));
+        vtstq_u8(t, bit)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn span_neon(p: *const u8, n: usize, lut: &Lut, member: bool) -> Option<usize> {
+    static BIT_TABLE: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: every classified range lies in [0, n); the tables are 16 bytes.
+    unsafe {
+        if n < 16 {
+            return span_scalar(p, n, lut, member);
+        }
+        let mut ta = vld1q_u8(lut.a.as_ptr());
+        let mut tb = vld1q_u8(lut.b.as_ptr());
+        // `idx` is always in 0..32 and every `BIT_TABLE` entry has one bit set,
+        // so inverting `ta`/`tb` once makes `vtstq_u8` return `0xFF` on stopping
+        // bytes for both `strcspn`/`strpbrk` (`member`) and `strspn` (`!member`).
+        if !member {
+            ta = vmvnq_u8(ta);
+            tb = vmvnq_u8(tb);
+        }
+        let c = NeonClasses {
+            tbl: uint8x16x2_t(ta, tb),
+            bits: vld1q_u8(BIT_TABLE.as_ptr()),
+        };
+        let m = stop_vec16_neon(c, p).mask();
+        if !m.is_zero() {
+            return Some(m.first_byte());
+        }
+        if n <= 32 {
+            let m = stop_vec16_neon(c, p.add(n - 16)).mask();
+            return (!m.is_zero()).then(|| n - 16 + m.first_byte());
+        }
+        let m = stop_vec16_neon(c, p.add(16)).mask();
+        if !m.is_zero() {
+            return Some(16 + m.first_byte());
+        }
+        // Align `p + i` up to 32 bytes so paired `ldp q, q` loads in the 64B
+        // loop never straddle a 32B/64B boundary.
+        let mut i = 32 - (p.addr() & 31);
+        while i + 64 <= n {
+            let v0 = stop_vec16_neon(c, p.add(i));
+            let v1 = stop_vec16_neon(c, p.add(i + 16));
+            let v2 = stop_vec16_neon(c, p.add(i + 32));
+            let v3 = stop_vec16_neon(c, p.add(i + 48));
+            if v0.or(v1).or(v2.or(v3)).any_nonzero() {
+                let m0 = v0.mask();
+                if !m0.is_zero() {
+                    return Some(i + m0.first_byte());
+                }
+                let m1 = v1.mask();
+                if !m1.is_zero() {
+                    return Some(i + 16 + m1.first_byte());
+                }
+                let m2 = v2.mask();
+                if !m2.is_zero() {
+                    return Some(i + 32 + m2.first_byte());
+                }
+                return Some(i + 48 + v3.mask().first_byte());
+            }
+            i += 64;
+        }
+        while i + 16 <= n {
+            let m = stop_vec16_neon(c, p.add(i)).mask();
+            if !m.is_zero() {
+                return Some(i + m.first_byte());
+            }
+            i += 16;
+        }
+        if i < n {
+            let m = stop_vec16_neon(c, p.add(n - 16)).mask();
+            if !m.is_zero() {
+                return Some(n - 16 + m.first_byte());
             }
         }
         None

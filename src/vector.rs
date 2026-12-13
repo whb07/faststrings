@@ -596,7 +596,7 @@ impl Vector for uint8x16_t {
 
     #[inline(always)]
     unsafe fn fill(d: *mut u8, c: u8, n: usize) {
-        unsafe { crate::memset::memset(d, c, n) };
+        unsafe { crate::raw::memset(d, c, n) };
     }
 
     #[inline(always)]

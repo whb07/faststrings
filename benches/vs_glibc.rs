@@ -15,11 +15,21 @@
 //!   taskset -c 2 cargo bench --bench vs_glibc -- strcmp       # substring filter
 //!   taskset -c 2 cargo bench --bench vs_glibc -- --wide       # wide input-length matrix
 //!   FASTSTRINGS_BENCH_WIDE=1 taskset -c 2 cargo bench --bench vs_glibc
+//!   taskset -c 2 cargo bench --bench vs_glibc -- --small      # only the size mixes
 //! This measures the generic x86-64 build that downstream crates get (AVX2
 //! detected at run time); add RUSTFLAGS="-C target-cpu=x86-64-v3" to measure
 //! a build with AVX2 enabled at compile time.
 //! FASTSTRINGS_MAX_RATIO=<r> exits non-zero when any median ratio exceeds r.
 //! FASTSTRINGS_BENCH_SAMPLE_US=<us> overrides the per-sample target (default 400).
+//!
+//! Besides the fixed-size cases, every commonly used function has a "mix"
+//! case: each call takes the next entry of a 4096-entry table of sizes (and
+//! offsets, hit positions, ...) drawn from the heavily small-skewed,
+//! multimodal distributions that production profiles of these functions
+//! report (most calls under 64 bytes; comparisons that usually differ within
+//! the first few bytes). Unlike a fixed-size case, the size-class branches of
+//! both implementations are not perfectly predicted there. The name of each
+//! mix case gives the median and 90th-percentile size of its table.
 //!
 //! Buffers are hot in cache. Source and destination sit 2 KiB apart modulo
 //! 4 KiB (no 4K aliasing) unless a case says otherwise.
@@ -88,11 +98,13 @@ const DEFAULT_SAMPLE_US: u64 = 400;
 struct Row {
     group: &'static str,
     ratio: f64,
+    mix: bool,
 }
 
 struct Bench {
     filter: Option<String>,
     wide: bool,
+    small_only: bool,
     sample: Duration,
     rows: Vec<Row>,
 }
@@ -161,7 +173,11 @@ impl Bench {
             ratios[REPEATS / 4],
             ratios[3 * REPEATS / 4],
         );
-        self.rows.push(Row { group, ratio });
+        self.rows.push(Row {
+            group,
+            ratio,
+            mix: name.starts_with("mix"),
+        });
     }
 }
 
@@ -217,6 +233,10 @@ fn main() {
         || std::env::var("FASTSTRINGS_BENCH_WIDE")
             .ok()
             .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+    let small_only = args.iter().any(|a| a == "--small")
+        || std::env::var("FASTSTRINGS_BENCH_SMALL")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
     let filter = args.into_iter().find(|a| !a.starts_with('-'));
     let sample_us = std::env::var("FASTSTRINGS_BENCH_SAMPLE_US")
         .ok()
@@ -226,6 +246,7 @@ fn main() {
     let mut b = Bench {
         filter,
         wide,
+        small_only,
         sample: Duration::from_micros(sample_us),
         rows: Vec::new(),
     };
@@ -239,13 +260,25 @@ fn main() {
         } else {
             "run-time dispatch"
         },
-        if wide { "wide" } else { "default" },
+        if small_only {
+            "size-mix"
+        } else if wide {
+            "wide"
+        } else {
+            "default"
+        },
         REPEATS
     );
     #[cfg(target_arch = "aarch64")]
     println!(
         "faststrings vs glibc — AArch64 NEON (compile time), {} suite, {} samples/case, median per call",
-        if wide { "wide" } else { "default" },
+        if small_only {
+            "size-mix"
+        } else if wide {
+            "wide"
+        } else {
+            "default"
+        },
         REPEATS
     );
     println!(
@@ -253,12 +286,15 @@ fn main() {
         "case", "glibc ns", "fast ns", "ratio", "IQR"
     );
 
-    let arena = Arena::new();
-    mem_benches(&mut b, &arena);
-    drop(arena);
-    str_benches(&mut b);
-    search_benches(&mut b);
-    wide_benches(&mut b);
+    if !b.small_only {
+        let arena = Arena::new();
+        mem_benches(&mut b, &arena);
+        drop(arena);
+        str_benches(&mut b);
+        search_benches(&mut b);
+        wide_benches(&mut b);
+    }
+    mix_benches(&mut b);
 
     // Summary.
     let rows = &b.rows;
@@ -285,6 +321,17 @@ fn main() {
     for g in groups {
         let mut it = rows.iter().filter(|r| r.group == g).map(|r| r.ratio);
         print!("{g}={:.2} ", geo(&mut it));
+    }
+    let mixes = rows.iter().filter(|r| r.mix);
+    let (mix_n, mix_loss) = (
+        mixes.clone().count(),
+        mixes.clone().filter(|r| r.ratio > 1.05).count(),
+    );
+    if mix_n > 0 {
+        print!(
+            "\nsize mixes: {mix_n} cases, {mix_loss} slower; geometric-mean ratio {:.3}",
+            geo(&mut mixes.map(|r| r.ratio))
+        );
     }
     println!("\nwall time {:.1}s", start.elapsed().as_secs_f64());
 
@@ -1293,4 +1340,556 @@ fn wide_benches(b: &mut Bench) {
             bb(g_str(bb(flat.as_ptr()), adv.as_ptr()));
         },
     );
+}
+
+// ---------------------------------------------------------------------------
+// Size mixes
+// ---------------------------------------------------------------------------
+
+/// Entries per mix table (a power of two). Large enough that the branch
+/// predictor cannot simply replay the size sequence.
+const MIX: usize = 4096;
+/// Distinct inputs a string mix draws from (keeps the data in L1/L2).
+const POOL: usize = 256;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        ((self.next() >> 16) % n.max(1) as u64) as usize
+    }
+    fn unit(&mut self) -> f64 {
+        ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+    fn chance(&mut self, p: f64) -> bool {
+        self.unit() < p
+    }
+    /// Log-normal size with the given median and 90th percentile.
+    fn lognormal(&mut self, median: f64, p90: f64, cap: usize) -> usize {
+        let sigma = (p90 / median).ln() / 1.2816;
+        let z = (-2.0 * self.unit().ln()).sqrt() * (std::f64::consts::TAU * self.unit()).cos();
+        ((median * (sigma * z).exp()).round() as usize).min(cap)
+    }
+    fn letter(&mut self) -> u8 {
+        b'a' + self.below(23) as u8
+    }
+    /// `memcpy`/`memmove`: struct- and string-header-sized spikes over a
+    /// long tail.
+    fn copy_size(&mut self) -> usize {
+        if self.chance(0.35) {
+            [4, 8, 16, 24, 32][self.below(5)]
+        } else {
+            self.lognormal(12.0, 110.0, 4096)
+        }
+    }
+    /// `memset`: small initializations, plus a long tail.
+    fn set_size(&mut self) -> usize {
+        if self.chance(0.25) {
+            [8, 16, 32, 64][self.below(4)]
+        } else {
+            self.lognormal(24.0, 256.0, 4096)
+        }
+    }
+    /// String length: identifiers, keys, headers, paths.
+    fn str_len(&mut self) -> usize {
+        self.lognormal(16.0, 100.0, 2048)
+    }
+}
+
+/// `"med M p90 P"` (median and 90th percentile) of a list of sizes.
+fn spread(sizes: impl Iterator<Item = usize>) -> String {
+    let mut v: Vec<usize> = sizes.collect();
+    v.sort_unstable();
+    format!("med {} p90 {}", v[v.len() / 2], v[v.len() * 9 / 10])
+}
+
+/// One mix case: each call gets the next table index.
+fn mix_case(
+    b: &mut Bench,
+    group: &'static str,
+    what: &str,
+    mut fast: impl FnMut(usize),
+    mut libc: impl FnMut(usize),
+) {
+    let (mut i, mut j) = (0usize, 0usize);
+    b.case(
+        group,
+        &format!("mix {what}"),
+        || {
+            fast(i);
+            i = (i + 1) & (MIX - 1);
+        },
+        || {
+            libc(j);
+            j = (j + 1) & (MIX - 1);
+        },
+    );
+}
+
+/// `POOL` byte strings packed into one arena (so their alignments vary), and
+/// the order in which a mix visits them.
+struct Pool {
+    arena: Vec<u8>,
+    /// `(start, len)`; `len` excludes the terminating NUL every entry has.
+    at: Vec<(usize, usize)>,
+    order: Vec<u16>,
+}
+impl Pool {
+    /// `fill(rng, out)` appends one string (without NUL) to `out`.
+    fn new(seed: u64, mut fill: impl FnMut(&mut Rng, &mut Vec<u8>)) -> Self {
+        let mut rng = Rng(seed);
+        let (mut arena, mut at) = (Vec::new(), Vec::new());
+        for _ in 0..POOL {
+            let start = arena.len();
+            fill(&mut rng, &mut arena);
+            at.push((start, arena.len() - start));
+            arena.push(0);
+        }
+        let order = (0..MIX).map(|_| rng.below(POOL) as u16).collect();
+        Pool { arena, at, order }
+    }
+    /// `(pointer, len)` of the string visited at table index `i`.
+    fn get(&self, i: usize) -> (*const u8, usize) {
+        let (start, len) = self.at[self.order[i] as usize];
+        (unsafe { self.arena.as_ptr().add(start) }, len)
+    }
+    fn spread(&self) -> String {
+        spread(self.order.iter().map(|&k| self.at[k as usize].1))
+    }
+}
+
+fn text_into(rng: &mut Rng, out: &mut Vec<u8>, n: usize) {
+    for _ in 0..n {
+        let c = rng.letter();
+        out.push(c);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn mix_benches(b: &mut Bench) {
+    let sl = |p: *const u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
+
+    // --- memcpy / memmove / memset: raw kernels on fixed 8 KiB buffers ----
+    let src = text(8192, 21);
+    let mut dst = vec![0u8; 8192];
+    let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    // (size, source offset, destination offset)
+    let copies: Vec<(u32, u8, u8)> = (0..MIX)
+        .map(|_| {
+            (
+                rng.copy_size() as u32,
+                rng.below(64) as u8,
+                rng.below(64) as u8,
+            )
+        })
+        .collect();
+    let f_cpy = bb(fs::raw::memcpy as unsafe fn(*mut u8, *const u8, usize) -> *mut u8);
+    let g_cpy =
+        bb(memcpy as unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void);
+    mix_case(
+        b,
+        "memcpy",
+        &spread(copies.iter().map(|c| c.0 as usize)),
+        |i| unsafe {
+            let (n, so, d_o) = copies[i];
+            bb(f_cpy(dp.add(d_o as usize), sp.add(so as usize), n as usize));
+        },
+        |i| unsafe {
+            let (n, so, d_o) = copies[i];
+            bb(g_cpy(
+                dp.add(d_o as usize).cast(),
+                sp.add(so as usize).cast(),
+                n as usize,
+            ));
+        },
+    );
+    // memmove inside one buffer: the source starts 1..=32 bytes before or
+    // after the destination, so most calls overlap.
+    let moves: Vec<(u32, u8, i8)> = (0..MIX)
+        .map(|_| {
+            let shift = 1 + rng.below(32) as i8;
+            (
+                rng.copy_size() as u32,
+                rng.below(64) as u8,
+                if rng.chance(0.5) { shift } else { -shift },
+            )
+        })
+        .collect();
+    let f_mov = bb(fs::raw::memmove as unsafe fn(*mut u8, *const u8, usize) -> *mut u8);
+    let g_mov =
+        bb(memmove as unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void);
+    mix_case(
+        b,
+        "memmove",
+        &format!(
+            "{}, overlapping",
+            spread(moves.iter().map(|c| c.0 as usize))
+        ),
+        |i| unsafe {
+            let (n, o, shift) = moves[i];
+            let d = dp.add(64 + o as usize);
+            bb(f_mov(d, d.offset(shift as isize), n as usize));
+        },
+        |i| unsafe {
+            let (n, o, shift) = moves[i];
+            let d = dp.add(64 + o as usize);
+            bb(g_mov(d.cast(), d.offset(shift as isize).cast(), n as usize));
+        },
+    );
+    let sets: Vec<(u32, u8)> = (0..MIX)
+        .map(|_| (rng.set_size() as u32, rng.below(64) as u8))
+        .collect();
+    let f_set = bb(fs::raw::memset as unsafe fn(*mut u8, u8, usize) -> *mut u8);
+    let g_set = bb(memset as unsafe extern "C" fn(*mut c_void, c_int, usize) -> *mut c_void);
+    mix_case(
+        b,
+        "memset",
+        &spread(sets.iter().map(|c| c.0 as usize)),
+        |i| unsafe {
+            let (n, o) = sets[i];
+            bb(f_set(dp.add(o as usize), 0, n as usize));
+        },
+        |i| unsafe {
+            let (n, o) = sets[i];
+            bb(g_set(dp.add(o as usize).cast(), 0, n as usize));
+        },
+    );
+
+    // --- comparisons: half differ within the first 8 bytes, half are equal -
+    // Two pools with identical layout; `b` differs from `a` where noted.
+    let mut diff_at: Vec<Option<usize>> = Vec::new();
+    let pa = Pool::new(31, |rng, out| {
+        let equal = rng.chance(0.5);
+        let n = if equal {
+            rng.lognormal(24.0, 56.0, 256).max(1)
+        } else {
+            rng.lognormal(24.0, 128.0, 1024).max(1)
+        };
+        diff_at.push((!equal).then(|| rng.below(n.min(8))));
+        text_into(rng, out, n);
+    });
+    let variant = |upper: bool| {
+        let mut arena = pa.arena.clone();
+        for (k, &(start, len)) in pa.at.iter().enumerate() {
+            if upper {
+                arena[start..start + len].make_ascii_uppercase();
+            }
+            if let Some(p) = diff_at[k] {
+                arena[start + p] = b'#';
+            }
+        }
+        arena
+    };
+    let (pb, pb_upper) = (variant(false), variant(true));
+    let other =
+        |arena: &Vec<u8>, i: usize| unsafe { arena.as_ptr().add(pa.at[pa.order[i] as usize].0) };
+    let what = format!("{}, half differ <8", pa.spread());
+    let f_mcmp = bb(fs::mem::memcmp as fn(&[u8], &[u8]) -> i32);
+    let g_mcmp = bb(memcmp as unsafe extern "C" fn(*const c_void, *const c_void, usize) -> c_int);
+    mix_case(
+        b,
+        "memcmp",
+        &what,
+        |i| {
+            let (x, n) = pa.get(i);
+            bb(f_mcmp(bb(sl(x, n)), bb(sl(other(&pb, i), n))));
+        },
+        |i| unsafe {
+            let (x, n) = pa.get(i);
+            bb(g_mcmp(bb(x).cast(), bb(other(&pb, i)).cast(), n));
+        },
+    );
+    let f_scmp = bb(fs::str::strcmp as fn(&[u8], &[u8]) -> i32);
+    let g_scmp = bb(strcmp as unsafe extern "C" fn(*const c_char, *const c_char) -> c_int);
+    mix_case(
+        b,
+        "strcmp",
+        &what,
+        |i| {
+            let (x, n) = pa.get(i);
+            bb(f_scmp(bb(sl(x, n + 1)), bb(sl(other(&pb, i), n + 1))));
+        },
+        |i| unsafe {
+            let (x, _) = pa.get(i);
+            bb(g_scmp(bb(x).cast(), bb(other(&pb, i)).cast()));
+        },
+    );
+    let f_sncmp = bb(fs::str::strncmp as fn(&[u8], &[u8], usize) -> i32);
+    let g_sncmp = bb(strncmp as unsafe extern "C" fn(*const c_char, *const c_char, usize) -> c_int);
+    mix_case(
+        b,
+        "strncmp",
+        &format!("{what}, n=64"),
+        |i| {
+            let (x, n) = pa.get(i);
+            bb(f_sncmp(bb(sl(x, n + 1)), bb(sl(other(&pb, i), n + 1)), 64));
+        },
+        |i| unsafe {
+            let (x, _) = pa.get(i);
+            bb(g_sncmp(bb(x).cast(), bb(other(&pb, i)).cast(), 64));
+        },
+    );
+    let f_ccmp = bb(fs::str::strcasecmp as fn(&[u8], &[u8]) -> i32);
+    let g_ccmp = bb(strcasecmp as unsafe extern "C" fn(*const c_char, *const c_char) -> c_int);
+    mix_case(
+        b,
+        "strcasecmp",
+        &what,
+        |i| {
+            let (x, n) = pa.get(i);
+            bb(f_ccmp(bb(sl(x, n + 1)), bb(sl(other(&pb_upper, i), n + 1))));
+        },
+        |i| unsafe {
+            let (x, _) = pa.get(i);
+            bb(g_ccmp(bb(x).cast(), bb(other(&pb_upper, i)).cast()));
+        },
+    );
+
+    // --- strlen / strnlen / strcpy ---------------------------------------
+    let ps = Pool::new(41, |rng, out| {
+        let n = rng.str_len();
+        text_into(rng, out, n);
+    });
+    let what = ps.spread();
+    let f_len = bb(fs::str::strlen as fn(&[u8]) -> usize);
+    let g_len = bb(strlen as unsafe extern "C" fn(*const c_char) -> usize);
+    mix_case(
+        b,
+        "strlen",
+        &what,
+        |i| {
+            let (x, n) = ps.get(i);
+            bb(f_len(bb(sl(x, n + 1))));
+        },
+        |i| unsafe {
+            bb(g_len(bb(ps.get(i).0).cast()));
+        },
+    );
+    let f_nlen = bb(fs::str::strnlen as fn(&[u8], usize) -> usize);
+    let g_nlen = bb(strnlen as unsafe extern "C" fn(*const c_char, usize) -> usize);
+    mix_case(
+        b,
+        "strnlen",
+        &format!("{what}, max 256"),
+        |i| {
+            let (x, n) = ps.get(i);
+            bb(f_nlen(bb(sl(x, n + 1)), 256));
+        },
+        |i| unsafe {
+            bb(g_nlen(bb(ps.get(i).0).cast(), 256));
+        },
+    );
+    let f_scpy = bb(fs::str::strcpy as fn(&mut [u8], &[u8]) -> usize);
+    let g_scpy = bb(strcpy as unsafe extern "C" fn(*mut c_char, *const c_char) -> *mut c_char);
+    mix_case(
+        b,
+        "strcpy",
+        &what,
+        |i| {
+            let (x, n) = ps.get(i);
+            bb(f_scpy(
+                bb(unsafe { std::slice::from_raw_parts_mut(dp, 4096) }),
+                bb(sl(x, n + 1)),
+            ));
+        },
+        |i| unsafe {
+            bb(g_scpy(bb(dp).cast(), bb(ps.get(i).0).cast()));
+        },
+    );
+
+    // --- character searches: the byte is present in 70% of the inputs -----
+    let pc = Pool::new(51, |rng, out| {
+        let n = rng.str_len();
+        let start = out.len();
+        text_into(rng, out, n);
+        if n > 0 && rng.chance(0.7) {
+            out[start + rng.below(n)] = b'#';
+        }
+    });
+    let what = format!("{}, 70% hit", pc.spread());
+    let f_mchr = bb(fs::mem::memchr as fn(&[u8], u8) -> Option<usize>);
+    let g_mchr = bb(memchr as unsafe extern "C" fn(*const c_void, c_int, usize) -> *mut c_void);
+    mix_case(
+        b,
+        "memchr",
+        &what,
+        |i| {
+            let (x, n) = pc.get(i);
+            bb(f_mchr(bb(sl(x, n)), b'#'));
+        },
+        |i| unsafe {
+            let (x, n) = pc.get(i);
+            bb(g_mchr(bb(x).cast(), b'#' as c_int, n));
+        },
+    );
+    let f_mrchr = bb(fs::mem::memrchr as fn(&[u8], u8) -> Option<usize>);
+    let g_mrchr = bb(memrchr as unsafe extern "C" fn(*const c_void, c_int, usize) -> *mut c_void);
+    mix_case(
+        b,
+        "memrchr",
+        &what,
+        |i| {
+            let (x, n) = pc.get(i);
+            bb(f_mrchr(bb(sl(x, n)), b'#'));
+        },
+        |i| unsafe {
+            let (x, n) = pc.get(i);
+            bb(g_mrchr(bb(x).cast(), b'#' as c_int, n));
+        },
+    );
+    let f_schr = bb(fs::search::strchr as fn(&[u8], u8) -> Option<usize>);
+    let g_schr = bb(strchr as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_char);
+    mix_case(
+        b,
+        "strchr",
+        &what,
+        |i| {
+            let (x, n) = pc.get(i);
+            bb(f_schr(bb(sl(x, n + 1)), b'#'));
+        },
+        |i| unsafe {
+            bb(g_schr(bb(pc.get(i).0).cast(), b'#' as c_int));
+        },
+    );
+    // Paths: a '/' every few characters, the last component is the target.
+    let pp = Pool::new(61, |rng, out| {
+        let n = rng.lognormal(32.0, 110.0, 1024);
+        let mut next = rng.below(4);
+        for k in 0..n {
+            if k == next {
+                out.push(b'/');
+                next = k + 2 + rng.below(12);
+            } else {
+                let c = rng.letter();
+                out.push(c);
+            }
+        }
+    });
+    let f_srchr = bb(fs::search::strrchr as fn(&[u8], u8) -> Option<usize>);
+    let g_srchr = bb(strrchr as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_char);
+    mix_case(
+        b,
+        "strrchr",
+        &format!("paths, {}", pp.spread()),
+        |i| {
+            let (x, n) = pp.get(i);
+            bb(f_srchr(bb(sl(x, n + 1)), b'/'));
+        },
+        |i| unsafe {
+            bb(g_srchr(bb(pp.get(i).0).cast(), b'/' as c_int));
+        },
+    );
+
+    // --- strcspn: a "key=value;" token scan -------------------------------
+    let pt = Pool::new(71, |rng, out| {
+        let n = rng.lognormal(8.0, 28.0, 256);
+        text_into(rng, out, n);
+        out.push(if rng.chance(0.5) { b'=' } else { b';' });
+        let rest = rng.below(16);
+        text_into(rng, out, rest);
+    });
+    let f_cspn = bb(fs::search::strcspn as fn(&[u8], &[u8]) -> usize);
+    let g_cspn = bb(strcspn as unsafe extern "C" fn(*const c_char, *const c_char) -> usize);
+    mix_case(
+        b,
+        "strcspn",
+        &format!("tokens, {}", pt.spread()),
+        |i| {
+            let (x, n) = pt.get(i);
+            bb(f_cspn(bb(sl(x, n + 1)), b"=;\0"));
+        },
+        |i| unsafe {
+            bb(g_cspn(bb(pt.get(i).0).cast(), c"=;".as_ptr()));
+        },
+    );
+
+    // --- strstr: short haystacks, 3..=8 byte needles, 70% present ---------
+    let mut needles: Vec<[u8; 9]> = Vec::new();
+    let ph = Pool::new(81, |rng, out| {
+        let n = rng.lognormal(40.0, 200.0, 2048).max(8);
+        let start = out.len();
+        text_into(rng, out, n);
+        let m = 3 + rng.below(6);
+        let mut nd = [0u8; 9];
+        if rng.chance(0.7) {
+            let at = start + rng.below(n - m + 1);
+            nd[..m].copy_from_slice(&out[at..at + m]);
+        } else {
+            nd[..m].fill(b'#');
+        }
+        needles.push(nd);
+    });
+    let needle = |i: usize| {
+        let nd = &needles[ph.order[i] as usize];
+        &nd[..=nd.iter().position(|&c| c == 0).unwrap()]
+    };
+    let f_str = bb(fs::search::strstr as fn(&[u8], &[u8]) -> Option<usize>);
+    let g_str = bb(strstr as unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char);
+    mix_case(
+        b,
+        "strstr",
+        &format!("{}, 3-8B needle", ph.spread()),
+        |i| {
+            let (x, n) = ph.get(i);
+            bb(f_str(bb(sl(x, n + 1)), bb(needle(i))));
+        },
+        |i| unsafe {
+            bb(g_str(bb(ph.get(i).0).cast(), bb(needle(i)).as_ptr().cast()));
+        },
+    );
+
+    // --- wide strings -----------------------------------------------------
+    let mut wrng = Rng(91);
+    let (mut warena, mut wat): (Vec<W>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+    for _ in 0..POOL {
+        let n = wrng.lognormal(12.0, 64.0, 1024);
+        wat.push((warena.len(), n));
+        warena.extend((0..n).map(|_| wrng.letter() as W));
+        warena.push(0);
+    }
+    let worder: Vec<u16> = (0..MIX).map(|_| wrng.below(POOL) as u16).collect();
+    let wcopy = warena.clone();
+    let wget = |arena: &[W], i: usize| -> *const W {
+        unsafe { arena.as_ptr().add(wat[worder[i] as usize].0) }
+    };
+    let wlen = |i: usize| wat[worder[i] as usize].1 + 1;
+    let wsl = |p: *const W, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
+    let what = spread(worder.iter().map(|&k| wat[k as usize].1));
+    let f_wlen = bb(fs::wide::wcslen as fn(&[W]) -> usize);
+    let g_wlen = bb(wcslen as unsafe extern "C" fn(*const W) -> usize);
+    mix_case(
+        b,
+        "wcslen",
+        &what,
+        |i| {
+            bb(f_wlen(bb(wsl(wget(&warena, i), wlen(i)))));
+        },
+        |i| unsafe {
+            bb(g_wlen(bb(wget(&warena, i))));
+        },
+    );
+    let f_wcmp = bb(fs::wide::wcscmp as fn(&[W], &[W]) -> i32);
+    let g_wcmp = bb(wcscmp as unsafe extern "C" fn(*const W, *const W) -> c_int);
+    mix_case(
+        b,
+        "wcscmp",
+        &format!("{what}, equal"),
+        |i| {
+            let n = wlen(i);
+            bb(f_wcmp(
+                bb(wsl(wget(&warena, i), n)),
+                bb(wsl(wget(&wcopy, i), n)),
+            ));
+        },
+        |i| unsafe {
+            bb(g_wcmp(bb(wget(&warena, i)), bb(wget(&wcopy, i))));
+        },
+    );
+    drop(dst);
 }

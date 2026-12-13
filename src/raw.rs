@@ -38,7 +38,8 @@ pub unsafe fn memmove(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {
 /// # Safety
 ///
 /// `dest` must be valid for writes of `n` bytes.
-#[inline(always)]
+#[cfg_attr(target_arch = "aarch64", inline)]
+#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
 pub unsafe fn memset(dest: *mut u8, c: u8, n: usize) -> *mut u8 {
     // SAFETY: forwarded from the caller.
     unsafe { crate::memset::memset(dest, c, n) }
@@ -275,17 +276,20 @@ mod aarch64_memcmp {
                 return memcmp_lt16(a, b, n);
             }
 
-            // Equal inputs are the fall-through path of every class; the
-            // mismatch resolution sits out of line behind one branch.
+            // The first 16 bytes are compared before any further size
+            // dispatch: comparisons that fail usually fail right there, and
+            // those calls then never reach the size-class branches (which
+            // are hard to predict when sizes vary).
+            if vec_nonzero(veorq_u8(vld1q_u8(a), vld1q_u8(b))) {
+                out_of_line();
+                return cmp16_ne(a, b).unwrap_or(0);
+            }
+            // From here on equal inputs are the fall-through path of every
+            // class; the mismatch resolution sits out of line.
             if n <= 32 {
                 let (ta, tb) = (a.add(n - 16), b.add(n - 16));
-                let d0 = veorq_u8(vld1q_u8(a), vld1q_u8(b));
-                let d1 = veorq_u8(vld1q_u8(ta), vld1q_u8(tb));
-                if vec_nonzero(vorrq_u8(d0, d1)) {
+                if vec_nonzero(veorq_u8(vld1q_u8(ta), vld1q_u8(tb))) {
                     out_of_line();
-                    if let Some(d) = cmp16_ne(a, b) {
-                        return d;
-                    }
                     return cmp16_ne(ta, tb).unwrap_or(0);
                 }
                 return 0;
@@ -293,18 +297,14 @@ mod aarch64_memcmp {
             if n <= 64 {
                 out_of_line();
                 let (ta, tb) = (a.add(n - 32), b.add(n - 32));
-                let d0 = veorq_u8(load_q_off::<0>(a), load_q_off::<0>(b));
                 let d1 = veorq_u8(load_q_off::<16>(a), load_q_off::<16>(b));
                 let d2 = veorq_u8(load_q_off::<0>(ta), load_q_off::<0>(tb));
                 let d3 = veorq_u8(load_q_off::<16>(ta), load_q_off::<16>(tb));
-                if vec_nonzero(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) {
+                if vec_nonzero(vorrq_u8(d1, vorrq_u8(d2, d3))) {
                     out_of_line();
                     // In this order the first unequal block holds the first
                     // mismatch (the tail blocks may start before byte 32,
                     // but then everything before it is already equal).
-                    if let Some(d) = cmp16_ne(a, b) {
-                        return d;
-                    }
                     if let Some(d) = cmp16_ne(a.add(16), b.add(16)) {
                         return d;
                     }
@@ -363,12 +363,9 @@ mod aarch64_memcmp {
                 return 0;
             }
 
-            // Large buffers (`n > 256`): check `[0..32)` via GPR `ldp` for fast
+            // Large buffers (`n > 256`): check `[16..32)` via GPR `ldp` for fast
             // early-mismatch exit (`differ@0..31`), then align `pa` to 32B and
             // stream 64B NEON chunks (`ldp q, q` on `pa`, unpaired `ldr q` on `pb`).
-            if let Some(d) = cmp16_ne(a, b) {
-                return d;
-            }
             if let Some(d) = cmp16_ne(a.add(16), b.add(16)) {
                 return d;
             }

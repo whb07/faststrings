@@ -1229,6 +1229,32 @@ impl Scan for Eq {
     #[inline(always)]
     unsafe fn small_last(self, n: usize) -> Option<usize> {
         let (p, c) = (self.p, self.c);
+        // One vector test per size class (see `small_pairs`), so varying
+        // small sizes leave few branches to mispredict.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: reads stay inside [0, n).
+        unsafe {
+            if n >= 8 {
+                let x = pair8(p, n);
+                let m = self.test(x, x).mask();
+                let i = (m | 1).last_elem(1);
+                return (m != 0).then_some(if i >= 8 { i + n - 16 } else { i });
+            }
+            if n >= 4 {
+                let x = pair4(p, n);
+                let m = self.test(x, x).mask().low_bytes(8);
+                let i = (m | 1).last_elem(1);
+                return (m != 0).then_some(if i >= 4 { i + n - 8 } else { i });
+            }
+            if n == 0 {
+                return None;
+            }
+            let (mid, end) = (n >> 1, n - 1);
+            let (h0, h1, h2) = (*p == c, *p.add(mid) == c, *p.add(end) == c);
+            let early = if h1 { mid } else { 0 };
+            (h0 | h1 | h2).then_some(if h2 { end } else { early })
+        }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: reads stay inside [0, n).
         unsafe {
             if n >= 8 {

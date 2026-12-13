@@ -3,6 +3,8 @@
 //! A string is the bytes of the slice before its first NUL, or the whole
 //! slice when there is none; positions past the end of a slice read as NUL.
 
+#[cfg(target_arch = "aarch64")]
+use crate::arch::out_of_line;
 use crate::arch::simd_api;
 use crate::mem::{copy_g, fill_g};
 use crate::memcpy::copy_tiny;
@@ -401,28 +403,32 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
         let v = V::load(s);
         let z = v.eq8(zero).mask();
         if !z.is_zero() {
+            out_of_line();
             return finish_first_nul(d, s, v, z);
         }
         v.store(d);
+        // Every class sits out of line behind one taken branch, and inside
+        // a class the NUL-in-the-last-vector case falls through.
         if m <= 32 {
+            out_of_line();
             return copy_str_tail::<V>(d, s, m, zero, 0);
         }
-        if m <= 80 {
+        if m <= 48 {
+            out_of_line();
             let v1 = V::load(s.add(16));
-            if m <= 48 {
-                if !v1.has_zero_u8() {
-                    v1.store(d.add(16));
-                    return copy_str_tail::<V>(d, s, m, zero, 0);
-                }
+            if v1.has_zero_u8() {
+                out_of_line();
                 return finish_nul::<V>(d, s, 16, v1.eq8(zero).mask());
             }
+            v1.store(d.add(16));
+            return copy_str_tail::<V>(d, s, m, zero, 0);
+        }
+        if m <= 64 {
+            out_of_line();
+            let v1 = V::load(s.add(16));
             let v2 = V::load(s.add(32));
-            if m <= 64 {
-                if !v1.min_u8(v2).has_zero_u8() {
-                    v1.store(d.add(16));
-                    v2.store(d.add(32));
-                    return copy_str_tail::<V>(d, s, m, zero, 0);
-                }
+            if v1.min_u8(v2).has_zero_u8() {
+                out_of_line();
                 let z1 = v1.eq8(zero).mask();
                 if !z1.is_zero() {
                     return finish_nul::<V>(d, s, 16, z1);
@@ -430,26 +436,36 @@ unsafe fn copy_str_raw<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
                 v1.store(d.add(16));
                 return finish_nul::<V>(d, s, 32, v2.eq8(zero).mask());
             }
+            v1.store(d.add(16));
+            v2.store(d.add(32));
+            return copy_str_tail::<V>(d, s, m, zero, 0);
+        }
+        if m <= 80 {
+            out_of_line();
+            let v1 = V::load(s.add(16));
+            let v2 = V::load(s.add(32));
             let v3 = V::load(s.add(48));
-            if !v1.min_u8(v2).min_u8(v3).has_zero_u8() {
+            if v1.min_u8(v2).min_u8(v3).has_zero_u8() {
+                out_of_line();
+                let z1 = v1.eq8(zero).mask();
+                if !z1.is_zero() {
+                    return finish_nul::<V>(d, s, 16, z1);
+                }
                 v1.store(d.add(16));
+                let z2 = v2.eq8(zero).mask();
+                if !z2.is_zero() {
+                    return finish_nul::<V>(d, s, 32, z2);
+                }
                 v2.store(d.add(32));
-                v3.store(d.add(48));
-                return copy_str_tail::<V>(d, s, m, zero, 0);
-            }
-            let z1 = v1.eq8(zero).mask();
-            if !z1.is_zero() {
-                return finish_nul::<V>(d, s, 16, z1);
+                return finish_nul::<V>(d, s, 48, v3.eq8(zero).mask());
             }
             v1.store(d.add(16));
-            let z2 = v2.eq8(zero).mask();
-            if !z2.is_zero() {
-                return finish_nul::<V>(d, s, 32, z2);
-            }
             v2.store(d.add(32));
-            return finish_nul::<V>(d, s, 48, v3.eq8(zero).mask());
+            v3.store(d.add(48));
+            return copy_str_tail::<V>(d, s, m, zero, 0);
         }
         if m <= 144 {
+            out_of_line();
             if let Some(j) = copy_4vec_at(d, s, 16, m) {
                 return j;
             }
@@ -692,6 +708,61 @@ unsafe fn copy_str_small(d: *mut u8, s: *const u8, m: usize) -> usize {
     }
 }
 
+/// AArch64 `8 <= m < 16` (`W = u64`) and `4 <= m < 8` (`W = u32`): one
+/// checked head word, then the tail word.
+///
+/// When the NUL is the last byte (or absent) the tail is stored at the fixed
+/// offset `m - W`. Only a NUL in the middle uses an address computed from the
+/// data: a store whose address resolves late stalls loads that read the
+/// destination soon afterwards (`strcat`, or `strlen` on the copy).
+#[cfg(target_arch = "aarch64")]
+macro_rules! copy_str_words {
+    ($d:ident, $s:ident, $m:ident, $ty:ty, $has_zero:ident) => {{
+        const W: usize = core::mem::size_of::<$ty>();
+        let x0 = core::ptr::read_unaligned($s.cast::<$ty>());
+        if $has_zero(x0) != 0 {
+            out_of_line();
+            return copy_str_small($d, $s, $m);
+        }
+        core::ptr::write_unaligned($d.cast::<$ty>(), x0);
+        let off = $m - W;
+        let x1 = core::ptr::read_unaligned($s.add(off).cast::<$ty>());
+        // A tail word without a NUL gives `off + W == m`.
+        let r = off + ($has_zero(x1).trailing_zeros() >> 3) as usize;
+        if r + 1 >= $m {
+            core::ptr::write_unaligned($d.add(off).cast::<$ty>(), x1);
+        } else {
+            out_of_line();
+            let tail = core::ptr::read_unaligned($s.add(r + 1 - W).cast::<$ty>());
+            core::ptr::write_unaligned($d.add(r + 1 - W).cast::<$ty>(), tail);
+        }
+        r
+    }};
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn copy_str_ptr<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
+    // SAFETY: forwarded; both buffers hold `m` non-aliasing bytes. One taken
+    // branch per size class below 16 bytes.
+    unsafe {
+        if m < 4 {
+            out_of_line();
+            return copy_str_small(d, s, m);
+        }
+        if m < 8 {
+            out_of_line();
+            return copy_str_words!(d, s, m, u32, has_zero32);
+        }
+        if m < 16 {
+            out_of_line();
+            return copy_str_words!(d, s, m, u64, has_zero64);
+        }
+        copy_str_raw::<V>(d, s, m)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn copy_str_ptr<V: Vector>(d: *mut u8, s: *const u8, m: usize) -> usize {
     // SAFETY: forwarded; both buffers hold `m` non-aliasing bytes.

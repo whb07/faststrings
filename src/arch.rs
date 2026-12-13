@@ -364,6 +364,21 @@ pub(crate) fn opaque_usize(#[allow(unused_mut)] mut x: usize) -> usize {
     x
 }
 
+/// Returns `x` unchanged (no instructions) at a fixed point of the control
+/// flow: unlike [`opaque_usize`] this barrier is not `pure`, so LLVM cannot
+/// move it, or the load that feeds it, behind a branch. Branch-free selects
+/// between loaded values use it to stay selects.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn pin(#[allow(unused_mut)] mut x: u64) -> u64 {
+    #[cfg(not(miri))]
+    // SAFETY: the asm is empty.
+    unsafe {
+        core::arch::asm!("/* {0} */", inout(reg) x, options(nomem, nostack, preserves_flags))
+    };
+    x
+}
+
 /// Prevents LLVM from lowering `vpmovmskb + test` on 32-bit lane masks into
 /// `vtestps` (which crosses into the FP domain and cannot macro-fuse).
 #[cfg(target_arch = "x86_64")]

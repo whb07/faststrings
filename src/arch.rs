@@ -22,15 +22,16 @@ compile_error!("faststrings needs SSE2 (part of the x86-64 baseline)");
 #[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
 mod detect {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicI8, Ordering};
 
-    const INIT: u8 = 1 << 0;
-    const AVX2: u8 = 1 << 1;
+    const SSE2_ONLY: i8 = -1;
+    const AVX2: i8 = 1;
+
+    static STATE: AtomicI8 = AtomicI8::new(0);
 
     #[cold]
     #[inline(never)]
-    fn probe() -> u8 {
-        let mut flags = INIT;
+    fn probe() -> i8 {
         // `__cpuid` is a safe fn on newer toolchains, hence the allow.
         #[allow(unused_unsafe)]
         // SAFETY: CPUID is always available on x86_64.
@@ -45,22 +46,31 @@ mod detect {
             // SAFETY: CPUID leaf 7 exists (max_leaf >= 7).
             let leaf7 = unsafe { __cpuid_count(7, 0) };
             if xcr0 & 0b110 == 0b110 && leaf7.ebx & (1 << 5) != 0 {
-                flags |= AVX2;
+                return AVX2;
             }
         }
-        flags
+        SSE2_ONLY
     }
 
-    /// Cached run-time AVX2 check. Racing first calls just probe twice.
-    #[inline(always)]
-    pub(crate) fn has_avx2() -> bool {
-        static STATE: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn has_avx2_slow() -> bool {
         let mut state = STATE.load(Ordering::Relaxed);
         if state == 0 {
             state = probe();
             STATE.store(state, Ordering::Relaxed);
         }
-        state & AVX2 != 0
+        state > 0
+    }
+
+    /// Cached run-time AVX2 check. Fast path is a single load + branch.
+    #[inline(always)]
+    pub(crate) fn has_avx2() -> bool {
+        if STATE.load(Ordering::Relaxed) > 0 {
+            true
+        } else {
+            has_avx2_slow()
+        }
     }
 }
 
@@ -148,19 +158,19 @@ macro_rules! simd_kernel {
 macro_rules! simd_api {
     ($(
         $(#[$meta:meta])*
-        $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = $generic:ident;
+        $vis:vis fn $name:ident$(<$($lt:lifetime),*>)?($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = $generic:ident;
     )*) => {$(
         $(#[$meta])*
         #[inline]
-        $vis fn $name($($arg: $ty),*) -> $ret {
+        $vis fn $name$(<$($lt),*>)?($($arg: $ty),*) -> $ret {
             #[target_feature(enable = "avx2")]
             #[inline]
-            unsafe fn avx2($($arg: $ty),*) -> $ret {
+            unsafe fn avx2$(<$($lt),*>)?($($arg: $ty),*) -> $ret {
                 $generic::<core::arch::x86_64::__m256i>($($arg),*)
             }
             #[cfg(any(not(target_feature = "avx2"), faststrings_force_sse2))]
             #[inline(never)]
-            unsafe fn sse2($($arg: $ty),*) -> $ret {
+            unsafe fn sse2$(<$($lt),*>)?($($arg: $ty),*) -> $ret {
                 $generic::<core::arch::x86_64::__m128i>($($arg),*)
             }
             $crate::arch::dispatch!(avx2, sse2; $($arg),*)
@@ -173,12 +183,7 @@ macro_rules! simd_api {
 /// tail-call them instead of keeping the pointer alive across the call.
 #[inline(always)]
 pub(crate) fn opaque(p: *mut u8) -> *mut u8 {
-    let mut addr = p.addr();
-    // SAFETY: the asm is empty.
-    unsafe {
-        core::arch::asm!("/* {0} */", inout(reg) addr, options(pure, nomem, nostack, preserves_flags));
-    }
-    p.with_addr(addr)
+    p.with_addr(opaque_usize(p.addr()))
 }
 
 /// Returns `v` unchanged, hiding its value from the optimizer (no
@@ -205,6 +210,17 @@ pub(crate) fn opaque_usize(mut x: usize) -> usize {
     // SAFETY: the asm is empty.
     unsafe {
         core::arch::asm!("/* {0} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags))
+    };
+    x
+}
+
+/// Prevents LLVM from lowering `vpmovmskb + test` on 32-bit lane masks into
+/// `vtestps` (which crosses into the FP domain and cannot macro-fuse).
+#[inline(always)]
+pub(crate) fn opaque_u32(mut x: u32) -> u32 {
+    // SAFETY: the asm is empty.
+    unsafe {
+        core::arch::asm!("/* {0:e} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags))
     };
     x
 }

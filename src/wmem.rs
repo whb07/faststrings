@@ -1,18 +1,20 @@
 //! Wide memory functions (`<wchar.h>` `wmem*`) on `wchar_t` slices.
 
 use crate::arch::simd_api;
-use crate::scan::{WEq, WMismatch, WideUnit, first, last};
+use crate::scan::{WEq, WMismatch, first, last, wide_splat};
 use crate::types::wchar_t;
 use crate::vector::Vector;
 
 pub(crate) const U: usize = core::mem::size_of::<wchar_t>();
 
-/// Copies `n` wide characters with the `V`-width kernel.
+/// Copies `min(dest.len(), src.len(), n)` wide characters with the `V`-width
+/// kernel, returning the count copied.
 #[inline(always)]
-pub(crate) fn copy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], n: usize) {
-    assert!(n <= dest.len() && n <= src.len());
+pub(crate) fn copy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], n: usize) -> usize {
+    let n = dest.len().min(src.len()).min(n);
     // SAFETY: both slices hold at least `n` elements and cannot alias.
     unsafe { V::copy(dest.as_mut_ptr().cast(), src.as_ptr().cast(), n * U) };
+    n
 }
 
 /// Sets every element of `dest` to `c` with the `V`-width kernel.
@@ -25,8 +27,7 @@ pub(crate) fn fill_g<V: Vector>(dest: &mut [wchar_t], c: wchar_t) {
         if bytes.iter().all(|&b| b == bytes[0]) {
             return V::fill(p, bytes[0], n);
         }
-        let w = V::BYTES;
-        if n < w {
+        if n < V::BYTES {
             // `c` is not a repeated byte here, so this loop cannot be turned
             // into a `memset` call.
             for x in dest.iter_mut() {
@@ -34,15 +35,7 @@ pub(crate) fn fill_g<V: Vector>(dest: &mut [wchar_t], c: wchar_t) {
             }
             return;
         }
-        let v = <wchar_t as WideUnit>::splat::<V>(c);
-        let mut i = 0;
-        while i + w <= n {
-            v.store(p.add(i));
-            i += w;
-        }
-        if i < n {
-            v.store(p.add(n - w));
-        }
+        wide_splat::<V>(c).fill_vec(p, n);
     }
 }
 
@@ -78,9 +71,7 @@ pub fn wmemmove(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
 
 #[inline(always)]
 fn wmemcpy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
-    let n = dest.len().min(src.len());
-    copy_g::<V>(dest, src, n);
-    n
+    copy_g::<V>(dest, src, usize::MAX)
 }
 
 #[inline(always)]
@@ -95,7 +86,11 @@ fn wmemcmp_g<V: Vector>(s1: &[wchar_t], s2: &[wchar_t]) -> i32 {
     let (a, b) = (s1.as_ptr().cast(), s2.as_ptr().cast());
     // SAFETY: both slices hold at least `n` elements.
     match unsafe { first::<V, _>(WMismatch::<false> { a, b }, n * U) } {
-        Some(i) => s1[i / U].cmp(&s2[i / U]) as i32,
+        Some(i) => {
+            let idx = i / U;
+            // SAFETY: idx < n <= s1.len() and s2.len().
+            unsafe { (*s1.as_ptr().add(idx)).cmp(&*s2.as_ptr().add(idx)) as i32 }
+        }
         None => s1.len().cmp(&s2.len()) as i32,
     }
 }
@@ -117,7 +112,7 @@ pub(crate) fn wmemchr_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
 }
 
 #[inline(always)]
-fn wmemrchr_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
+pub(crate) fn wmemrchr_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
     // SAFETY: the slice is readable for its length.
     unsafe {
         last::<V, _>(

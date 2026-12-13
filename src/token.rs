@@ -117,7 +117,6 @@ pub struct Splitter<'a> {
     data: &'a [u8],
     delims: ByteSet,
     position: usize,
-    done: bool,
 }
 
 impl<'a> Splitter<'a> {
@@ -132,7 +131,6 @@ impl<'a> Splitter<'a> {
             data,
             delims: ByteSet::new(delimiters),
             position: 0,
-            done: false,
         }
     }
 
@@ -145,14 +143,8 @@ impl<'a> Iterator for Splitter<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-
         let data = self.data;
-
         if self.position > data.len() {
-            self.done = true;
             return None;
         }
 
@@ -164,12 +156,7 @@ impl<'a> Iterator for Splitter<'a> {
         }
 
         let end = self.position;
-
-        if self.position < data.len() {
-            self.position += 1; // Skip delimiter
-        } else {
-            self.done = true;
-        }
+        self.position = end + 1;
 
         Some(&data[start..end])
     }

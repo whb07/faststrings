@@ -5,10 +5,10 @@
 //! Comparisons order elements as `wchar_t` values.
 
 use crate::arch::simd_api;
-use crate::scan::{WEq, WLastEq, WMismatch, first, last_before_nul};
+use crate::scan::{WEq, WMismatch, first, wide_eq};
 use crate::types::wchar_t;
-use crate::vector::Vector;
-use crate::wmem::{U, copy_g, fill_g, wmemchr_g};
+use crate::vector::{Vector, mask_from};
+use crate::wmem::{U, copy_g, fill_g, wmemchr_g, wmemrchr_g};
 
 #[inline(always)]
 fn at(s: &[wchar_t], i: usize) -> wchar_t {
@@ -44,6 +44,8 @@ simd_api! {
     /// C `wcsncat`: appends at most `n` elements of `src`, always
     /// 0-terminating inside `dest`. Returns the new length.
     pub fn wcsncat(dest: &mut [wchar_t], src: &[wchar_t], n: usize) -> usize = wcsncat_g;
+    /// C `wcscmp`: `-1`, `0` or `1`.
+    pub fn wcscmp(s1: &[wchar_t], s2: &[wchar_t]) -> i32 = wcscmp_g;
     /// C `wcsncmp`: [`wcscmp`] over at most `n` elements.
     pub fn wcsncmp(s1: &[wchar_t], s2: &[wchar_t], n: usize) -> i32 = wcsncmp_g;
     /// C `wcschr`: index of the first `c` (the terminator's index for
@@ -73,12 +75,6 @@ pub fn wcscat(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
     wcsncat(dest, src, usize::MAX)
 }
 
-/// C `wcscmp`: `-1`, `0` or `1`.
-#[inline]
-pub fn wcscmp(s1: &[wchar_t], s2: &[wchar_t]) -> i32 {
-    wcsncmp(s1, s2, usize::MAX)
-}
-
 /// C `wcscoll`; in the C/POSIX locale this is [`wcscmp`].
 #[inline]
 pub fn wcscoll(s1: &[wchar_t], s2: &[wchar_t]) -> i32 {
@@ -96,14 +92,99 @@ fn wcsnlen_g<V: Vector>(s: &[wchar_t], maxlen: usize) -> usize {
     wcslen_g::<V>(&s[..s.len().min(maxlen)])
 }
 
+/// Single-pass SIMD wide-string copy: copies `src[..m]` up to and including
+/// the first 0, returning the 0's element index or `m`.
+#[inline(always)]
+unsafe fn copy_wcs_raw<V: Vector>(d: *mut u8, s: *const u8, m_bytes: usize) -> usize {
+    let w = V::BYTES;
+    // SAFETY: reads stay in s[..m_bytes] and writes in d[..=0] within d[..m_bytes].
+    unsafe {
+        let zero = V::splat8(0);
+        if m_bytes < w {
+            let elems = m_bytes / U;
+            let (dp, sp) = (d.cast::<wchar_t>(), s.cast::<wchar_t>());
+            for i in 0..elems {
+                let c = *sp.add(i);
+                *dp.add(i) = c;
+                if c == 0 {
+                    return i;
+                }
+            }
+            return elems;
+        }
+        let v = V::load(s);
+        let z = wide_eq(v, zero).mask();
+        if z != 0 {
+            let k_bytes = z.trailing_zeros() as usize + U;
+            if k_bytes == w {
+                v.store(d);
+            } else {
+                crate::memcpy::copy_tiny(d, s, k_bytes);
+            }
+            return (k_bytes - U) / U;
+        }
+        v.store(d);
+        let mut i = w;
+        while i + 4 * w <= m_bytes {
+            let a = V::load(s.add(i));
+            let b = V::load(s.add(i + w));
+            let c = V::load(s.add(i + 2 * w));
+            let e = V::load(s.add(i + 3 * w));
+            let hit = if V::HAS_MIN_U32 && U == 4 {
+                a.min_u32(b).min_u32(c.min_u32(e)).eq32(zero).mask() != 0
+            } else {
+                wide_eq(a, zero)
+                    .or(wide_eq(b, zero))
+                    .or(wide_eq(c, zero).or(wide_eq(e, zero)))
+                    .mask()
+                    != 0
+            };
+            if hit {
+                break;
+            }
+            a.store(d.add(i));
+            b.store(d.add(i + w));
+            c.store(d.add(i + 2 * w));
+            e.store(d.add(i + 3 * w));
+            i += 4 * w;
+        }
+        while i + w <= m_bytes {
+            let v = V::load(s.add(i));
+            let z = wide_eq(v, zero).mask();
+            if z != 0 {
+                let j = i + z.trailing_zeros() as usize;
+                V::load(s.add(j + U - w)).store(d.add(j + U - w));
+                return j / U;
+            }
+            v.store(d.add(i));
+            i += w;
+        }
+        if i < m_bytes {
+            let off = m_bytes - w;
+            let v = V::load(s.add(off));
+            let z = mask_from(wide_eq(v, zero).mask(), i - off);
+            if z != 0 {
+                let j = off + z.trailing_zeros() as usize;
+                if j + U == m_bytes {
+                    v.store(d.add(off));
+                } else {
+                    V::load(s.add(j + U - w)).store(d.add(j + U - w));
+                }
+                return j / U;
+            }
+            v.store(d.add(off));
+        }
+        m_bytes / U
+    }
+}
+
 /// Copies the string in `src[..m]` (`m = min(dest.len(), src.len(), limit)`)
 /// including its 0 when present. Returns the 0's index, or `m`.
 #[inline(always)]
 fn copy_wcs<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], limit: usize) -> usize {
     let m = dest.len().min(src.len()).min(limit);
-    let len = wcslen_g::<V>(&src[..m]);
-    copy_g::<V>(dest, src, if len < m { len + 1 } else { m });
-    len
+    // SAFETY: both slices hold at least `m` elements and cannot alias.
+    unsafe { copy_wcs_raw::<V>(dest.as_mut_ptr().cast(), src.as_ptr().cast(), m * U) }
 }
 
 #[inline(always)]
@@ -114,11 +195,16 @@ fn wcscpy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
 }
 
 #[inline(always)]
-fn wcsncpy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], n: usize) -> usize {
+fn wcsncpy_parts<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], n: usize) -> (usize, usize) {
     let limit = dest.len().min(n);
     let len = copy_wcs::<V>(dest, src, limit);
     fill_g::<V>(&mut dest[len..limit], 0);
-    limit
+    (len, limit)
+}
+
+#[inline(always)]
+fn wcsncpy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], n: usize) -> usize {
+    wcsncpy_parts::<V>(dest, src, n).1
 }
 
 #[inline(always)]
@@ -126,18 +212,14 @@ fn wcpcpy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
     let Some(cap) = dest.len().checked_sub(1) else {
         return 0;
     };
-    let len = wcslen_g::<V>(src).min(cap);
-    copy_g::<V>(dest, src, len);
+    let len = copy_wcs::<V>(dest, src, cap);
     dest[len] = 0;
     len
 }
 
 #[inline(always)]
 fn wcpncpy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], n: usize) -> usize {
-    let limit = dest.len().min(n);
-    let len = copy_wcs::<V>(dest, src, limit);
-    fill_g::<V>(&mut dest[len..limit], 0);
-    len.min(limit)
+    wcsncpy_parts::<V>(dest, src, n).0
 }
 
 #[inline(always)]
@@ -154,16 +236,24 @@ fn wcsncat_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t], n: usize) -> usiz
 }
 
 #[inline(always)]
+fn wcscmp_g<V: Vector>(s1: &[wchar_t], s2: &[wchar_t]) -> i32 {
+    wcsncmp_g::<V>(s1, s2, usize::MAX)
+}
+
+#[inline(always)]
 fn wcsncmp_g<V: Vector>(s1: &[wchar_t], s2: &[wchar_t], n: usize) -> i32 {
     let m = s1.len().min(s2.len()).min(n);
     let (a, b) = (s1.as_ptr().cast(), s2.as_ptr().cast());
     // SAFETY: both slices hold at least `m` elements.
-    let i = match unsafe { first::<V, _>(WMismatch::<true> { a, b }, m * U) } {
-        Some(i) => i / U,
-        None if m == n => return 0,
-        None => m,
-    };
-    at(s1, i).cmp(&at(s2, i)) as i32
+    match unsafe { first::<V, _>(WMismatch::<true> { a, b }, m * U) } {
+        Some(i) => {
+            let idx = i / U;
+            // SAFETY: idx < m <= s1.len() and s2.len().
+            unsafe { (*s1.as_ptr().add(idx)).cmp(&*s2.as_ptr().add(idx)) as i32 }
+        }
+        None if m == n => 0,
+        None => at(s1, m).cmp(&at(s2, m)) as i32,
+    }
 }
 
 #[inline(always)]
@@ -183,22 +273,27 @@ fn chr_or_nul<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
 
 #[inline(always)]
 fn wcschr_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
-    chr_or_nul::<V>(s, c).filter(|&i| s[i] == c)
+    if c == 0 {
+        return wmemchr_g::<V>(s, 0);
+    }
+    chr_or_nul::<V>(s, c).filter(|&i| unsafe { *s.as_ptr().add(i) } == c)
 }
 
 #[inline(always)]
 fn wcschrnul_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> usize {
+    if c == 0 {
+        return wcslen_g::<V>(s);
+    }
     chr_or_nul::<V>(s, c).unwrap_or(s.len())
 }
 
 #[inline(always)]
 fn wcsrchr_g<V: Vector>(s: &[wchar_t], c: wchar_t) -> Option<usize> {
     if c == 0 {
-        return wcschr_g::<V>(s, 0);
+        return wmemchr_g::<V>(s, 0);
     }
-    let p = s.as_ptr().cast();
-    // SAFETY: the slice is readable for its length.
-    unsafe { last_before_nul::<V, _>(WLastEq { p, c }, s.len() * U) }.map(|i| i / U)
+    let len = wcslen_g::<V>(s);
+    wmemrchr_g::<V>(&s[..len], c)
 }
 
 #[inline(always)]
@@ -214,8 +309,7 @@ fn wcsstr_g<V: Vector>(haystack: &[wchar_t], needle: &[wchar_t]) -> Option<usize
 fn wcslcpy_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
     let len = wcslen_g::<V>(src);
     if let Some(cap) = dest.len().checked_sub(1) {
-        let k = len.min(cap);
-        copy_g::<V>(dest, src, k);
+        let k = copy_g::<V>(dest, src, len.min(cap));
         dest[k] = 0;
     }
     len
@@ -229,8 +323,7 @@ fn wcslcat_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
     if start >= size {
         return size + len;
     }
-    let k = len.min(size - start - 1);
-    copy_g::<V>(&mut dest[start..], src, k);
+    let k = copy_g::<V>(&mut dest[start..], src, len.min(size - start - 1));
     dest[start + k] = 0;
     start + len
 }
@@ -239,6 +332,9 @@ fn wcslcat_g<V: Vector>(dest: &mut [wchar_t], src: &[wchar_t]) -> usize {
 #[inline(always)]
 fn span(s: &[wchar_t], set: &[wchar_t], member: bool) -> usize {
     let set = &set[..wcslen(set)];
+    if set.is_empty() {
+        return if member { wcslen(s) } else { 0 };
+    }
     s.iter()
         .position(|&c| c == 0 || set.contains(&c) == member)
         .unwrap_or(s.len())
@@ -259,6 +355,9 @@ pub fn wcscspn(s: &[wchar_t], reject: &[wchar_t]) -> usize {
 /// C `wcspbrk`: index of the first element in `accept`.
 #[inline]
 pub fn wcspbrk(s: &[wchar_t], accept: &[wchar_t]) -> Option<usize> {
+    if accept.is_empty() || accept[0] == 0 {
+        return None;
+    }
     let i = span(s, accept, true);
     (i < s.len() && s[i] != 0).then_some(i)
 }

@@ -135,7 +135,7 @@ pub(crate) fn memchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
 }
 
 #[inline(always)]
-fn memrchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
+pub(crate) fn memrchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
     // SAFETY: the slice is readable for its length.
     unsafe { scan::last::<V, _>(scan::Eq { p: s.as_ptr(), c }, s.len()) }
 }

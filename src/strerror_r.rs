@@ -19,7 +19,12 @@ pub fn strerror_r(errnum: i32, buf: &mut [u8]) -> i32 {
         Some(msg) => (msg, 0),
         None => (unknown_message(errnum, &mut scratch), EINVAL),
     };
-    let len = crate::str::strlcpy(buf, msg);
+    // `msg` is always NUL-terminated with no interior NULs.
+    let len = msg.len() - 1;
+    if let Some(cap) = buf.len().checked_sub(1) {
+        let k = crate::mem::memcpy(buf, &msg[..len.min(cap)]);
+        buf[k] = 0;
+    }
     // As in glibc, an unknown `errnum` reports EINVAL even when truncated.
     if status != 0 || len < buf.len() {
         status

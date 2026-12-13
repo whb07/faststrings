@@ -16,25 +16,29 @@ pub(crate) unsafe fn memset(dest: *mut u8, value: u8, n: usize) -> *mut u8 {
     dispatch!(memset_avx2, memset_sse2; dest, value, n)
 }
 
-/// SSE2 fallback for `n > 64` (correctness path).
+/// SSE2 fallback (correctness path).
 #[inline(never)]
 pub(crate) unsafe fn memset_sse2(dest: *mut u8, value: u8, n: usize) -> *mut u8 {
-    // SAFETY: forwarded from the caller.
-    unsafe { memset_sse2_body(dest, value, n) };
-    crate::arch::opaque(dest)
-}
-
-#[inline(always)]
-unsafe fn memset_sse2_body(dest: *mut u8, value: u8, n: usize) {
     // SAFETY: forwarded from the caller; all stores lie in [0, n).
     unsafe {
         if n <= 64 {
             if n > 0 {
                 memset_sse_small(dest, value, n);
             }
-            return;
+        } else {
+            fill_vec_sse2(dest, _mm_set1_epi8(value as i8), n);
         }
-        let v = crate::arch::opaque_vec(_mm_set1_epi8(value as i8));
+    }
+    crate::arch::opaque(dest)
+}
+
+/// Fills `n >= 16` bytes at `dest` with repeating 16-byte vector `v` (SSE2).
+#[inline(always)]
+pub(crate) unsafe fn fill_vec_sse2(dest: *mut u8, v: __m128i, n: usize) {
+    debug_assert!(n >= 16);
+    // SAFETY: forwarded from the caller; all stores lie in [0, n).
+    unsafe {
+        let v = crate::arch::opaque_vec(v);
         let mut i = 0;
         while i + 16 < n {
             _mm_storeu_si128(dest.add(i).cast(), v);
@@ -52,49 +56,60 @@ unsafe fn memset_sse2_body(dest: *mut u8, value: u8, n: usize) {
 unsafe fn memset_sse_small(dest: *mut u8, value: u8, n: usize) {
     // SAFETY: the caller upholds this function's pointer contract.
     unsafe {
-        if n >= 32 {
-            // 32-64 bytes: use SSE 16-byte stores
-            let v = _mm_set1_epi8(value as i8);
-            _mm_storeu_si128(dest as *mut __m128i, v);
-            _mm_storeu_si128(dest.add(16) as *mut __m128i, v);
-            _mm_storeu_si128(dest.add(n - 32) as *mut __m128i, v);
-            _mm_storeu_si128(dest.add(n - 16) as *mut __m128i, v);
+        if n < 8 {
+            if n >= 4 {
+                let v32 = (value as u32) * 0x0101_0101;
+                core::ptr::write_unaligned(dest as *mut u32, v32);
+                core::ptr::write_unaligned(dest.add(n - 4) as *mut u32, v32);
+            } else if n >= 2 {
+                let v16 = (value as u16) | ((value as u16) << 8);
+                core::ptr::write_unaligned(dest as *mut u16, v16);
+                core::ptr::write_unaligned(dest.add(n - 2) as *mut u16, v16);
+            } else if n == 1 {
+                *dest = value;
+            }
             return;
         }
 
-        if n >= 16 {
-            let v64 = (value as u64) * 0x0101010101010101;
-            core::ptr::write_unaligned(dest as *mut u64, v64);
-            core::ptr::write_unaligned(dest.add(8) as *mut u64, v64);
-            core::ptr::write_unaligned(dest.add(n - 16) as *mut u64, v64);
-            core::ptr::write_unaligned(dest.add(n - 8) as *mut u64, v64);
-            return;
-        }
-
-        if n >= 8 {
-            let v64 = (value as u64) * 0x0101010101010101;
+        if n < 32 {
+            let v64 = (value as u64) * 0x0101_0101_0101_0101;
             core::ptr::write_unaligned(dest as *mut u64, v64);
             core::ptr::write_unaligned(dest.add(n - 8) as *mut u64, v64);
+            if n > 16 {
+                core::ptr::write_unaligned(dest.add(8) as *mut u64, v64);
+                core::ptr::write_unaligned(dest.add(n - 16) as *mut u64, v64);
+            }
             return;
         }
 
-        if n >= 4 {
-            let v32 = (value as u32) * 0x01010101;
-            core::ptr::write_unaligned(dest as *mut u32, v32);
-            core::ptr::write_unaligned(dest.add(n - 4) as *mut u32, v32);
-            return;
-        }
+        // 32-64 bytes: use SSE 16-byte stores
+        let v = _mm_set1_epi8(value as i8);
+        _mm_storeu_si128(dest as *mut __m128i, v);
+        _mm_storeu_si128(dest.add(16) as *mut __m128i, v);
+        _mm_storeu_si128(dest.add(n - 32) as *mut __m128i, v);
+        _mm_storeu_si128(dest.add(n - 16) as *mut __m128i, v);
+    }
+}
 
-        if n >= 2 {
-            let v16 = (value as u16) | ((value as u16) << 8);
-            core::ptr::write_unaligned(dest as *mut u16, v16);
-            core::ptr::write_unaligned(dest.add(n - 2) as *mut u16, v16);
-            return;
-        }
+#[inline(always)]
+unsafe fn store_128u_avx2(dest: *mut u8, v: __m256i) {
+    // SAFETY: the caller upholds this function's pointer contract.
+    unsafe {
+        _mm256_storeu_si256(dest as *mut __m256i, v);
+        _mm256_storeu_si256(dest.add(32) as *mut __m256i, v);
+        _mm256_storeu_si256(dest.add(64) as *mut __m256i, v);
+        _mm256_storeu_si256(dest.add(96) as *mut __m256i, v);
+    }
+}
 
-        if n == 1 {
-            *dest = value;
-        }
+#[inline(always)]
+unsafe fn store_128a_avx2(dest: *mut u8, v: __m256i) {
+    // SAFETY: the caller guarantees `dest` is 32-byte aligned and valid for 128 bytes.
+    unsafe {
+        _mm256_store_si256(dest as *mut __m256i, v);
+        _mm256_store_si256(dest.add(32) as *mut __m256i, v);
+        _mm256_store_si256(dest.add(64) as *mut __m256i, v);
+        _mm256_store_si256(dest.add(96) as *mut __m256i, v);
     }
 }
 
@@ -102,14 +117,8 @@ unsafe fn memset_sse_small(dest: *mut u8, value: u8, n: usize) {
 unsafe fn memset_store_256_avx2(dest: *mut u8, v: __m256i) {
     // SAFETY: the caller upholds this function's pointer contract.
     unsafe {
-        _mm256_storeu_si256(dest as *mut __m256i, v);
-        _mm256_storeu_si256(dest.add(32) as *mut __m256i, v);
-        _mm256_storeu_si256(dest.add(64) as *mut __m256i, v);
-        _mm256_storeu_si256(dest.add(96) as *mut __m256i, v);
-        _mm256_storeu_si256(dest.add(128) as *mut __m256i, v);
-        _mm256_storeu_si256(dest.add(160) as *mut __m256i, v);
-        _mm256_storeu_si256(dest.add(192) as *mut __m256i, v);
-        _mm256_storeu_si256(dest.add(224) as *mut __m256i, v);
+        store_128u_avx2(dest, v);
+        store_128u_avx2(dest.add(128), v);
     }
 }
 
@@ -125,37 +134,40 @@ const NT_THRESHOLD: usize = 2 * 1024 * 1024; // 2 MiB
 #[inline]
 pub(crate) unsafe fn memset_avx2(dest: *mut u8, value: u8, n: usize) -> *mut u8 {
     // SAFETY: forwarded from the caller.
-    unsafe { memset_avx2_body(dest, value, n) };
+    unsafe {
+        if n < 32 {
+            memset_sse_small(dest, value, n);
+        } else {
+            fill_vec_avx2(dest, _mm256_set1_epi8(value as i8), n);
+        }
+    }
     crate::arch::opaque(dest)
 }
 
+// =============================================================================
+// MEDIUM/LARGE PATH: AVX2 vector fill (n >= 32, shared by `memset` & `wmemset`)
+// =============================================================================
+
+/// Fills `n >= 32` bytes at `dest` with repeating 32-byte vector `v` (AVX2).
+///
+/// # Safety
+///
+/// Must be called on an AVX2 CPU with `dest` valid for writes of `n >= 32` bytes.
 #[inline(always)]
-unsafe fn memset_avx2_body(dest: *mut u8, value: u8, n: usize) {
+pub(crate) unsafe fn fill_vec_avx2(dest: *mut u8, v: __m256i, n: usize) {
+    debug_assert!(n >= 32);
     // SAFETY: the caller upholds this function's pointer contract.
     unsafe {
         if n <= 64 {
-            if n > 0 {
-                memset_sse_small(dest, value, n);
-            }
+            _mm256_storeu_si256(dest as *mut __m256i, v);
+            _mm256_storeu_si256(dest.add(n - 32) as *mut __m256i, v);
             return;
         }
-        if n < NT_THRESHOLD {
-            optimized_memset_avx2(dest, value, n);
-        } else {
-            optimized_memset_avx2_nt(dest, value, n);
+
+        if n >= NT_THRESHOLD {
+            fill_vec_avx2_nt(dest, v, n);
+            return;
         }
-    }
-}
-
-// =============================================================================
-// MEDIUM PATH: AVX2 (65 B up to the NT threshold)
-// =============================================================================
-
-#[inline(always)]
-unsafe fn optimized_memset_avx2(dest: *mut u8, value: u8, n: usize) {
-    // SAFETY: the caller upholds this function's pointer contract.
-    unsafe {
-        let v = _mm256_set1_epi8(value as i8);
 
         if n <= 128 {
             _mm256_storeu_si256(dest as *mut __m256i, v);
@@ -166,53 +178,38 @@ unsafe fn optimized_memset_avx2(dest: *mut u8, value: u8, n: usize) {
         }
 
         if n <= 256 {
-            _mm256_storeu_si256(dest as *mut __m256i, v);
-            _mm256_storeu_si256(dest.add(32) as *mut __m256i, v);
-            _mm256_storeu_si256(dest.add(64) as *mut __m256i, v);
-            _mm256_storeu_si256(dest.add(96) as *mut __m256i, v);
-            _mm256_storeu_si256(dest.add(n - 128) as *mut __m256i, v);
-            _mm256_storeu_si256(dest.add(n - 96) as *mut __m256i, v);
-            _mm256_storeu_si256(dest.add(n - 64) as *mut __m256i, v);
-            _mm256_storeu_si256(dest.add(n - 32) as *mut __m256i, v);
+            store_128u_avx2(dest, v);
+            store_128u_avx2(dest.add(n - 128), v);
             return;
         }
 
-        if (480..=512).contains(&n) {
-            // Copy both ends to avoid loop/tail overhead near the 512-byte cliff.
+        if n <= 512 {
             memset_store_256_avx2(dest, v);
             memset_store_256_avx2(dest.add(n - 256), v);
             return;
         }
 
-        // Large blocks (>256): align once and stream through 128-byte chunks.
+        // Large blocks (>512): align once and stream 256-byte (8×YMM) chunks.
         let v = crate::arch::opaque_vec(v);
-        let mut ptr = dest;
-        let mut rem = n;
-        let misalign = (ptr as usize) & 31;
-        if misalign != 0 {
-            let advance = 32 - misalign;
-            _mm256_storeu_si256(ptr as *mut __m256i, v);
-            ptr = ptr.add(advance);
-            rem -= advance;
+        _mm256_storeu_si256(dest as *mut __m256i, v);
+        let advance = 32 - ((dest as usize) & 31);
+        let mut ptr = dest.add(advance);
+        let mut rem = n - advance;
+
+        while rem >= 256 {
+            store_128a_avx2(ptr, v);
+            store_128a_avx2(ptr.add(128), v);
+            ptr = ptr.add(256);
+            rem -= 256;
         }
 
-        while rem >= 128 {
-            _mm256_store_si256(ptr as *mut __m256i, v);
-            _mm256_store_si256(ptr.add(32) as *mut __m256i, v);
-            _mm256_store_si256(ptr.add(64) as *mut __m256i, v);
-            _mm256_store_si256(ptr.add(96) as *mut __m256i, v);
-            ptr = ptr.add(128);
+        if rem >= 128 {
+            store_128a_avx2(ptr, v);
             rem -= 128;
         }
 
         if rem > 0 {
-            // n > 256: finish with four overlapping stores ending at n (no
-            // scalar tail loop, which LLVM could turn back into a memset call).
-            let end = dest.add(n - 128);
-            _mm256_storeu_si256(end as *mut __m256i, v);
-            _mm256_storeu_si256(end.add(32) as *mut __m256i, v);
-            _mm256_storeu_si256(end.add(64) as *mut __m256i, v);
-            _mm256_storeu_si256(end.add(96) as *mut __m256i, v);
+            store_128u_avx2(dest.add(n - 128), v);
         }
     }
 }
@@ -222,10 +219,10 @@ unsafe fn optimized_memset_avx2(dest: *mut u8, value: u8, n: usize) {
 // =============================================================================
 
 #[target_feature(enable = "avx2")]
-unsafe fn optimized_memset_avx2_nt(dest: *mut u8, value: u8, n: usize) {
+unsafe fn fill_vec_avx2_nt(dest: *mut u8, v: __m256i, n: usize) {
     // SAFETY: the caller upholds this function's pointer contract.
     unsafe {
-        let v = crate::arch::opaque_vec(_mm256_set1_epi8(value as i8));
+        let v = crate::arch::opaque_vec(v);
 
         // Alignment prologue
         let mut ptr = dest;
@@ -254,11 +251,7 @@ unsafe fn optimized_memset_avx2_nt(dest: *mut u8, value: u8, n: usize) {
         if rem > 0 {
             // n > 256: finish with four overlapping stores ending at n (no
             // scalar tail loop, which LLVM could turn back into a memset call).
-            let end = dest.add(n - 128);
-            _mm256_storeu_si256(end as *mut __m256i, v);
-            _mm256_storeu_si256(end.add(32) as *mut __m256i, v);
-            _mm256_storeu_si256(end.add(64) as *mut __m256i, v);
-            _mm256_storeu_si256(end.add(96) as *mut __m256i, v);
+            store_128u_avx2(dest.add(n - 128), v);
         }
     }
 }

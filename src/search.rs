@@ -5,8 +5,12 @@ use core::arch::x86_64::*;
 
 use crate::arch::simd_api;
 use crate::find;
-use crate::scan::{EqOrNul, InSetOrNul, LastEq, NotInSet, first, last_before_nul};
-use crate::str::strlen_g;
+use crate::mem::memrchr_g;
+use crate::scan::{
+    EqOrNul, InSet2OrNul, InSetOrNul, NotInSet, NotInSet2, first, has_zero_exact32,
+    has_zero_exact64, high, splat32, splat64,
+};
+use crate::str::{find_nul_g, strlen_g};
 use crate::vector::Vector;
 
 simd_api! {
@@ -99,7 +103,7 @@ fn chr_or_nul<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
 
 #[inline(always)]
 fn strchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
-    chr_or_nul::<V>(s, c).filter(|&i| s[i] == c)
+    chr_or_nul::<V>(s, c).filter(|&i| unsafe { *s.as_ptr().add(i) } == c)
 }
 
 #[inline(always)]
@@ -107,79 +111,347 @@ fn strchrnul_g<V: Vector>(s: &[u8], c: u8) -> usize {
     chr_or_nul::<V>(s, c).unwrap_or(s.len())
 }
 
+/// Last match strictly before the first NUL byte, from byte masks.
+#[inline(always)]
+fn resolve_before_nul(mc: u32, z: u32, base: usize) -> Option<usize> {
+    let mc = if z != 0 {
+        mc & ((z & z.wrapping_neg()) - 1)
+    } else {
+        mc
+    };
+    (mc != 0).then(|| base + high(mc, 1))
+}
+
+/// Single-pass `strrchr` for `V::BYTES <= n <= 2 * V::BYTES` (`c != 0`).
+#[inline(always)]
+unsafe fn strrchr_2vec<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize> {
+    let w = V::BYTES;
+    // SAFETY: every read lies inside [0, n).
+    unsafe {
+        let zero = V::splat8(0);
+        let vc = V::splat8(c);
+        let v0 = V::load(p);
+        let z0 = v0.eq8(zero).mask();
+        if z0 != 0 {
+            return resolve_before_nul(v0.eq8(vc).mask(), z0, 0);
+        }
+        let v1 = V::load(p.add(n - w));
+        let z1 = v1.eq8(zero).mask();
+        if let Some(pos) = resolve_before_nul(v1.eq8(vc).mask(), z1, n - w) {
+            return Some(pos);
+        }
+        let m0 = v0.eq8(vc).mask();
+        (m0 != 0).then(|| high(m0, 1))
+    }
+}
+
+/// Fast single-pass `strrchr` for `n <= 4 * V::BYTES` (`c != 0`): avoids a
+/// second pass and keeps `n <= 32` off YMM registers.
+#[inline(always)]
+unsafe fn strrchr_short<V: Vector>(p: *const u8, n: usize, c: u8) -> Option<usize> {
+    // SAFETY: every read lies inside [0, n).
+    unsafe {
+        if n < 16 {
+            if n >= 8 {
+                let k = splat64(c);
+                let x0 = core::ptr::read_unaligned(p.cast::<u64>());
+                let z0 = has_zero_exact64(x0);
+                let m0 = has_zero_exact64(x0 ^ k);
+                if z0 != 0 {
+                    let mask = m0 & ((z0 & z0.wrapping_neg()) - 1);
+                    return (mask != 0).then(|| (63 - mask.leading_zeros() as usize) >> 3);
+                }
+                let x1 = core::ptr::read_unaligned(p.add(n - 8).cast::<u64>());
+                let z1 = has_zero_exact64(x1);
+                let m1 = has_zero_exact64(x1 ^ k);
+                let mask1 = if z1 != 0 {
+                    m1 & ((z1 & z1.wrapping_neg()) - 1)
+                } else {
+                    m1
+                };
+                if mask1 != 0 {
+                    return Some(n - 8 + ((63 - mask1.leading_zeros() as usize) >> 3));
+                }
+                return (m0 != 0).then(|| (63 - m0.leading_zeros() as usize) >> 3);
+            }
+            if n >= 4 {
+                let k = splat32(c);
+                let x0 = core::ptr::read_unaligned(p.cast::<u32>());
+                let z0 = has_zero_exact32(x0);
+                let m0 = has_zero_exact32(x0 ^ k);
+                if z0 != 0 {
+                    let mask = m0 & ((z0 & z0.wrapping_neg()) - 1);
+                    return (mask != 0).then(|| (31 - mask.leading_zeros() as usize) >> 3);
+                }
+                let x1 = core::ptr::read_unaligned(p.add(n - 4).cast::<u32>());
+                let z1 = has_zero_exact32(x1);
+                let m1 = has_zero_exact32(x1 ^ k);
+                let mask1 = if z1 != 0 {
+                    m1 & ((z1 & z1.wrapping_neg()) - 1)
+                } else {
+                    m1
+                };
+                if mask1 != 0 {
+                    return Some(n - 4 + ((31 - mask1.leading_zeros() as usize) >> 3));
+                }
+                return (m0 != 0).then(|| (31 - m0.leading_zeros() as usize) >> 3);
+            }
+            let mut found = None;
+            for i in 0..n {
+                let b = *p.add(i);
+                if b == 0 {
+                    break;
+                }
+                if b == c {
+                    found = Some(i);
+                }
+            }
+            return found;
+        }
+        if n <= 32 {
+            return strrchr_2vec::<__m128i>(p, n, c);
+        }
+        let w = V::BYTES;
+        if n <= 2 * w {
+            return strrchr_2vec::<V>(p, n, c);
+        }
+        // 65..=128 bytes on AVX2 (33..=64 on SSE2).
+        let zero = V::splat8(0);
+        let vc = V::splat8(c);
+        let v0 = V::load(p);
+        let z0 = v0.eq8(zero).mask();
+        if z0 != 0 {
+            return resolve_before_nul(v0.eq8(vc).mask(), z0, 0);
+        }
+        let v1 = V::load(p.add(w));
+        let z1 = v1.eq8(zero).mask();
+        if z1 != 0 {
+            if let Some(pos) = resolve_before_nul(v1.eq8(vc).mask(), z1, w) {
+                return Some(pos);
+            }
+            let m0 = v0.eq8(vc).mask();
+            return (m0 != 0).then(|| high(m0, 1));
+        }
+        if n <= 3 * w {
+            let v2 = V::load(p.add(n - w));
+            let z2 = v2.eq8(zero).mask();
+            if let Some(pos) = resolve_before_nul(v2.eq8(vc).mask(), z2, n - w) {
+                return Some(pos);
+            }
+            let m1 = v1.eq8(vc).mask();
+            if m1 != 0 {
+                return Some(w + high(m1, 1));
+            }
+            let m0 = v0.eq8(vc).mask();
+            return (m0 != 0).then(|| high(m0, 1));
+        }
+        let v2 = V::load(p.add(2 * w));
+        let z2 = v2.eq8(zero).mask();
+        if z2 != 0 {
+            if let Some(pos) = resolve_before_nul(v2.eq8(vc).mask(), z2, 2 * w) {
+                return Some(pos);
+            }
+            let m1 = v1.eq8(vc).mask();
+            if m1 != 0 {
+                return Some(w + high(m1, 1));
+            }
+            let m0 = v0.eq8(vc).mask();
+            return (m0 != 0).then(|| high(m0, 1));
+        }
+        let v3 = V::load(p.add(n - w));
+        let z3 = v3.eq8(zero).mask();
+        if let Some(pos) = resolve_before_nul(v3.eq8(vc).mask(), z3, n - w) {
+            return Some(pos);
+        }
+        let m2 = v2.eq8(vc).mask();
+        if m2 != 0 {
+            return Some(2 * w + high(m2, 1));
+        }
+        let m1 = v1.eq8(vc).mask();
+        if m1 != 0 {
+            return Some(w + high(m1, 1));
+        }
+        let m0 = v0.eq8(vc).mask();
+        (m0 != 0).then(|| high(m0, 1))
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn strrchr_long_avx2(s: &[u8], c: u8) -> Option<usize> {
+    let len = strlen_g::<__m256i>(s);
+    memrchr_g::<__m256i>(&s[..len], c)
+}
+
 #[inline(always)]
 fn strrchr_g<V: Vector>(s: &[u8], c: u8) -> Option<usize> {
     if c == 0 {
-        return strchr_g::<V>(s, 0);
+        return find_nul_g::<V>(s);
     }
-    // SAFETY: the slice is readable for its length.
-    unsafe { last_before_nul::<V, _>(LastEq { p: s.as_ptr(), c }, s.len()) }
+    let n = s.len();
+    if n <= 4 * V::BYTES {
+        // SAFETY: slice is readable for `n` bytes.
+        return unsafe { strrchr_short::<V>(s.as_ptr(), n, c) };
+    }
+    if V::BYTES == 32 {
+        // SAFETY: only reached from the AVX2 instantiation.
+        return unsafe { strrchr_long_avx2(s, c) };
+    }
+    let len = strlen_g::<V>(s);
+    memrchr_g::<V>(&s[..len], c)
+}
+
+#[inline(always)]
+fn strstr_entry<V: Vector, const FOLD: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    // Fast path for empty and 1-byte needles without calling `strlen_g`.
+    let nl = needle.len();
+    if nl == 0 {
+        return Some(0);
+    }
+    // SAFETY: nl >= 1.
+    let n0 = unsafe { *needle.as_ptr() };
+    if n0 == 0 {
+        return Some(0);
+    }
+    if nl == 1 || unsafe { *needle.as_ptr().add(1) } == 0 {
+        if FOLD {
+            let (lo, up) = (n0.to_ascii_lowercase(), n0.to_ascii_uppercase());
+            if lo != up {
+                // SAFETY: `haystack` is readable for its length; `i < haystack.len()`.
+                let hit = unsafe {
+                    first::<V, _>(
+                        InSet2OrNul {
+                            p: haystack.as_ptr(),
+                            c0: lo,
+                            c1: up,
+                        },
+                        haystack.len(),
+                    )
+                };
+                return hit.filter(|&i| unsafe { *haystack.as_ptr().add(i) } != 0);
+            }
+        }
+        return strchr_g::<V>(haystack, n0);
+    }
+    let needle = &needle[..strlen_g::<V>(needle)];
+    find::strstr::<V, FOLD>(haystack, needle)
 }
 
 #[inline(always)]
 fn strstr_g<V: Vector>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let needle = &needle[..strlen_g::<V>(needle)];
-    if needle.is_empty() {
-        return Some(0);
-    }
-    find::strstr::<V, false>(haystack, needle)
+    strstr_entry::<V, false>(haystack, needle)
 }
 
 #[inline(always)]
 fn strcasestr_g<V: Vector>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let needle = &needle[..strlen_g::<V>(needle)];
-    if needle.is_empty() {
-        return Some(0);
-    }
-    find::strstr::<V, true>(haystack, needle)
+    strstr_entry::<V, true>(haystack, needle)
 }
 
-/// A byte set of up to four bytes, padded by repetition, if `set` is that
-/// small.
-#[inline(always)]
-fn small_set(set: &[u8]) -> Option<[u8; 4]> {
-    match *set {
-        [a] => Some([a; 4]),
-        [a, b] => Some([a, b, a, b]),
-        [a, b, c] => Some([a, b, c, a]),
-        [a, b, c, d] => Some([a, b, c, d]),
-        _ => None,
-    }
+/// Inline classification of a C-string byte set up to 4 bytes without `strlen`.
+enum SmallSet {
+    Empty,
+    One(u8),
+    Two(u8, u8),
+    Four([u8; 4]),
+    Large,
 }
 
 #[inline(always)]
-fn strspn_g<V: Vector>(s: &[u8], accept: &[u8]) -> usize {
-    let accept = &accept[..strlen_g::<V>(accept)];
-    if accept.is_empty() {
-        return 0;
+fn parse_set(set: &[u8]) -> SmallSet {
+    let n = set.len();
+    let p = set.as_ptr();
+    // SAFETY: each read is guarded by `n`.
+    unsafe {
+        if n == 0 || *p == 0 {
+            return SmallSet::Empty;
+        }
+        let a = *p;
+        if n == 1 || *p.add(1) == 0 {
+            return SmallSet::One(a);
+        }
+        let b = *p.add(1);
+        if n == 2 || *p.add(2) == 0 {
+            return SmallSet::Two(a, b);
+        }
+        let c = *p.add(2);
+        if n == 3 || *p.add(3) == 0 {
+            return SmallSet::Four([a, b, c, a]);
+        }
+        let d = *p.add(3);
+        if n == 4 || *p.add(4) == 0 {
+            return SmallSet::Four([a, b, c, d]);
+        }
+        SmallSet::Large
     }
-    let hit = match small_set(accept) {
-        // SAFETY: the slice is readable for its length.
-        Some(set) => unsafe { first::<V, _>(NotInSet { p: s.as_ptr(), set }, s.len()) },
-        None => span::<V>(s, &Lut::new(accept, false), false),
+}
+
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn span_large_avx2(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
+    let set = &set[..strlen_g::<__m256i>(set)];
+    let lut = Lut::new(set, member);
+    unsafe { span_avx2(s.as_ptr(), s.len(), &lut, member) }
+}
+
+#[cold]
+#[inline(never)]
+fn span_large_sse2(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
+    let set = &set[..strlen_g::<__m128i>(set)];
+    let lut = Lut::new(set, member);
+    // SAFETY: reads stay in [0, s.len()).
+    unsafe { span_scalar(s.as_ptr(), s.len(), &lut, member) }
+}
+
+#[inline(always)]
+fn span_large<V: Vector>(s: &[u8], set: &[u8], member: bool) -> Option<usize> {
+    if V::BYTES == 32 {
+        // SAFETY: only reached from the AVX2 instantiation.
+        unsafe { span_large_avx2(s, set, member) }
+    } else {
+        span_large_sse2(s, set, member)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn strspn_g<V: Vector>(s: &[u8], accept: &[u8]) -> usize {
+    let p = s.as_ptr();
+    let n = s.len();
+    // SAFETY: the slice is readable for its length.
+    let hit = match parse_set(accept) {
+        SmallSet::Empty => return 0,
+        SmallSet::One(c) => unsafe { first::<V, _>(NotInSet2 { p, c0: c, c1: c }, n) },
+        SmallSet::Two(c0, c1) => unsafe { first::<V, _>(NotInSet2 { p, c0, c1 }, n) },
+        SmallSet::Four(set) => unsafe { first::<V, _>(NotInSet { p, set }, n) },
+        SmallSet::Large => span_large::<V>(s, accept, false),
     };
-    hit.unwrap_or(s.len())
+    hit.unwrap_or(n)
 }
 
 #[inline(always)]
-fn strcspn_g<V: Vector>(s: &[u8], reject: &[u8]) -> usize {
+pub(crate) fn strcspn_g<V: Vector>(s: &[u8], reject: &[u8]) -> usize {
     first_of::<V>(s, reject).unwrap_or(s.len())
 }
 
 #[inline(always)]
 fn strpbrk_g<V: Vector>(s: &[u8], accept: &[u8]) -> Option<usize> {
-    first_of::<V>(s, accept).filter(|&i| s[i] != 0)
+    if accept.is_empty() || accept[0] == 0 {
+        return None;
+    }
+    first_of::<V>(s, accept).filter(|&i| unsafe { *s.as_ptr().add(i) } != 0)
 }
 
 /// First byte of `s` that is in `set` (cut at its NUL) or is NUL.
 #[inline(always)]
 fn first_of<V: Vector>(s: &[u8], set: &[u8]) -> Option<usize> {
-    let set = &set[..strlen_g::<V>(set)];
-    match small_set(set) {
-        // SAFETY: the slice is readable for its length.
-        Some(set) => unsafe { first::<V, _>(InSetOrNul { p: s.as_ptr(), set }, s.len()) },
-        None if set.is_empty() => chr_or_nul::<V>(s, 0),
-        None => span::<V>(s, &Lut::new(set, true), true),
+    let p = s.as_ptr();
+    let n = s.len();
+    // SAFETY: the slice is readable for its length.
+    match parse_set(set) {
+        SmallSet::Empty => find_nul_g::<V>(s),
+        SmallSet::One(c) => unsafe { first::<V, _>(EqOrNul { p, c }, n) },
+        SmallSet::Two(c0, c1) => unsafe { first::<V, _>(InSet2OrNul { p, c0, c1 }, n) },
+        SmallSet::Four(set) => unsafe { first::<V, _>(InSetOrNul { p, set }, n) },
+        SmallSet::Large => span_large::<V>(s, set, true),
     }
 }
 
@@ -208,21 +480,6 @@ impl Lut {
     fn has(&self, c: u8) -> bool {
         let tab = if c >= 0x80 { &self.b } else { &self.a };
         (tab[(c & 15) as usize] >> ((c >> 4) & 7)) & 1 != 0
-    }
-}
-
-/// First index of `s` whose membership in `lut` equals `member`: nibble
-/// tables with `vpshufb` in the AVX2 instance, scalar lookups otherwise.
-#[inline(always)]
-fn span<V: Vector>(s: &[u8], lut: &Lut, member: bool) -> Option<usize> {
-    // SAFETY: the slice is readable for its length; the AVX2 kernel is only
-    // reached from the AVX2 instance.
-    unsafe {
-        if V::BYTES == 32 {
-            span_avx2(s.as_ptr(), s.len(), lut, member)
-        } else {
-            span_scalar(s.as_ptr(), s.len(), lut, member)
-        }
     }
 }
 

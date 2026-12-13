@@ -6,7 +6,9 @@
 //! haystack scanned so far; inputs that exhaust it (periodic, low-entropy, or
 //! adversarial text) continue with Two-Way, so every search is O(n + m).
 
-use crate::scan::{EqOrNul, InSetOrNul, Mismatch, StrMismatch, WEq, WMismatch, first};
+use core::arch::x86_64::{__m128i, __m256i};
+
+use crate::scan::{Eq, InSet2OrNul, Mismatch, StrMismatch, WEq, WMismatch, first};
 use crate::types::wchar_t;
 use crate::vector::{Vector, to_lower};
 
@@ -56,6 +58,24 @@ fn max_suffix<T: Copy + Ord>(n: &[T], canon: impl Fn(T) -> T, reverse: bool) -> 
     (ms, p)
 }
 
+/// Crochemore-Perrin critical factorization: returns `(suffix, period, periodic)`.
+#[inline(always)]
+fn critical_factorization<T: Copy + Ord>(
+    needle: &[T],
+    canon: impl Fn(T) -> T + Copy,
+) -> (usize, usize, bool) {
+    let (ms, p) = max_suffix(needle, canon, false);
+    let (msr, pr) = max_suffix(needle, canon, true);
+    let (suffix, period) = if msr.wrapping_add(1) < ms.wrapping_add(1) {
+        (ms.wrapping_add(1), p)
+    } else {
+        (msr.wrapping_add(1), pr)
+    };
+    let periodic = suffix + period <= needle.len()
+        && (0..suffix).all(|i| canon(needle[i]) == canon(needle[i + period]));
+    (suffix, period, periodic)
+}
+
 /// Index of the first element of `needle` in `hay` under `canon`, in
 /// O(len(hay) + len(needle)) time and O(1) space.
 pub(crate) fn two_way<T: Copy + Ord>(
@@ -70,17 +90,9 @@ pub(crate) fn two_way<T: Copy + Ord>(
     if m > hl {
         return None;
     }
-    let (ms, p) = max_suffix(needle, canon, false);
-    let (msr, pr) = max_suffix(needle, canon, true);
-    let (suffix, period) = if msr.wrapping_add(1) < ms.wrapping_add(1) {
-        (ms.wrapping_add(1), p)
-    } else {
-        (msr.wrapping_add(1), pr)
-    };
+    let (suffix, period, periodic) = critical_factorization(needle, canon);
     let eq = |i: usize, j: usize| canon(needle[i]) == canon(hay[i + j]);
 
-    let periodic =
-        suffix + period <= m && (0..suffix).all(|i| canon(needle[i]) == canon(needle[i + period]));
     let mut j = 0;
     if periodic {
         // A mismatch in the left half only advances by the period; remember
@@ -124,6 +136,134 @@ pub(crate) fn two_way<T: Copy + Ord>(
                 j += shift;
             } else {
                 j += i - suffix + 1;
+            }
+        }
+    }
+    None
+}
+
+/// Offset of the first byte in `p[..rem]` matching `ns` (or `ns_up` when
+/// `FOLD`, on NUL-free C-string haystacks).
+#[inline(always)]
+unsafe fn skip_to_suffix<V: Vector, const FOLD: bool>(
+    p: *const u8,
+    rem: usize,
+    ns: u8,
+    ns_up: u8,
+) -> Option<usize> {
+    // SAFETY: forwarded; `p` is readable for `rem` bytes.
+    unsafe {
+        if !FOLD || ns == ns_up {
+            first::<V, _>(Eq { p, c: ns }, rem)
+        } else {
+            first::<V, _>(
+                InSet2OrNul {
+                    p,
+                    c0: ns,
+                    c1: ns_up,
+                },
+                rem,
+            )
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[cold]
+#[inline(never)]
+unsafe fn two_way_bytes_avx2<const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    two_way_bytes_impl::<__m256i, FOLD>(hay, needle)
+}
+
+#[cold]
+#[inline(never)]
+fn two_way_bytes_sse2<const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    two_way_bytes_impl::<__m128i, FOLD>(hay, needle)
+}
+
+/// Out-of-line SIMD-accelerated Two-Way search for byte slices: keeps the
+/// fallback path and its stack frame out of the hot short-needle entry points.
+#[inline(always)]
+fn two_way_bytes<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if V::BYTES == 32 {
+        // SAFETY: only reached from the AVX2 instantiation.
+        unsafe { two_way_bytes_avx2::<FOLD>(hay, needle) }
+    } else {
+        two_way_bytes_sse2::<FOLD>(hay, needle)
+    }
+}
+
+/// SIMD-accelerated Two-Way search for byte slices: skips non-matching runs
+/// of `needle[suffix]` via `scan::first` while remaining strictly O(n + m).
+/// When `FOLD` is true, `hay` must not contain NUL bytes.
+#[inline(always)]
+fn two_way_bytes_impl<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let (hl, m) = (hay.len(), needle.len());
+    if m == 0 {
+        return Some(0);
+    }
+    if m > hl {
+        return None;
+    }
+    let canon = |b: u8| fold(b, FOLD);
+    let (suffix, period, periodic) = critical_factorization(needle, canon);
+
+    let (hp, np) = (hay.as_ptr(), needle.as_ptr());
+    let ns = canon(needle[suffix]);
+    let ns_up = ns.to_ascii_uppercase();
+    let max_j = hl - m;
+
+    // SAFETY: all accesses satisfy `j <= max_j` and `i < m`, so `j + i < hl`.
+    unsafe {
+        let mut j = 0usize;
+        if periodic {
+            let mut memory = 0usize;
+            while j <= max_j {
+                if memory <= suffix && canon(*hp.add(j + suffix)) != ns {
+                    j += skip_to_suffix::<V, FOLD>(hp.add(j + suffix), max_j - j + 1, ns, ns_up)?;
+                    memory = 0;
+                }
+                let mut i = suffix.max(memory);
+                while i < m && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                    i += 1;
+                }
+                if i >= m {
+                    let mut i = suffix.wrapping_sub(1);
+                    while memory < i.wrapping_add(1) && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                        i = i.wrapping_sub(1);
+                    }
+                    if i.wrapping_add(1) < memory + 1 {
+                        return Some(j);
+                    }
+                    j += period;
+                    memory = m - period;
+                } else {
+                    j += i - suffix + 1;
+                    memory = 0;
+                }
+            }
+        } else {
+            let shift = suffix.max(m - suffix) + 1;
+            while j <= max_j {
+                if canon(*hp.add(j + suffix)) != ns {
+                    j += skip_to_suffix::<V, FOLD>(hp.add(j + suffix), max_j - j + 1, ns, ns_up)?;
+                }
+                let mut i = suffix + 1;
+                while i < m && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                    i += 1;
+                }
+                if i >= m {
+                    let mut i = suffix.wrapping_sub(1);
+                    while i != usize::MAX && canon(*np.add(i)) == canon(*hp.add(j + i)) {
+                        i = i.wrapping_sub(1);
+                    }
+                    if i == usize::MAX {
+                        return Some(j);
+                    }
+                    j += shift;
+                } else {
+                    j += i - suffix + 1;
+                }
             }
         }
     }
@@ -267,7 +407,7 @@ impl<'a> Window<'a> {
                 return false;
             }
             let want = need.max(self.avail + 4096).min(self.hay.len());
-            match crate::mem::memchr_g::<V>(&self.hay[self.avail..want], 0) {
+            match crate::str::find_nul_g::<V>(&self.hay[self.avail..want]) {
                 Some(z) => {
                     self.avail += z;
                     self.ended = true;
@@ -291,56 +431,136 @@ impl<'a> Window<'a> {
     }
 }
 
-/// Long-needle search after glibc's `string/memmem.c`: the shift table is
-/// indexed by a hash of the haystack byte pair under the needle's end, which
-/// skips close to a needle length per step even on small alphabets.
-/// Verification work is budgeted; Two-Way takes over if it runs out.
+/// 10-bit hash of a byte pair: collision-free across lowercase ASCII pairs
+/// and mixes all bits of both bytes.
+#[inline(always)]
+fn hash2<const FOLD: bool>(prev: u8, cur: u8) -> usize {
+    let p = fold(prev, FOLD) as usize;
+    let c = fold(cur, FOLD) as usize;
+    (((p ^ (p >> 5)) << 5) ^ c) & 1023
+}
+
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn skip_search_avx2<const FOLD: bool, const NUL: bool>(
+    hay: &[u8],
+    needle: &[u8],
+) -> Option<usize> {
+    skip_search_impl::<__m256i, FOLD, NUL>(hay, needle)
+}
+
+#[cold]
+#[inline(never)]
+fn skip_search_sse2<const FOLD: bool, const NUL: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    skip_search_impl::<__m128i, FOLD, NUL>(hay, needle)
+}
+
+/// Out-of-line long-needle skip search: keeps the 1 KiB shift table off the
+/// short-needle `strstr`/`memmem` stack frame.
 #[inline(always)]
 fn skip_search<V: Vector, const FOLD: bool, const NUL: bool>(
     hay: &[u8],
     needle: &[u8],
 ) -> Option<usize> {
+    if V::BYTES == 32 {
+        // SAFETY: only reached from the AVX2 instantiation.
+        unsafe { skip_search_avx2::<FOLD, NUL>(hay, needle) }
+    } else {
+        skip_search_sse2::<FOLD, NUL>(hay, needle)
+    }
+}
+
+/// Long-needle search after glibc's `string/memmem.c`: a 1024-entry shift
+/// table indexed by a hash of the haystack byte pair under the needle's end
+/// skips close to a needle length per step with very low false-positive rate.
+/// Verification work is budgeted; Two-Way takes over if it runs out.
+#[inline(always)]
+fn skip_search_impl<V: Vector, const FOLD: bool, const NUL: bool>(
+    hay: &[u8],
+    needle: &[u8],
+) -> Option<usize> {
     let m = needle.len();
     let m1 = m - 1;
-    let canon = |b: u8| fold(b, FOLD);
-    let hash =
-        |prev: u8, cur: u8| (canon(cur) as usize).wrapping_sub((canon(prev) as usize) << 3) & 255;
     debug_assert!((3..=256).contains(&m));
-    let mut shift = [0u8; 256];
-    for i in 1..m1 {
-        shift[hash(needle[i - 1], needle[i])] = i as u8;
-    }
-    let end_hash = hash(needle[m1 - 1], needle[m1]);
-    let shift1 = m1 - shift[end_hash] as usize;
-    shift[end_hash] = m1 as u8;
 
+    // Zero via our own vector fill kernel so LLVM cannot emit a libc `memset`.
+    let mut shift_uninit = core::mem::MaybeUninit::<[u8; 1024]>::uninit();
+    let sp = shift_uninit.as_mut_ptr().cast::<u8>();
+    // SAFETY: `shift_uninit` is 1024 writable bytes.
+    unsafe { V::fill(sp, 0, 1024) };
+    let np = needle.as_ptr();
+    // SAFETY: `i < m1 < m == needle.len()`, hashes lie in `0..1024`.
+    let shift1 = unsafe {
+        for i in 1..m1 {
+            *sp.add(hash2::<FOLD>(*np.add(i - 1), *np.add(i))) = i as u8;
+        }
+        let end_hash = hash2::<FOLD>(*np.add(m1 - 1), *np.add(m1));
+        let s1 = m1 - *sp.add(end_hash) as usize;
+        *sp.add(end_hash) = m1 as u8;
+        s1
+    };
+
+    let hp = hay.as_ptr();
     let mut win = Window::new(hay, NUL);
     let (mut p, mut work) = (0usize, 0usize);
     while win.covers::<V>(p + m) {
-        // Skip ahead until the pair under the needle's end hashes like a
-        // pair in the needle.
-        let tmp = loop {
-            p += m1;
-            let t = shift[hash(hay[p - 1], hay[p])] as usize;
-            if t != 0 || !win.covers::<V>(p + m) {
-                break t;
+        // SAFETY: `win.avail <= hay.len()`, so all indices `< win.avail` are
+        // in-bounds for `hp`.
+        unsafe {
+            let chunk_limit = win.avail - m;
+            // Fast raw-pointer skip loop within the known-valid window.
+            let step2 = 2 * m1;
+            let mut tmp = 0usize;
+            while p + step2 <= chunk_limit {
+                let p1 = p + m1;
+                let t1 = *sp.add(hash2::<FOLD>(*hp.add(p1 - 1), *hp.add(p1))) as usize;
+                let p2 = p + step2;
+                let t2 = *sp.add(hash2::<FOLD>(*hp.add(p2 - 1), *hp.add(p2))) as usize;
+                if (t1 | t2) != 0 {
+                    if t1 != 0 {
+                        p = p1;
+                        tmp = t1;
+                    } else {
+                        p = p2;
+                        tmp = t2;
+                    }
+                    break;
+                }
+                p = p2;
             }
-        };
-        p -= tmp;
-        if tmp < m1 {
-            continue;
+            if tmp == 0 {
+                while p <= chunk_limit {
+                    p += m1;
+                    let t = *sp.add(hash2::<FOLD>(*hp.add(p - 1), *hp.add(p))) as usize;
+                    if t != 0 {
+                        tmp = t;
+                        break;
+                    }
+                }
+            }
+            if tmp == 0 {
+                // Reached the end of this chunk; let `win.covers` extend it.
+                // Step back by `m1` only if `p` overshot `chunk_limit` with a
+                // non-matching end pair; `p` now points past `chunk_limit` and
+                // we still need to test `p` once more bytes are available.
+                continue;
+            }
+            p -= tmp;
+            if tmp < m1 {
+                continue;
+            }
+            // The end pair hashed to `m1`; verify `p + m <= win.avail` (since
+            // `p + tmp <= chunk_limit + m1 = win.avail - 1`, `p + m <= win.avail`).
+            match verify::<V, FOLD>(hp.add(p), np, m) {
+                None => return Some(p),
+                Some(k) => work += k + 1,
+            }
+            if over_budget(work, p) {
+                let end = win.len::<V>();
+                return two_way_bytes::<V, FOLD>(&hay[p..end], needle).map(|i| i + p);
+            }
+            p += shift1;
         }
-        // The end pair matches; equal leading bytes imply an equal last byte.
-        // SAFETY: p + m <= win.avail <= hay.len().
-        match unsafe { verify::<V, FOLD>(hay.as_ptr().add(p), needle.as_ptr(), m1) } {
-            None => return Some(p),
-            Some(k) => work += k + 1,
-        }
-        if over_budget(work, p) {
-            let end = win.len::<V>();
-            return two_way(&hay[p..end], needle, canon).map(|i| i + p);
-        }
-        p += shift1;
     }
     None
 }
@@ -353,7 +573,7 @@ pub(crate) fn memmem<V: Vector>(hay: &[u8], needle: &[u8]) -> Option<usize> {
         0 => return Some(0),
         _ if m > hay.len() => return None,
         1 => return crate::mem::memchr_g::<V>(hay, needle[0]),
-        _ if m > SKIP_MAX => return two_way(hay, needle, |b| b),
+        _ if m > SKIP_MAX => return two_way_bytes::<V, false>(hay, needle),
         _ if m >= LONG => return skip_search::<V, false, false>(hay, needle),
         _ => {}
     }
@@ -361,39 +581,19 @@ pub(crate) fn memmem<V: Vector>(hay: &[u8], needle: &[u8]) -> Option<usize> {
     match unsafe { prefilter::<V, false, false>(hay.as_ptr(), hay.len(), needle.as_ptr(), m) } {
         Pre::Found(i) => Some(i),
         Pre::Missing => None,
-        Pre::Fallback(j) => two_way(&hay[j..], needle, |b| b).map(|i| i + j),
+        Pre::Fallback(j) => two_way_bytes::<V, false>(&hay[j..], needle).map(|i| i + j),
     }
 }
 
 /// `strstr`/`strcasestr` on C strings: `needle` holds no NUL and has at
-/// least one byte; `hay` ends at its first NUL or slice end.
+/// least two bytes; `hay` ends at its first NUL or slice end.
 #[inline(always)]
 pub(crate) fn strstr<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let m = needle.len();
-    debug_assert!(m >= 1);
-    if m == 1 {
-        let c = needle[0];
-        let p = hay.as_ptr();
-        // SAFETY: the slice is readable for its length.
-        let hit = unsafe {
-            if FOLD {
-                let (lo, up) = (c.to_ascii_lowercase(), c.to_ascii_uppercase());
-                first::<V, _>(
-                    InSetOrNul {
-                        p,
-                        set: [lo, up, lo, up],
-                    },
-                    hay.len(),
-                )
-            } else {
-                first::<V, _>(EqOrNul { p, c }, hay.len())
-            }
-        };
-        return hit.filter(|&i| hay[i] != 0);
-    }
+    debug_assert!(m >= 2);
     if m > SKIP_MAX {
         let end = crate::str::strlen_g::<V>(hay);
-        return two_way(&hay[..end], needle, |b| fold(b, FOLD));
+        return two_way_bytes::<V, FOLD>(&hay[..end], needle);
     }
     if m >= LONG {
         return skip_search::<V, FOLD, true>(hay, needle);
@@ -405,7 +605,7 @@ pub(crate) fn strstr<V: Vector, const FOLD: bool>(hay: &[u8], needle: &[u8]) -> 
         Pre::Fallback(j) => {
             let rest = &hay[j..];
             let end = crate::str::strlen_g::<V>(rest);
-            two_way(&rest[..end], needle, |b| fold(b, FOLD)).map(|i| i + j)
+            two_way_bytes::<V, FOLD>(&rest[..end], needle).map(|i| i + j)
         }
     }
 }

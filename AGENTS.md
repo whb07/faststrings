@@ -16,7 +16,7 @@
 - Write kernels once, generic over `vector::Vector` (`__m128i`/`__m256i` on `x86_64`, `uint8x16_t` on `aarch64`), and instantiate them with `simd_api!` (safe slice APIs) or `simd_kernel!` (raw pointer APIs). On `x86_64`, every function that uses 256-bit intrinsics must be either `#[target_feature(enable = "avx2")]` or `#[inline(always)]` and reachable only from such functions; otherwise each intrinsic becomes an out-of-line call.
 
 ## no_std
-- The library is `#![no_std]` with no dependencies. `strdup`/`strndup`/`wcsdup` sit behind the default `alloc` feature.
+- The library is `#![no_std]` with no dependencies. `strdup`/`strndup`/`wcsdup` sit behind the default `alloc` feature. The `strict-bounds` feature turns off the aarch64 page-safe over-read (see slice semantics below).
 - Tests and benchmarks may use `std`.
 
 ## CRITICAL: Intrinsics and libc Call-Through
@@ -33,7 +33,10 @@
 
 ## Project Structure & Module Organization
 - Public, safe slice APIs: `mem.rs`, `str.rs`, `search.rs`, `wide.rs`, `wmem.rs`, `token.rs`, plus one-function modules (`strtok_r.rs`, `stpncpy.rs`, `strerror_r.rs`, ...). `raw.rs` exposes the raw-pointer memory kernels.
-- Slice semantics: a C string ends at its first NUL or the slice end; functions never read or write outside their slices (no page-crossing over-reads).
+- Slice semantics: a C string ends at its first NUL or the slice end. Functions never **write** outside their slices and never read across a page boundary they do not own.
+  - On `aarch64`, read-only scans of fewer than 16 bytes (`strlen`, `strnlen`, `memchr`, `memrchr`, `strchr`, `strcmp`/`strncmp`, small-set `strspn`/`strcspn`) load one whole 16-byte vector that may extend past the slice, but only when it stays inside the slice's 4 KiB page (`scan::overread_mask`, `scan::page_has_16`); the bytes outside the slice are masked off before use. This removes the per-size-class branches below 16 bytes and measured faster on the size-mix benchmarks.
+  - Such loads must go through `arch::load_q_off` (inline asm), never a Rust-level read, and must keep an in-bounds fallback: Miri uses it, and so does the `strict-bounds` cargo feature (for Arm MTE, Valgrind, HWASan).
+  - Everything else, and all of `x86_64`, still reads strictly inside the slice. `tests/guard_pages.rs` must pass in both configurations.
 - Internals:
   - `arch.rs`: feature detection, `dispatch!`/`simd_api!`/`simd_kernel!`, optimizer barriers (`opaque*`).
   - `vector.rs`: the `Vector` trait over `__m128i`/`__m256i` (`x86_64`) and `uint8x16_t` (`aarch64`).
@@ -53,6 +56,7 @@
 - The benchmark is `benches/vs_glibc.rs` (no Criterion). A full run takes a few seconds; keep it that way. Do not add slow benchmark suites.
   - `taskset -c 2 cargo bench --bench vs_glibc [-- <filter>]` measures the generic build (run-time dispatch).
   - Add `RUSTFLAGS="-C target-cpu=x86-64-v3"` to measure a compile-time AVX2 build.
+  - `-- --small` runs only the "mix" cases: one per commonly used function, with the size (and offset, hit or mismatch position) changing on every call, drawn from small-skewed distributions like production profiles. Fixed-size cases predict every size-class branch perfectly; the mixes do not. Tune against both and prefer the mixes when they disagree.
   - Both sides are called through function pointers. Each case takes interleaved samples and reports the median ratio with its IQR. `FASTSTRINGS_MAX_RATIO=<r>` exits non-zero when any ratio exceeds `r`.
   - Results move about ±10% between builds because of code layout; compare ratios from the same binary, and check that the machine is idle (`uptime`) before trusting them.
 
@@ -62,7 +66,7 @@
   - x86_64 generic: `cargo test --release`
   - x86_64 AVX2 at compile time: `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release`
   - x86_64 SSE2 fallback: `RUSTFLAGS="--cfg faststrings_force_sse2" cargo test --release`
-  - aarch64 NEON: `cargo test --release` (and `--lib --no-default-features`)
+  - aarch64 NEON: `cargo test --release` (and `--lib --no-default-features`, and `--features strict-bounds`)
 - `cargo test` (debug) also runs with overflow checks.
 - `cargo clippy --all-targets --all-features -- -D warnings` (also with the two `RUSTFLAGS` above, and `--lib --no-default-features`).
 - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`

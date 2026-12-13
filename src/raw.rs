@@ -1,8 +1,11 @@
 //! Raw-pointer memory kernels with C semantics.
 //!
-//! These are the length-bounded routines the safe API is built on. They read
-//! and write exactly the `n` bytes named (never past them), so they are safe
-//! to use on any valid allocation, including at the end of a page.
+//! These are the length-bounded routines the safe API is built on. They
+//! write exactly the `n` bytes named and never read across a page boundary
+//! outside them, so they are safe to use on any valid allocation, including
+//! at the end of a page. (On aarch64, `memchr` and `memrchr` of fewer than
+//! 16 bytes load one 16-byte vector that may extend past the range inside
+//! its page; the `strict-bounds` feature turns that off.)
 
 #[cfg(target_arch = "x86_64")]
 use crate::scan::Mismatch;

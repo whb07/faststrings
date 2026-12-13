@@ -248,8 +248,26 @@ fn compare_exact_aarch64<V: Vector>(s1: &[u8], s2: &[u8], n: usize, m: usize) ->
     let half = |p: *const u8, i: usize| unsafe {
         core::ptr::read_unaligned(p.add(i).cast::<u32>()) as u64
     };
-    // SAFETY: every read lies inside `[0, m)`.
+    // SAFETY: every read lies inside `[0, m)`, except the page-safe loads.
     unsafe {
+        // Below 16 bytes one page-safe 16-byte load per string covers the
+        // slices (unless one of them sits in the last 15 bytes of a page:
+        // then the in-bounds classes below take over).
+        #[cfg(all(not(feature = "strict-bounds"), not(miri)))]
+        if m < 16 {
+            use crate::scan::{low_lanes, page_has_16};
+            out_of_line();
+            if m != 0 && page_has_16(a) & page_has_16(b) {
+                let x = crate::arch::load_q_off::<0>(a);
+                let y = crate::arch::load_q_off::<0>(b);
+                let d = StrMismatch::<false>::mismatch_mask::<V128>(x, y) & low_lanes(m);
+                if d == 0 {
+                    none!("n6");
+                }
+                let i = d.first_byte();
+                return unmerged!("over", *a.add(i) as i32 - *b.add(i) as i32);
+            }
+        }
         // Below 16 bytes the loads of a class overlap and are combined
         // without a branch; they are in string order, so the first hit found
         // is the first hit of the strings.

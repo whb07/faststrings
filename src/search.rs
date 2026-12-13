@@ -142,6 +142,19 @@ fn strchr_neon(s: &[u8], c: u8) -> Option<usize> {
         // LLVM from hoisting the subtraction above the dispatch and from
         // merging the epilogues behind a jump.
         let fin = |pos: usize| (*p.add(pos) == c).then_some(pos);
+        // Below 16 bytes one page-safe 16-byte load covers the slice.
+        #[cfg(all(not(feature = "strict-bounds"), not(miri)))]
+        if n < 16 {
+            out_of_line();
+            if n == 0 {
+                return None;
+            }
+            let m = crate::scan::overread_mask(e, n);
+            if m == 0 {
+                return None;
+            }
+            return fin(m.first_byte());
+        }
         if n < 5 {
             out_of_line();
             if n == 0 {

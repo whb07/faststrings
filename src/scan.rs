@@ -596,9 +596,24 @@ unsafe fn resolve4_last<V: Vector, S: Scan>(s: S, base: usize) -> Option<usize> 
 /// of the slice (which then stays inside the page too). The extra bytes are
 /// masked off. This is the page-safe over-read every libc uses; it goes
 /// through an inline-asm load so the compiler never reasons about it.
+/// Whether the 16 bytes at `p` lie inside one 4 KiB page, so that loading
+/// them cannot fault when at least the first byte is readable.
 #[cfg(all(target_arch = "aarch64", not(feature = "strict-bounds"), not(miri)))]
 #[inline(always)]
-unsafe fn overread_mask<S: Scan>(s: S, n: usize) -> u64 {
+pub(crate) fn page_has_16(p: *const u8) -> bool {
+    (p as usize & 4095) <= 4096 - 16
+}
+
+/// Mask keeping the low `n` byte lanes (`1 <= n < 16`).
+#[cfg(all(target_arch = "aarch64", not(feature = "strict-bounds"), not(miri)))]
+#[inline(always)]
+pub(crate) fn low_lanes(n: usize) -> u64 {
+    u64::MAX >> (64 - 4 * n)
+}
+
+#[cfg(all(target_arch = "aarch64", not(feature = "strict-bounds"), not(miri)))]
+#[inline(always)]
+pub(crate) unsafe fn overread_mask<S: Scan>(s: S, n: usize) -> u64 {
     debug_assert!((1..16).contains(&n) && !S::TWO && S::UNIT == 1);
     // SAFETY: both loads stay inside the page(s) the slice occupies.
     unsafe {
@@ -981,6 +996,15 @@ pub(crate) unsafe fn last<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
     unsafe {
         // As in `first_one_input`: each class below 16 bytes sits out of
         // line behind one taken branch and 16 bytes and up fall through.
+        #[cfg(all(target_arch = "aarch64", not(feature = "strict-bounds"), not(miri)))]
+        if u == 1 && !S::TWO && n < 16 {
+            crate::arch::out_of_line();
+            if n == 0 {
+                return None;
+            }
+            let m = overread_mask(s, n);
+            return (m != 0).then(|| m.last_elem(1));
+        }
         #[cfg(target_arch = "aarch64")]
         if u == 1 {
             use crate::arch::out_of_line;
@@ -1005,14 +1029,6 @@ pub(crate) unsafe fn last<V: Vector, S: Scan>(s: S, n: usize) -> Option<usize> {
                 }
                 let m = s.block_mask::<V128>(0);
                 return (!m.is_zero()).then(|| m.last_elem(u));
-            }
-            #[cfg(all(target_arch = "aarch64", not(feature = "strict-bounds"), not(miri)))]
-            if S::UNIT == 1 && !S::TWO {
-                if n == 0 {
-                    return None;
-                }
-                let m = overread_mask(s, n);
-                return (m != 0).then(|| m.last_elem(1));
             }
             return s.small_last(n);
         }
@@ -1852,7 +1868,7 @@ impl<const FOLD: bool> StrMismatch<FOLD> {
     }
     /// Bitmask of lanes where `x` is NUL or differs from `y` (after optional ASCII folding).
     #[inline(always)]
-    unsafe fn mismatch_mask<V: Vector>(x: V, y: V) -> V::Mask {
+    pub(crate) unsafe fn mismatch_mask<V: Vector>(x: V, y: V) -> V::Mask {
         unsafe {
             let zero = V::splat8(0);
             let eq = if FOLD {

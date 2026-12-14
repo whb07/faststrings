@@ -9,12 +9,12 @@
 
 use core::ptr;
 
-/// Computes the maximal suffix `(pos, period)` of `needle[0..m]` under `<` (`reverse == false`)
+/// Computes the maximal suffix `(pos, period)` of `needle[0..len]` under `<` (`reverse == false`)
 /// or `>` (`reverse == true`).
 ///
 /// # Safety
 ///
-/// `needle` must be valid for reads of `m` bytes (`m >= 2`).
+/// `needle` must be valid for reads of `len` bytes (`len >= 2`).
 #[inline]
 unsafe fn maximal_suffix(needle: *const u8, len: usize, reverse: bool) -> (usize, usize) {
     let mut ms: usize = usize::MAX; // represents -1
@@ -71,20 +71,128 @@ unsafe fn bytes_eq(lhs: *const u8, rhs: *const u8, len: usize) -> bool {
     true
 }
 
-/// Critical factorization `(ell, period, is_periodic)` of `needle[0..m]` (`m >= 2`).
+/// Critical factorization `(ell, period, is_periodic)` of `needle[0..len]` (`len >= 2`).
 #[inline]
-unsafe fn factorize(needle: *const u8, m: usize) -> (usize, usize, bool) {
-    // SAFETY: Caller guarantees `needle` is valid for `m >= 2` bytes.
-    let (l1, p1) = unsafe { maximal_suffix(needle, m, false) };
+unsafe fn factorize(needle: *const u8, len: usize) -> (usize, usize, bool) {
+    // SAFETY: Caller guarantees `needle` is valid for `len >= 2` bytes.
+    let (l1, p1) = unsafe { maximal_suffix(needle, len, false) };
     // SAFETY: Same valid range.
-    let (l2, p2) = unsafe { maximal_suffix(needle, m, true) };
-    let (ell, p) = if l1 >= l2 { (l1, p1) } else { (l2, p2) };
-    // SAFETY: `ell + p <= m` holds whenever `ell < p` (and `ell == 0` short-circuits).
-    let is_periodic = ell == 0 || (ell + p <= m && unsafe { bytes_eq(needle, needle.add(p), ell) });
+    let (l2, p2) = unsafe { maximal_suffix(needle, len, true) };
+    let (ell, period) = if l1 >= l2 { (l1, p1) } else { (l2, p2) };
+    // SAFETY: `ell + period <= len` holds whenever checked (and `ell == 0` short-circuits).
+    let is_periodic =
+        ell == 0 || (ell + period <= len && unsafe { bytes_eq(needle, needle.add(period), ell) });
     if is_periodic {
-        (ell, p, true)
+        (ell, period, true)
     } else {
-        (ell, ell.max(m - ell) + 1, false)
+        (ell, ell.max(len - ell) + 1, false)
+    }
+}
+
+/// Single Crochemore–Perrin window probe at `cur[0..nlen]` against `needle[0..nlen]`.
+///
+/// Returns `0` on an exact match, or a positive advance `step` (`1 <= step <= nlen`) while
+/// updating `memory` when `PERIODIC` is true.
+///
+/// # Safety
+///
+/// Both `cur` and `needle` must be valid for `nlen` byte reads (`nlen >= 2`).
+#[inline]
+unsafe fn twoway_step<const PERIODIC: bool>(
+    cur: *const u8,
+    needle: *const u8,
+    nlen: usize,
+    ell: usize,
+    period: usize,
+    memory: &mut usize,
+) -> usize {
+    let mem = if PERIODIC { *memory } else { 0 };
+    let mut idx = if PERIODIC { ell.max(mem) } else { ell };
+    // SAFETY: `idx < nlen`, and both `cur` and `needle` are valid for `nlen` byte reads.
+    while idx < nlen
+        && unsafe { ptr::read_volatile(cur.add(idx)) == ptr::read_volatile(needle.add(idx)) }
+    {
+        idx += 1;
+    }
+    if idx >= nlen {
+        let mut left = ell;
+        // SAFETY: `left - 1 < ell < nlen`.
+        while left > mem
+            && unsafe {
+                ptr::read_volatile(cur.add(left - 1)) == ptr::read_volatile(needle.add(left - 1))
+            }
+        {
+            left -= 1;
+        }
+        if left <= mem {
+            return 0;
+        }
+        if PERIODIC {
+            *memory = nlen - period;
+        }
+        period
+    } else {
+        if PERIODIC {
+            *memory = 0;
+        }
+        idx - ell + 1
+    }
+}
+
+#[inline]
+unsafe fn memmem_loop<const PERIODIC: bool>(
+    hay: *const u8,
+    limit: usize,
+    needle: *const u8,
+    nlen: usize,
+    ell: usize,
+    period: usize,
+) -> *const u8 {
+    let mut offset: usize = 0;
+    let mut memory: usize = 0;
+    while offset <= limit {
+        // SAFETY: `offset <= hlen - nlen`, so `hay.add(offset)` is valid for `nlen` bytes.
+        let cur = unsafe { hay.add(offset) };
+        // SAFETY: Both `cur` and `needle` are valid for `nlen` bytes.
+        let step = unsafe { twoway_step::<PERIODIC>(cur, needle, nlen, ell, period, &mut memory) };
+        if step == 0 {
+            return cur;
+        }
+        offset += step;
+    }
+    ptr::null()
+}
+
+#[inline]
+unsafe fn strstr_loop<const PERIODIC: bool>(
+    hay: *const u8,
+    needle: *const u8,
+    nlen: usize,
+    ell: usize,
+    period: usize,
+) -> *const u8 {
+    let mut cur = hay;
+    let mut avail: usize = 0;
+    let mut memory: usize = 0;
+    loop {
+        if avail < nlen {
+            let need = (nlen - avail).max(256);
+            // SAFETY: `cur.add(avail)` points inside NUL-terminated `hay` (`avail` preceding
+            // bytes are verified non-NUL).
+            avail += unsafe { crate::arch::strnlen(cur.add(avail), need) };
+            if avail < nlen {
+                return ptr::null();
+            }
+        }
+        // SAFETY: `avail >= nlen`, so `cur[0..nlen]` is valid and non-NUL.
+        let step = unsafe { twoway_step::<PERIODIC>(cur, needle, nlen, ell, period, &mut memory) };
+        if step == 0 {
+            return cur;
+        }
+        // SAFETY: `step <= nlen <= avail` always holds (when `!PERIODIC`, `1 <= ell <= nlen - 1`,
+        // so `period = ell.max(nlen - ell) + 1 <= nlen <= avail`).
+        cur = unsafe { cur.add(step) };
+        avail -= step;
     }
 }
 
@@ -118,78 +226,15 @@ pub unsafe extern "C" fn memmem_twoway(
     }
 
     // SAFETY: `nlen >= 2` and `needle` is valid for `nlen` bytes.
-    let (ell, p, is_periodic) = unsafe { factorize(needle, nlen) };
+    let (ell, period, is_periodic) = unsafe { factorize(needle, nlen) };
     let limit = hlen - nlen;
-    let mut j: usize = 0;
-
     if is_periodic {
-        let mut memory: usize = 0;
-        while j <= limit {
-            let mut i = ell.max(memory);
-            // SAFETY: `j + i < hlen` and `i < nlen`.
-            while i < nlen
-                && unsafe {
-                    ptr::read_volatile(hay.add(j + i)) == ptr::read_volatile(needle.add(i))
-                }
-            {
-                i += 1;
-            }
-            if i >= nlen {
-                let mut i = ell;
-                // SAFETY: `j + i - 1 < hlen` and `i - 1 < nlen`.
-                while i > memory
-                    && unsafe {
-                        ptr::read_volatile(hay.add(j + i - 1))
-                            == ptr::read_volatile(needle.add(i - 1))
-                    }
-                {
-                    i -= 1;
-                }
-                if i <= memory {
-                    // SAFETY: `j <= hlen - nlen < hlen`.
-                    return unsafe { hay.add(j) };
-                }
-                j += p;
-                memory = nlen - p;
-            } else {
-                j += i - ell + 1;
-                memory = 0;
-            }
-        }
+        // SAFETY: `limit + nlen == hlen` and both buffers are valid.
+        unsafe { memmem_loop::<true>(hay, limit, needle, nlen, ell, period) }
     } else {
-        while j <= limit {
-            let mut i = ell;
-            // SAFETY: `j + i < hlen` and `i < nlen`.
-            while i < nlen
-                && unsafe {
-                    ptr::read_volatile(hay.add(j + i)) == ptr::read_volatile(needle.add(i))
-                }
-            {
-                i += 1;
-            }
-            if i >= nlen {
-                let mut i = ell;
-                // SAFETY: `j + i - 1 < hlen` and `i - 1 < nlen`.
-                while i > 0
-                    && unsafe {
-                        ptr::read_volatile(hay.add(j + i - 1))
-                            == ptr::read_volatile(needle.add(i - 1))
-                    }
-                {
-                    i -= 1;
-                }
-                if i == 0 {
-                    // SAFETY: `j <= hlen - nlen < hlen`.
-                    return unsafe { hay.add(j) };
-                }
-                j += p;
-            } else {
-                j += i - ell + 1;
-            }
-        }
+        // SAFETY: `limit + nlen == hlen` and both buffers are valid.
+        unsafe { memmem_loop::<false>(hay, limit, needle, nlen, ell, period) }
     }
-
-    ptr::null()
 }
 
 /// Exact `O(strlen(hay) + strlen(needle))` Two-Way search for NUL-terminated `needle` inside
@@ -216,114 +261,12 @@ pub unsafe extern "C" fn strstr_twoway(hay: *const u8, needle: *const u8) -> *co
     // SAFETY: `needle` is NUL-terminated; `nlen >= 2`.
     let nlen = unsafe { crate::arch::strlen(needle) };
     // SAFETY: `needle` is valid for `nlen >= 2` bytes.
-    let (ell, p, is_periodic) = unsafe { factorize(needle, nlen) };
-
-    let mut cur = hay;
-    let mut avail: usize = 0;
-
+    let (ell, period, is_periodic) = unsafe { factorize(needle, nlen) };
     if is_periodic {
-        let mut memory: usize = 0;
-        loop {
-            if avail < nlen {
-                let need = (nlen - avail).max(256);
-                // SAFETY: `cur.add(avail)` points inside the NUL-terminated `hay` string
-                // (all `avail` bytes before it are non-NUL).
-                let extra = unsafe { crate::arch::strnlen(cur.add(avail), need) };
-                avail += extra;
-                if avail < nlen {
-                    return ptr::null();
-                }
-            }
-            let mut i = ell.max(memory);
-            // SAFETY: `avail >= nlen`, so `cur[0..nlen]` is valid and non-NUL.
-            while i < nlen
-                && unsafe { ptr::read_volatile(cur.add(i)) == ptr::read_volatile(needle.add(i)) }
-            {
-                i += 1;
-            }
-            if i >= nlen {
-                let mut i = ell;
-                // SAFETY: `i - 1 < ell < nlen <= avail`.
-                while i > memory
-                    && unsafe {
-                        ptr::read_volatile(cur.add(i - 1)) == ptr::read_volatile(needle.add(i - 1))
-                    }
-                {
-                    i -= 1;
-                }
-                if i <= memory {
-                    return cur;
-                }
-                // SAFETY: `p <= nlen <= avail`, so `cur.add(p)` stays within `hay`.
-                cur = unsafe { cur.add(p) };
-                avail -= p;
-                memory = nlen - p;
-            } else {
-                let step = i - ell + 1;
-                // SAFETY: `step <= nlen - ell <= nlen <= avail`.
-                cur = unsafe { cur.add(step) };
-                avail -= step;
-                memory = 0;
-            }
-        }
+        // SAFETY: Both `hay` and `needle` are valid NUL-terminated strings.
+        unsafe { strstr_loop::<true>(hay, needle, nlen, ell, period) }
     } else {
-        loop {
-            if avail < nlen {
-                let need = (nlen - avail).max(256);
-                // SAFETY: `cur.add(avail)` points inside the NUL-terminated `hay` string.
-                let extra = unsafe { crate::arch::strnlen(cur.add(avail), need) };
-                avail += extra;
-                if avail < nlen {
-                    return ptr::null();
-                }
-            }
-            let mut i = ell;
-            // SAFETY: `avail >= nlen`, so `cur[0..nlen]` is valid and non-NUL.
-            while i < nlen
-                && unsafe { ptr::read_volatile(cur.add(i)) == ptr::read_volatile(needle.add(i)) }
-            {
-                i += 1;
-            }
-            if i >= nlen {
-                let mut i = ell;
-                // SAFETY: `i - 1 < ell < nlen <= avail`.
-                while i > 0
-                    && unsafe {
-                        ptr::read_volatile(cur.add(i - 1)) == ptr::read_volatile(needle.add(i - 1))
-                    }
-                {
-                    i -= 1;
-                }
-                if i == 0 {
-                    return cur;
-                }
-                // SAFETY: `p <= nlen <= avail`? Wait: `p = max(ell, nlen - ell) + 1` can equal `nlen`!
-                // Wait: if `ell == 0`, `p = nlen + 1` -> `p` can exceed `avail` when `avail == nlen`!
-                // Clamp step safely using `avail`: if `p > avail`, skip `avail` bytes first, then
-                // verify the remaining `p - avail` bytes do not hit NUL!
-                if p <= avail {
-                    // SAFETY: `p <= avail`, so `cur.add(p)` stays within `hay`.
-                    cur = unsafe { cur.add(p) };
-                    avail -= p;
-                } else {
-                    let skip_more = p - avail;
-                    // SAFETY: `cur.add(avail)` is inside `hay` (preceded by non-NUL bytes).
-                    cur = unsafe { cur.add(avail) };
-                    avail = 0;
-                    // SAFETY: `cur` is inside NUL-terminated `hay`.
-                    let checked = unsafe { crate::arch::strnlen(cur, skip_more) };
-                    if checked < skip_more {
-                        return ptr::null();
-                    }
-                    // SAFETY: All `skip_more` bytes were verified non-NUL.
-                    cur = unsafe { cur.add(skip_more) };
-                }
-            } else {
-                let step = i - ell + 1;
-                // SAFETY: `step <= nlen - ell <= nlen <= avail`.
-                cur = unsafe { cur.add(step) };
-                avail -= step;
-            }
-        }
+        // SAFETY: Both `hay` and `needle` are valid NUL-terminated strings.
+        unsafe { strstr_loop::<false>(hay, needle, nlen, ell, period) }
     }
 }

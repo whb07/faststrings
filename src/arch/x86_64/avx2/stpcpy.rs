@@ -162,7 +162,7 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "vmovdqu ymm1, ymmword ptr [rsi + rdx - 31]",
         "add r8, rsi",
         "lea rax, [r8 + rdx]",
-        "vmovdqu ymmword ptr [r8 + rdx - 31], ymm1",
+        "vmovdqu ymmword ptr [rax - 31], ymm1",
         "vzeroupper",
         "ret",
         // Tier 2 hit (`32..63B`): overlapping 32B tail copy.

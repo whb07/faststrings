@@ -391,17 +391,21 @@ mod ref_impl {
         }
         ptr::null_mut()
     }
-    pub unsafe fn strspn(s: *const u8, accept: *const u8) -> usize {
+    unsafe fn charset_table(set: *const u8) -> [bool; 256] {
         let mut table = [false; 256];
         let mut j = 0;
         loop {
-            let b = unsafe { *accept.add(j) };
+            let b = unsafe { *set.add(j) };
             if b == 0 {
                 break;
             }
             table[usize::from(b)] = true;
             j += 1;
         }
+        table
+    }
+    pub unsafe fn strspn(s: *const u8, accept: *const u8) -> usize {
+        let table = unsafe { charset_table(accept) };
         let mut i = 0;
         while table[usize::from(unsafe { *s.add(i) })] {
             i += 1;
@@ -409,58 +413,32 @@ mod ref_impl {
         i
     }
     pub unsafe fn strcspn(s: *const u8, reject: *const u8) -> usize {
-        let mut table = [false; 256];
+        let mut table = unsafe { charset_table(reject) };
         table[0] = true;
-        let mut j = 0;
-        loop {
-            let b = unsafe { *reject.add(j) };
-            if b == 0 {
-                break;
-            }
-            table[usize::from(b)] = true;
-            j += 1;
-        }
         let mut i = 0;
         while !table[usize::from(unsafe { *s.add(i) })] {
             i += 1;
         }
         i
     }
-    pub unsafe fn strpbrk(mut s: *const u8, accept: *const u8) -> *const u8 {
-        let mut table = [false; 256];
-        let mut j = 0;
-        loop {
-            let b = unsafe { *accept.add(j) };
-            if b == 0 {
-                break;
-            }
-            table[usize::from(b)] = true;
-            j += 1;
-        }
-        loop {
-            let b = unsafe { *s };
-            if b == 0 {
-                return ptr::null();
-            }
-            if table[usize::from(b)] {
-                return s;
-            }
-            s = unsafe { s.add(1) };
-        }
+    pub unsafe fn strpbrk(s: *const u8, accept: *const u8) -> *const u8 {
+        let off = unsafe { strcspn(s, accept) };
+        let p = unsafe { s.add(off) };
+        if unsafe { *p } == 0 { ptr::null() } else { p }
     }
 }
 
 const CANARY: u8 = 0xA5;
 
-fn assert_canary_write(
+fn assert_canary_write_ret(
     dst_fast: &mut [u8],
     dst_ref: &mut [u8],
     da: usize,
     write_len: usize,
     context: core::fmt::Arguments<'_>,
     mut run_fast: impl FnMut(*mut u8) -> *mut u8,
-    mut run_ref: impl FnMut(*mut u8),
-) {
+    mut run_ref: impl FnMut(*mut u8) -> *mut u8,
+) -> Option<usize> {
     const GUARD: usize = 16;
     let total = GUARD + da + write_len + GUARD;
     dst_fast[..total].fill(CANARY);
@@ -469,10 +447,46 @@ fn assert_canary_write(
     let df = unsafe { dst_fast.as_mut_ptr().add(GUARD + da) };
     let dr = unsafe { dst_ref.as_mut_ptr().add(GUARD + da) };
 
-    assert_eq!(run_fast(df), df, "{context} return value mismatch");
-    run_ref(dr);
-
+    let rf = run_fast(df);
+    let rr = run_ref(dr);
+    let ret_fast = (!rf.is_null()).then(|| rf as usize - df as usize);
+    let ret_ref = (!rr.is_null()).then(|| rr as usize - dr as usize);
+    assert_eq!(ret_fast, ret_ref, "{context} return value mismatch");
     assert_eq!(dst_fast[..total], dst_ref[..total], "{context}");
+    ret_fast
+}
+
+fn assert_canary_write(
+    dst_fast: &mut [u8],
+    dst_ref: &mut [u8],
+    da: usize,
+    write_len: usize,
+    context: core::fmt::Arguments<'_>,
+    run_fast: impl FnMut(*mut u8) -> *mut u8,
+    mut run_ref: impl FnMut(*mut u8),
+) {
+    assert_canary_write_ret(dst_fast, dst_ref, da, write_len, context, run_fast, |dr| {
+        run_ref(dr);
+        dr
+    });
+}
+
+unsafe fn assert_span_ops_eq(s: *const u8, set: *const u8, context: core::fmt::Arguments<'_>) {
+    assert_eq!(
+        unsafe { faststrings::strspn(s, set) },
+        unsafe { ref_impl::strspn(s, set) },
+        "strspn {context}"
+    );
+    assert_eq!(
+        unsafe { faststrings::strcspn(s, set) },
+        unsafe { ref_impl::strcspn(s, set) },
+        "strcspn {context}"
+    );
+    assert_eq!(
+        unsafe { faststrings::strpbrk(s, set) },
+        unsafe { ref_impl::strpbrk(s, set) },
+        "strpbrk {context}"
+    );
 }
 
 /// Lengths covering every branch boundary (0..=300 exhaustively + key medium/large tiers).
@@ -1566,7 +1580,6 @@ fn test_strcmp_and_strncmp_exhaustive() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn test_stpcpy_strncpy_stpncpy_exhaustive() {
     unsafe {
         let p = core::ptr::without_provenance_mut::<u8>(0x1000);
@@ -1592,6 +1605,30 @@ fn test_stpcpy_strncpy_stpncpy_exhaustive() {
         } else {
             &[0, 1, 7, 15, 16, 31, 32, 63]
         };
+        let bounds_miri = [0, 1, len / 2, len, len + 1, len + 33];
+        let bounds_full = [
+            0,
+            1,
+            3,
+            7,
+            8,
+            15,
+            16,
+            31,
+            32,
+            33,
+            len.saturating_sub(1),
+            len,
+            len + 1,
+            len + 16,
+            len + 64,
+            len + 193,
+        ];
+        let bounds: &[usize] = if cfg!(miri) {
+            &bounds_miri
+        } else {
+            &bounds_full
+        };
         for &al in aligns {
             for i in 0..len {
                 src[al + i] = b'a' + (i % 26) as u8;
@@ -1602,49 +1639,18 @@ fn test_stpcpy_strncpy_stpncpy_exhaustive() {
             let da = (al * 3) & 31;
 
             // 1. stpcpy: exact bytes + zero canary clobber + return pointer == dst + len.
-            let guard = 16usize;
-            let total = guard + da + len + 1 + guard;
-            dst_fast[..total].fill(CANARY);
-            dst_ref[..total].fill(CANARY);
-            let df = unsafe { dst_fast.as_mut_ptr().add(guard + da) };
-            let dr = unsafe { dst_ref.as_mut_ptr().add(guard + da) };
-            let rf = unsafe { faststrings::stpcpy(df, s) };
-            let rr = unsafe { ref_impl::stpcpy(dr, s) };
-            assert_eq!(
-                rf as usize - df as usize,
-                rr as usize - dr as usize,
-                "stpcpy ret offset len={len} al={al}"
-            );
-            assert_eq!(
-                dst_fast[..total],
-                dst_ref[..total],
-                "stpcpy bytes len={len} al={al}"
+            assert_canary_write_ret(
+                &mut dst_fast,
+                &mut dst_ref,
+                da,
+                len + 1,
+                format_args!("stpcpy len={len} al={al}"),
+                |df| unsafe { faststrings::stpcpy(df, s) },
+                |dr| unsafe { ref_impl::stpcpy(dr, s) },
             );
 
             // 2. strncpy & stpncpy across truncation, exact, and zero-padding bounds.
-            let bounds: Vec<usize> = if cfg!(miri) {
-                vec![0, 1, len / 2, len, len + 1, len + 33]
-            } else {
-                vec![
-                    0,
-                    1,
-                    3,
-                    7,
-                    8,
-                    15,
-                    16,
-                    31,
-                    32,
-                    33,
-                    len.saturating_sub(1),
-                    len,
-                    len + 1,
-                    len + 16,
-                    len + 64,
-                    len + 193,
-                ]
-            };
-            for &n in &bounds {
+            for &n in bounds {
                 assert_canary_write(
                     &mut dst_fast,
                     &mut dst_ref,
@@ -1656,23 +1662,14 @@ fn test_stpcpy_strncpy_stpncpy_exhaustive() {
                         ref_impl::strncpy(dr, s, n);
                     },
                 );
-
-                let total_n = guard + da + n + guard;
-                dst_fast[..total_n].fill(CANARY);
-                dst_ref[..total_n].fill(CANARY);
-                let df = unsafe { dst_fast.as_mut_ptr().add(guard + da) };
-                let dr = unsafe { dst_ref.as_mut_ptr().add(guard + da) };
-                let rf = unsafe { faststrings::stpncpy(df, s, n) };
-                let rr = unsafe { ref_impl::stpncpy(dr, s, n) };
-                assert_eq!(
-                    rf as usize - df as usize,
-                    rr as usize - dr as usize,
-                    "stpncpy ret offset len={len} al={al} n={n}"
-                );
-                assert_eq!(
-                    dst_fast[..total_n],
-                    dst_ref[..total_n],
-                    "stpncpy bytes len={len} al={al} n={n}"
+                assert_canary_write_ret(
+                    &mut dst_fast,
+                    &mut dst_ref,
+                    da,
+                    n,
+                    format_args!("stpncpy len={len} al={al} da={da} n={n}"),
+                    |df| unsafe { faststrings::stpncpy(df, s, n) },
+                    |dr| unsafe { ref_impl::stpncpy(dr, s, n) },
                 );
             }
         }
@@ -1832,7 +1829,6 @@ fn test_strstr_and_memmem_exhaustive() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn test_memccpy_exhaustive() {
     unsafe {
         let p = core::ptr::without_provenance_mut::<u8>(0x1000);
@@ -1857,6 +1853,28 @@ fn test_memccpy_exhaustive() {
         } else {
             &[0, 1, 7, 15, 16, 31, 32, 63]
         };
+        let last = len.saturating_sub(1);
+        let pos_miri = [0, len / 2, last];
+        let pos_full = [
+            0,
+            1,
+            3,
+            7,
+            8,
+            15,
+            16,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            127,
+            128,
+            len / 2,
+            last,
+        ];
+        let positions: &[usize] = if cfg!(miri) { &pos_miri } else { &pos_full };
         for &al in aligns {
             for i in 0..len {
                 src[al + i] = b'a' + (i % 24) as u8;
@@ -1864,58 +1882,27 @@ fn test_memccpy_exhaustive() {
             // Plant decoy target right past `len` (must NOT be copied on miss!).
             src[al + len..al + len + 65].fill(b'Z');
             let da = (al * 5) & 31;
-            let guard = 16usize;
-            let total = guard + da + len + guard;
 
             // 1. Miss case (including high-bit `c` values that truncate to `b'Z'`).
             for &c_arg in &[i32::from(b'Z'), 0x100 | i32::from(b'Z'), 0, 0xFF, -1] {
-                dst_fast[..total].fill(CANARY);
-                dst_ref[..total].fill(CANARY);
                 let s = unsafe { src.as_ptr().add(al) };
-                let df = unsafe { dst_fast.as_mut_ptr().add(guard + da) };
-                let dr = unsafe { dst_ref.as_mut_ptr().add(guard + da) };
-                let rf = unsafe { faststrings::memccpy(df, s, c_arg, len) };
-                let rr = unsafe { ref_impl::memccpy(dr, s, c_arg, len) };
-                assert_eq!(
-                    rf.is_null(),
-                    rr.is_null(),
-                    "memccpy miss len={len} al={al} c={c_arg}"
+                let ret = assert_canary_write_ret(
+                    &mut dst_fast,
+                    &mut dst_ref,
+                    da,
+                    len,
+                    format_args!("memccpy miss len={len} al={al} c={c_arg}"),
+                    |df| unsafe { faststrings::memccpy(df, s, c_arg, len) },
+                    |dr| unsafe { ref_impl::memccpy(dr, s, c_arg, len) },
                 );
-                assert_eq!(
-                    dst_fast[..total],
-                    dst_ref[..total],
-                    "memccpy miss bytes len={len} al={al}"
-                );
+                assert_eq!(ret, None);
             }
 
             if len == 0 {
                 continue;
             }
             // 2. Hit cases at every critical boundary offset: verify exact return & ZERO writes past `pos + 1`.
-            let positions: Vec<usize> = if cfg!(miri) {
-                vec![0, len / 2, len - 1]
-            } else {
-                vec![
-                    0,
-                    1,
-                    3,
-                    7,
-                    8,
-                    15,
-                    16,
-                    31,
-                    32,
-                    33,
-                    63,
-                    64,
-                    65,
-                    127,
-                    128,
-                    len / 2,
-                    len - 1,
-                ]
-            };
-            for &pos in &positions {
+            for &pos in positions {
                 if pos >= len {
                     continue;
                 }
@@ -1927,24 +1914,17 @@ fn test_memccpy_exhaustive() {
                     (0x80u8, 0x380),
                 ] {
                     src[al + pos] = target_b;
-                    dst_fast[..total].fill(CANARY);
-                    dst_ref[..total].fill(CANARY);
                     let s = unsafe { src.as_ptr().add(al) };
-                    let df = unsafe { dst_fast.as_mut_ptr().add(guard + da) };
-                    let dr = unsafe { dst_ref.as_mut_ptr().add(guard + da) };
-                    let rf = unsafe { faststrings::memccpy(df, s, c_arg, len) };
-                    let rr = unsafe { ref_impl::memccpy(dr, s, c_arg, len) };
-                    assert!(!rf.is_null() && !rr.is_null());
-                    assert_eq!(
-                        rf as usize - df as usize,
-                        rr as usize - dr as usize,
-                        "memccpy hit offset len={len} pos={pos} al={al} c={c_arg:#x}"
+                    let ret = assert_canary_write_ret(
+                        &mut dst_fast,
+                        &mut dst_ref,
+                        da,
+                        len,
+                        format_args!("memccpy hit len={len} pos={pos} al={al} c={c_arg:#x}"),
+                        |df| unsafe { faststrings::memccpy(df, s, c_arg, len) },
+                        |dr| unsafe { ref_impl::memccpy(dr, s, c_arg, len) },
                     );
-                    assert_eq!(
-                        dst_fast[..total],
-                        dst_ref[..total],
-                        "memccpy hit bytes/canary len={len} pos={pos} al={al} c={c_arg:#x}"
-                    );
+                    assert_eq!(ret, Some(pos + 1));
                 }
                 src[al + pos] = orig;
             }
@@ -1980,6 +1960,15 @@ fn test_strspn_strcspn_strpbrk_exhaustive() {
     if cfg!(miri) {
         sets.truncate(12);
     }
+    let set_cases: Vec<(Vec<u8>, u8, Option<u8>)> = sets
+        .into_iter()
+        .map(|set| {
+            let set_slice = &set[..set.len() - 1];
+            let in_b = set_slice.first().copied().unwrap_or(b'a');
+            let out_b = (1u8..=255u8).find(|b| !set_slice.contains(b));
+            (set, in_b, out_b)
+        })
+        .collect();
 
     let lens: &[usize] = if cfg!(miri) {
         &[0, 1, 2, 7, 15, 16, 31, 32, 33, 65]
@@ -1996,10 +1985,8 @@ fn test_strspn_strcspn_strpbrk_exhaustive() {
             &[0, 1, 15, 16, 31, 63]
         };
         for &al in aligns {
-            for set in &sets {
+            for (set, in_b, out_b) in &set_cases {
                 let set_slice = &set[..set.len() - 1];
-                let in_b = set_slice.first().copied().unwrap_or(b'a');
-                let out_b = (1u8..=255u8).find(|b| !set_slice.contains(b));
 
                 // Pattern A: all bytes in `set`.
                 for i in 0..len {
@@ -2010,33 +1997,29 @@ fn test_strspn_strcspn_strpbrk_exhaustive() {
                     };
                 }
                 sbuf[al + len] = 0;
-                sbuf[al + len + 1..al + len + 65].fill(in_b);
+                sbuf[al + len + 1..al + len + 65].fill(*in_b);
                 let sp = unsafe { sbuf.as_ptr().add(al) };
                 let tp = set.as_ptr();
-                assert_eq!(unsafe { faststrings::strspn(sp, tp) }, unsafe {
-                    ref_impl::strspn(sp, tp)
-                });
-                assert_eq!(unsafe { faststrings::strcspn(sp, tp) }, unsafe {
-                    ref_impl::strcspn(sp, tp)
-                });
-                assert_eq!(unsafe { faststrings::strpbrk(sp, tp) }, unsafe {
-                    ref_impl::strpbrk(sp, tp)
-                });
+                unsafe {
+                    assert_span_ops_eq(
+                        sp,
+                        tp,
+                        format_args!("all-in len={len} al={al} setlen={}", set_slice.len()),
+                    );
+                }
 
-                if let Some(ob) = out_b {
+                if let Some(ob) = *out_b {
                     // Pattern B: all bytes NOT in `set`.
                     sbuf[al..al + len].fill(ob);
                     sbuf[al + len] = 0;
                     let sp = unsafe { sbuf.as_ptr().add(al) };
-                    assert_eq!(unsafe { faststrings::strspn(sp, tp) }, unsafe {
-                        ref_impl::strspn(sp, tp)
-                    });
-                    assert_eq!(unsafe { faststrings::strcspn(sp, tp) }, unsafe {
-                        ref_impl::strcspn(sp, tp)
-                    });
-                    assert_eq!(unsafe { faststrings::strpbrk(sp, tp) }, unsafe {
-                        ref_impl::strpbrk(sp, tp)
-                    });
+                    unsafe {
+                        assert_span_ops_eq(
+                            sp,
+                            tp,
+                            format_args!("all-out len={len} al={al} setlen={}", set_slice.len()),
+                        );
+                    }
 
                     // Pattern C: transitions at critical positions.
                     if len > 0 && !set_slice.is_empty() {
@@ -2049,13 +2032,10 @@ fn test_strspn_strcspn_strpbrk_exhaustive() {
                             if pos >= len {
                                 continue;
                             }
-                            for i in 0..pos {
+                            for i in 0..len {
                                 sbuf[al + i] = set_slice[i % set_slice.len()];
                             }
                             sbuf[al + pos] = ob;
-                            for i in (pos + 1)..len {
-                                sbuf[al + i] = set_slice[i % set_slice.len()];
-                            }
                             sbuf[al + len] = 0;
                             let sp = unsafe { sbuf.as_ptr().add(al) };
                             assert_eq!(
@@ -2369,23 +2349,10 @@ fn test_page_boundary_guard_no_sigsegv() {
             for &gset in guard_sets {
                 let set_r = d_end.sub(gset.len());
                 faststrings::memcpy(set_r, gset.as_ptr(), gset.len());
-                assert_eq!(
-                    faststrings::strspn(s_right, set_r),
-                    ref_impl::strspn(s_right, set_r),
-                    "guard strspn len={len} setlen={}",
-                    gset.len() - 1
-                );
-                assert_eq!(
-                    faststrings::strcspn(s_right, set_r),
-                    ref_impl::strcspn(s_right, set_r),
-                    "guard strcspn len={len} setlen={}",
-                    gset.len() - 1
-                );
-                assert_eq!(
-                    faststrings::strpbrk(s_right, set_r),
-                    ref_impl::strpbrk(s_right, set_r),
-                    "guard strpbrk len={len} setlen={}",
-                    gset.len() - 1
+                assert_span_ops_eq(
+                    s_right,
+                    set_r,
+                    format_args!("guard len={len} setlen={}", gset.len() - 1),
                 );
             }
 
@@ -2664,17 +2631,10 @@ fn test_page_cross_handoff_no_sigsegv() {
                     b"m!xyz123\0",
                     b"?!xyz123\0",
                 ] {
-                    assert_eq!(
-                        faststrings::strspn(s, gset.as_ptr()),
-                        ref_impl::strspn(s, gset.as_ptr())
-                    );
-                    assert_eq!(
-                        faststrings::strcspn(s, gset.as_ptr()),
-                        ref_impl::strcspn(s, gset.as_ptr())
-                    );
-                    assert_eq!(
-                        faststrings::strpbrk(s, gset.as_ptr()),
-                        ref_impl::strpbrk(s, gset.as_ptr())
+                    assert_span_ops_eq(
+                        s,
+                        gset.as_ptr(),
+                        format_args!("page-cross start_back={start_back} tail={tail}"),
                     );
                 }
             }

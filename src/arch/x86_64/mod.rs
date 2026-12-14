@@ -100,13 +100,14 @@ mod dispatch {
     // Generates a 3-instruction zero-frame tail-jump dispatch stub with Intel CET
     // `endbr64` at +0. Trailing `.p2align 5` raises the function section alignment to
     // 32B without inserting padding before `endbr64`, keeping `endbr64; cmp; jg` (17B)
-    // strictly inside a single 32B/64B fetch window. Pushing all three System V integer
-    // argument registers on the cold one-time probe path keeps `rsp` 16-byte aligned.
+    // strictly inside a single 32B/64B fetch window. Pushing all four System V integer
+    // argument registers (`rdi`–`rcx`) + `sub rsp, 8` on the cold one-time probe path
+    // keeps `rsp` 16-byte aligned and fits inside the same 64B aligned stub footprint.
     macro_rules! dispatch_stub {
-        ($(#[$meta:meta])* $name:ident($a1:ident: $t1:ty, $a2:ident: $t2:ty, $a3:ident: $t3:ty, $a4:ident: $t4:ty) -> $ret:ty) => {
+        ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
             $(#[$meta])*
             #[unsafe(naked)]
-            pub unsafe extern "C" fn $name($a1: $t1, $a2: $t2, $a3: $t3, $a4: $t4) -> $ret {
+            pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
                 naked_asm!(
                     "endbr64",
                     "cmp byte ptr [rip + {state}], 0",
@@ -120,33 +121,6 @@ mod dispatch {
                     "call {detect}",
                     "add rsp, 8",
                     "pop rcx",
-                    "pop rdx",
-                    "pop rsi",
-                    "pop rdi",
-                    "test al, al",
-                    "jne {avx2_fn}",
-                    "jmp {sse2_fn}",
-                    ".p2align 5",
-                    state = sym AVX2_STATE,
-                    avx2_fn = sym avx2::$name,
-                    sse2_fn = sym sse2::$name,
-                    detect = sym detect_avx2,
-                )
-            }
-        };
-        ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
-            $(#[$meta])*
-            #[unsafe(naked)]
-            pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
-                naked_asm!(
-                    "endbr64",
-                    "cmp byte ptr [rip + {state}], 0",
-                    "jg {avx2_fn}",
-                    "jl {sse2_fn}",
-                    "push rdi",
-                    "push rsi",
-                    "push rdx",
-                    "call {detect}",
                     "pop rdx",
                     "pop rsi",
                     "pop rdi",

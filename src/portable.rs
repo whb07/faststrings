@@ -354,23 +354,19 @@ pub unsafe extern "C" fn strcspn(s: *const u8, reject: *const u8) -> usize {
 }
 
 #[must_use]
-pub unsafe extern "C" fn strpbrk(mut s: *const u8, accept: *const u8) -> *const u8 {
+pub unsafe extern "C" fn strpbrk(s: *const u8, accept: *const u8) -> *const u8 {
     // SAFETY: Caller guarantees `accept` is NUL-terminated.
     if unsafe { ptr::read_volatile(accept) } == 0 {
         return ptr::null();
     }
-    // SAFETY: `accept` is NUL-terminated.
-    let mut bits = unsafe { build_byte_bitset(accept) };
-    // Setting bit 0 ensures the terminating NUL stops the scan.
-    bits[0] |= 1;
-    loop {
-        // SAFETY: Caller guarantees `s` is NUL-terminated.
-        let b = unsafe { ptr::read_volatile(s) };
-        if (bits[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0 {
-            return if b == 0 { ptr::null() } else { s };
-        }
-        // SAFETY: Advancing past a non-NUL byte stays inside `s`.
-        s = unsafe { s.add(1) };
+    // SAFETY: Caller guarantees both `s` and `accept` are NUL-terminated.
+    let offset = unsafe { strcspn(s, accept) };
+    // SAFETY: `offset <= strlen(s)`, so `s.add(offset)` points to the match or terminating NUL.
+    let found = unsafe { s.add(offset) };
+    if unsafe { ptr::read_volatile(found) } == 0 {
+        ptr::null()
+    } else {
+        found
     }
 }
 

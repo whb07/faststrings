@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Scope & Performance Bar
-- This crate is a `#![no_std]`, zero-dependency systems library implementing core ISO C `<string.h>` memory and NUL-terminated string routines (`memcpy`, `memset`, `memcmp`, `strlen`, `strchr`, `strrchr`, `strcpy`) in hand-tuned straight assembly (`#[unsafe(naked)]` + `naked_asm!`), plus safe Rust slice / `CStr` wrappers and an optional `c-abi` drop-in symbol export.
+- This crate is a `#![no_std]`, zero-dependency systems library implementing 23 ISO C `<string.h>` / POSIX / GNU memory and NUL-terminated string routines (`memcpy`, `memccpy`, `memmove`, `memset`, `memcmp`, `memchr`, `memrchr`, `memmem`, `strlen`, `strnlen`, `strchr`, `strchrnul`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strcmp`, `strncmp`, `strcpy`, `stpcpy`, `strncpy`, `stpncpy`) in hand-tuned straight assembly (`#[unsafe(naked)]` + `naked_asm!`), plus safe Rust slice / `CStr` wrappers and an optional `c-abi` drop-in symbol export.
 - Contributions must preserve strict C/POSIX semantics while prioritizing high-performance implementations tuned for production fleet size distributions (P50 = 8–16B, P80 = 24–32B, P85 = 64–128B, P90 = 128–256B, plus large buffers up to 4 KiB+).
 - Acceptance criteria for each implemented function: decisive wins over glibc across fleet-mix workloads and strong throughput across fixed-size sweeps (`0..=4096B`, aligned and unaligned).
 - When adding or changing hot-path code, include benchmark evidence and methodology in the PR notes.
@@ -15,9 +15,9 @@
   - **Apple Silicon `ldp q` cliff**: Never use `ldp q` in AArch64 read paths; on Apple Silicon, `ldp q` incurs a 4–5 ns replay stall whenever `addr & 4095` is in `0..47` or `4064..4095` (including every 4 KiB-aligned buffer). Use unpaired `ldr q` loads instead (`stp q` stores do not stall).
 - **x86_64** (`src/arch/x86_64/`):
   - AVX2 is the performance target (`src/arch/x86_64/avx2/`); post-2020 hardware is assumed.
-  - Builds with AVX2 enabled at compile time (`-C target-cpu=x86-64-v3`/`native`, without `faststrings_force_sse2`) export the AVX2 `#[unsafe(naked)]` kernels directly with zero runtime dispatch overhead.
-  - Generic builds (what downstream crates get) detect AVX2 + OSXSAVE/XGETBV once via CPUID (cached in `AtomicI8`) and dispatch through a 3-instruction zero-frame `#[unsafe(naked)]` stub (`endbr64; cmp byte ptr [rip + state], 0; jg avx2_fn`).
-  - CPUs without AVX2 (and builds with `--cfg faststrings_force_sse2`) run baseline SSE2 naked-assembly kernels (`src/arch/x86_64/sse2.rs`). Do not micro-tune SSE2, but keep it 100% correct and in the test matrix.
+  - Builds with AVX2 + SSE4.2 enabled at compile time (`-C target-cpu=x86-64-v3`/`native`, without `faststrings_force_sse2`) export the AVX2 `#[unsafe(naked)]` kernels directly with zero runtime dispatch overhead.
+  - Generic builds (what downstream crates get) detect AVX2 + SSE4.2 + OSXSAVE/XGETBV once via CPUID (cached in `AtomicI8`) and dispatch through a 3-instruction zero-frame `#[unsafe(naked)]` stub (`endbr64; cmp byte ptr [rip + state], 0; jg avx2_fn`).
+  - CPUs without AVX2 + SSE4.2 (and builds with `--cfg faststrings_force_sse2`) run baseline SSE2 naked-assembly kernels (`src/arch/x86_64/sse2.rs`). Do not micro-tune SSE2, but keep it 100% correct and in the test matrix (unit tests in `src/arch/x86_64/mod.rs` also sweep both `avx2::*` and `sse2::*` directly against `portable.rs` on every `cargo test`).
   - **Intel CET hardening**: Every `x86_64` naked function (dispatch stubs, AVX2 kernels, and SSE2 fallbacks) MUST begin at offset `+0` with `"endbr64"` (`f3 0f 1e fa`). Never place `.p2align` before `"endbr64"`.
   - **AVX-SSE / YMM hygiene**: Every exit path of an AVX2 kernel that executed any 256-bit `ymm` instruction MUST execute `"vzeroupper"` before `"ret"`. Keep tiny-size paths (`<= 32B` in `memcpy`/`memset`/`memcmp`) off `ymm` so they need no `vzeroupper`.
   - **System V ABI & Baseline ISA**: Preserve all callee-saved registers (`rbx`, `rbp`, `r12`–`r15`). Avoid BMI1/LZCNT-only instructions (`blsmsk`, `lzcnt`) unless guarded (`tzcnt` is safe on strictly non-zero inputs because it decodes as `bsf` on non-BMI1 CPUs). Avoid 3-component indexed memory operands on ALU ops (`vpcmpeqb ymm, ymm, [base + index + disp]`) inside hot loops due to Zen 3 AGU penalties.
@@ -26,7 +26,7 @@
 - The library is `#![no_std]` with zero dependencies (`rust-version = "1.88"`, Rust 2024 edition). Tests and benchmarks may use `std`.
 - Cargo features (`Cargo.toml`):
   - `c-abi`: exports `#[no_mangle] pub unsafe extern "C"` drop-in symbols in `src/c_abi.rs`.
-  - `mte-safe`: on `aarch64`, switches NUL-terminated string scans (`strlen`, `strchr`, `strrchr`, `strcpy`) to strictly 16-byte-aligned-only loads so scans never cross an Arm MTE 16-byte memory tagging granule past the terminating NUL. (`memcpy`, `memset`, and `memcmp` are strictly in-bounds and inherently MTE-safe.)
+  - `mte-safe`: on `aarch64`, switches all NUL-terminated and sequential-stop scans (`memchr`, `memrchr`, `memccpy`, `strlen`, `strnlen`, `strchr`, `strchrnul`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strcmp`, `strncmp`, `strcpy`, `stpcpy`, `strncpy`, `stpncpy`) to strictly 16-byte-aligned-only loads so scans never cross an Arm MTE 16-byte memory tagging granule past the terminating NUL or stop byte. (`memcpy`, `memmove`, `memset`, `memcmp`, and `memmem` are strictly in-bounds and inherently MTE-safe.)
 - **Miri & Sanitizers** (`build.rs`, `src/arch/mod.rs`):
   - `#[cfg(miri)]` and sanitizer builds (`-Zsanitizer=address`, `hwaddress`, `memory` — detected from `CARGO_ENCODED_RUSTFLAGS` by `build.rs` as `cfg(faststrings_sanitizer)` so stable Rust requires no unstable `cfg_sanitize`) route automatically to `src/portable.rs`.
 
@@ -45,18 +45,20 @@
 
 ## Project Structure & Module Organization
 - `build.rs`: detects sanitizer rustflags (`cfg(faststrings_sanitizer)`) and registers custom check-cfgs (`faststrings_sanitizer`, `faststrings_force_sse2`).
-- `src/lib.rs`: `#![no_std]` root re-exporting the 7 raw `extern "C"` functions plus safe slice / `CStr` helpers (`copy_bytes`, `fill_bytes`, `compare_bytes`, `cstr_len`, `cstr_find_byte`, `cstr_rfind_byte`).
-- `src/c_abi.rs`: optional `#[no_mangle]` C ABI exports (`c-abi` feature).
+- `src/lib.rs`: `#![no_std]` root re-exporting all 23 raw `extern "C"` functions plus 19 safe slice / `CStr` helpers (`copy_bytes`, `copy_within_bytes`, `copy_until_byte`, `fill_bytes`, `compare_bytes`, `find_byte`, `rfind_byte`, `find_bytes`, `cstr_len`, `cstr_len_bounded`, `cstr_find_byte`, `cstr_find_byte_or_end`, `cstr_rfind_byte`, `cstr_find_substr`, `cstr_span`, `cstr_cspan`, `cstr_find_any`, `cstr_compare`, `cstr_compare_n`).
+- `src/c_abi.rs`: optional `#[no_mangle]` C ABI exports for all 23 functions (`c-abi` feature).
 - `src/portable.rs`: strict-bounds, volatile-safe portable Rust fallbacks for unsupported targets, Miri, and sanitizers.
+- `src/twoway.rs`: `#![no_std]` volatile-safe Crochemore–Perrin Two-Way $O(n + m)$ fallback used by `strstr`/`memmem` (portable, SSE2, AVX2, and NEON) when adversarial periodic inputs exhaust the SIMD prefilter's false-positive budget.
 - `src/arch/mod.rs`: architecture and Miri/sanitizer dispatch.
-- `src/arch/aarch64/`: `mod.rs` + one standalone naked-assembly file per function (`memcpy.rs`, `memset.rs`, `memcmp.rs`, `strlen.rs`, `strchr.rs`, `strrchr.rs`, `strcpy.rs`), with `#[cfg(feature = "mte-safe")]` variants for the 4 string scans.
+- `src/arch/aarch64/`: `mod.rs` (including shared `impl_strncpy_kernel!` and `impl_strcspn_kernel!` macros) + one standalone naked-assembly file per function for all 23 routines, with `#[cfg(feature = "mte-safe")]` 16B-aligned-only variants for all 18 scanning/copy-until routines.
 - `src/arch/x86_64/`:
-  - `mod.rs`: compile-time AVX2 / forced SSE2 / generic naked-asm runtime CPUID+XGETBV dispatch.
-  - `avx2/`: `mod.rs` + one standalone naked-assembly file per function (`memcpy.rs`, `memset.rs`, `memcmp.rs`, `strlen.rs`, `strchr.rs`, `strrchr.rs`, `strcpy.rs`).
-  - `sse2.rs`: baseline SSE2 naked-assembly fallback kernels for all 7 functions.
+  - `mod.rs`: compile-time AVX2+SSE4.2 / forced SSE2 / generic naked-asm runtime CPUID+XGETBV dispatch, plus `#[cfg(test)]` dual-backend (`avx2` + `sse2` vs `portable`) sweep across all 23 routines.
+  - `avx2/`: `mod.rs` (including `ZERO_MASK`, `SPN_LUTS`, and `impl_strncpy_kernel!`) + one standalone naked-assembly file per function for all 23 routines.
+  - `sse2.rs`: baseline SSE2 naked-assembly fallback kernels for all 23 functions.
 - **Memory-safety invariants**:
-  - `memcpy`, `memset`, and `memcmp` NEVER read or write a single byte outside `[ptr, ptr + n)`.
-  - `strlen`, `strchr`, `strrchr`, and `strcpy` NEVER write outside `[dst, dst + strlen(src) + 1)` and NEVER read across a 4 KiB page boundary before verifying the string continues past the boundary (cold page-cross paths align down and mask off leading bytes). Under `--features mte-safe` on AArch64, every read is strictly 16B-aligned.
+  - `memcpy`, `memmove`, `memset`, `memcmp`, `memrchr`, and `memmem` NEVER read or write a single byte outside `[ptr, ptr + n)`.
+  - `memchr` and `memccpy` follow C11/POSIX sequential-stop semantics: wrap-free remaining-budget arithmetic (safe even for `n = usize::MAX`), NEVER faulting on unmapped pages past the stop byte `c` and NEVER writing past `c` (`memccpy`).
+  - `strlen`, `strnlen`, `strchr`, `strchrnul`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strcmp`, `strncmp`, `strcpy`, `stpcpy`, `strncpy`, and `stpncpy` NEVER write outside their destination bounds and NEVER read across a 4 KiB page boundary before verifying the string continues past the boundary (cold page-cross paths align down and mask off leading bytes). Under `--features mte-safe` on AArch64, every scan load is strictly 16B-aligned.
 - Document all public APIs with rustdoc (`missing_docs = "warn"` and `RUSTDOCFLAGS="-D warnings"`).
 
 ## Benchmarking & Function Layout
@@ -85,7 +87,7 @@
   - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`
   - `cargo fmt --all -- --check`
   - `scripts/check_no_libc.sh`
-  - Verify entry-point hardening with `objdump`: `bti c` (`d503245f`) at `+0` on all AArch64 kernels (default + `mte-safe`), and `endbr64` (`f3 0f 1e fa`) at `+0` on all `x86_64` dispatch/AVX2/SSE2 functions.
+  - Verify entry-point hardening with `objdump`: `bti c` (`d503245f`) at `+0` on all 23 AArch64 kernels (default + `mte-safe`, plus zero `ldp q` on read paths), and `endbr64` (`f3 0f 1e fa`) at `+0` on all 69 `x86_64` dispatch/AVX2/SSE2 functions.
 
 ## Coding Style & Naming Conventions
 - Follow Rust 2024 defaults: 4-space indentation and standard rustfmt layout.

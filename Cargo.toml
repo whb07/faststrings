@@ -10,10 +10,10 @@ categories = ["no-std", "algorithms"]
 
 [features]
 default = []
-# Export C ABI drop-in symbols (`memcpy`, `memset`, `memcmp`, `strlen`, `strchr`, `strrchr`, `strcpy`).
+# Export C ABI drop-in symbols for all 23 `<string.h>` / POSIX / GNU routines.
 c-abi = []
-# On AArch64, restrict NUL-terminated string scans (`strlen`, `strchr`, `strrchr`, `strcpy`)
-# to 16-byte-aligned-only loads so scans never cross an Arm MTE 16-byte memory tagging granule.
+# On AArch64, restrict NUL-terminated and sequential-stop scans to 16-byte-aligned-only
+# loads so scans never cross an Arm MTE 16-byte memory tagging granule.
 mte-safe = []
 
 [dependencies]

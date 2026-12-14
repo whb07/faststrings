@@ -1785,6 +1785,35 @@ fn test_strstr_and_memmem_exhaustive() {
         unsafe { bin_hay.as_ptr().add(7) }
     );
 
+    // Regression: NEON `eor` diff reduction must use `umaxp`, NOT `addp` (`0x80` at bytes 7 & 15
+    // of a 16B diff vector sums to `0x8000_0000_0000_0000 * 2 == 0 mod 2^64` under `addp`!).
+    for &nlen in &[17usize, 24, 32, 33, 48] {
+        let mut ndl = vec![b'A'; nlen];
+        ndl[0] = b'S';
+        ndl[nlen - 1] = b'E';
+        let mut hay = vec![b'x'; nlen + 64];
+        for &off in &[0usize, 1, 7, 16, 33] {
+            hay[off..off + nlen].copy_from_slice(&ndl);
+            // Flip bit 7 at byte 7 and byte 15 (keeps non-NUL bytes `'A' ^ 0x80 == 0xC1`!).
+            hay[off + 7] ^= 0x80;
+            hay[off + 15] ^= 0x80;
+            let mut hay_z = hay.clone();
+            hay_z.push(0);
+            let mut ndl_z = ndl.clone();
+            ndl_z.push(0);
+            assert!(
+                unsafe { faststrings::memmem(hay.as_ptr(), hay.len(), ndl.as_ptr(), nlen) }
+                    .is_null(),
+                "memmem addp wrap regression nlen={nlen} off={off}"
+            );
+            assert!(
+                unsafe { faststrings::strstr(hay_z.as_ptr(), ndl_z.as_ptr()) }.is_null(),
+                "strstr addp wrap regression nlen={nlen} off={off}"
+            );
+            hay[off..off + nlen].fill(b'x');
+        }
+    }
+
     // Adversarial periodic workloads exercising the 64-mismatch Two-Way fallback
     // (both periodic and non-periodic critical factorizations, hit-at-end and miss).
     let adv_hlen = if cfg!(miri) { 180 } else { 2048 };

@@ -56,7 +56,8 @@
   - `avx2/`: `mod.rs` (including `ZERO_MASK`, `SPN_LUTS`, and `impl_strncpy_kernel!`) + one standalone naked-assembly file per function for all 23 routines.
   - `sse2.rs`: baseline SSE2 naked-assembly fallback kernels for all 23 functions.
 - **Memory-safety invariants**:
-  - `memcpy`, `memmove`, `memset`, `memcmp`, `memrchr`, and `memmem` NEVER read or write a single byte outside `[ptr, ptr + n)`.
+  - `memcpy`, `memmove`, `memset`, `memcmp`, and `memmem` NEVER read or write a single byte outside `[ptr, ptr + n)`.
+  - `memrchr` NEVER reads past `ptr + n` and NEVER crosses a 4 KiB page boundary below `ptr` (and under `--features mte-safe` on AArch64 uses strictly 16B-aligned loads within mapped granules).
   - `memchr` and `memccpy` follow C11/POSIX sequential-stop semantics: wrap-free remaining-budget arithmetic (safe even for `n = usize::MAX`), NEVER faulting on unmapped pages past the stop byte `c` and NEVER writing past `c` (`memccpy`).
   - `strlen`, `strnlen`, `strchr`, `strchrnul`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strcmp`, `strncmp`, `strcpy`, `stpcpy`, `strncpy`, and `stpncpy` NEVER write outside their destination bounds and NEVER read across a 4 KiB page boundary before verifying the string continues past the boundary (cold page-cross paths align down and mask off leading bytes). Under `--features mte-safe` on AArch64, every scan load is strictly 16B-aligned.
 - Document all public APIs with rustdoc (`missing_docs = "warn"` and `RUSTDOCFLAGS="-D warnings"`).

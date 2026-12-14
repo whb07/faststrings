@@ -7,13 +7,8 @@
 
 impl_strncpy_kernel!(
     fn_name = strncpy,
-    ret_trunc_small = "",
-    ret_masked_small = "",
-    ret_tier2_trunc = "",
-    ret_aligned_end = "",
-    ret_nul_wide = "",
+    ret_trunc = "",
+    ret_nul = "",
+    ret_end = "",
     ret_cold_nul = "",
-    ret_cold_trunc = "",
-    mte_ret_nul = "",
-    mte_ret_trunc = "",
 );

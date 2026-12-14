@@ -5,15 +5,16 @@
 //! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - `needle == ""` returns `haystack` immediately; 1-byte needle tail-calls [`super::strchr`].
 //! - Default mode (`nlen >= 2`):
-//!   - Fast inline NEON needle-length scan (1 `ldr q` for `nlen <= 15`).
+//!   - Fast inline NEON needle-length scan (fall-through 1 `ldr q` for `nlen <= 15`).
 //!   - Page-safe Tier 1 one-shot 32B first+last byte NEON prefilter for `(h & 0xfff) + span <= 0xfc0`
-//!     and `span <= 32` (~98% of fleet).
-//!   - 32B-aligned 32B/iter fused candidate + NUL NEON loop (`32 | 4096`) with single-branch body.
-//!   - Inline verification (`2B..=32B` branchless, `> 32B` NEON) and 64-mismatch fallback to
-//!     [`crate::twoway::strstr_twoway`] for $O(n + m)$ worst-case guarantees.
-//! - `mte-safe` feature: restricts every scan load on both `haystack` and `needle` to strictly
-//!   16B-aligned granules and verifies candidates byte-by-byte stopping immediately on NUL or
-//!   mismatch, never reading across an Arm MTE 16-byte granule past NUL.
+//!     and `span <= 32` (~98% of fleet), with immediate fast exit when no candidates exist.
+//!   - 32B-aligned 32B/iter fused candidate (`cmeq` + `and` + `addp`) + NUL (`umin` + `uminv`)
+//!     NEON loop (`32 | 4096`) with branchless `(x - 1) & ~x` NUL masking.
+//!   - Inline verification (`2B..=32B` branchless, `> 32B` NEON `eor` + `umaxp`) and
+//!     64-mismatch fallback to [`crate::twoway::strstr_twoway`] for $O(n + m)$ worst-case.
+//! - `mte-safe` feature: restricts every scan load on `haystack` to strictly 16B-aligned
+//!   granules, prechecks `needle[1]` from register `w7`, and verifies remaining bytes
+//!   strictly in-bounds stopping immediately on NUL or mismatch.
 
 use core::arch::naked_asm;
 
@@ -32,45 +33,16 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "mov w1, w6",
         "b {strchr}",
         "1:",
-        // `nlen >= 2`: compute `nlen` in `x3`, `needle` in `x2`, `span = nlen - 1` in `x4`,
-        // `first` in `w6`, `last` in `w7`.
+        // `nlen >= 2`: fast inline needle-length scan (falls straight through for `nlen <= 15`!).
         "mov x2, x1",
         "and x8, x2, #0xfff",
         "cmp x8, #0xff0",
-        "b.hi 4f",
+        "b.hi 71f",
         "ldr q0, [x2]",
         "cmeq v1.16b, v0.16b, #0",
         "shrn v1.8b, v1.8h, #4",
         "fmov x9, d1",
-        "cbz x9, 4f",
-        "rbit x9, x9",
-        "clz x9, x9",
-        "lsr x3, x9, #2",
-        "b 6f",
-        "4:",
-        // Needle >= 16B or near 4 KiB boundary: strictly 16B-aligned scan.
-        "and x8, x2, #-16",
-        "lsl x10, x2, #2",
-        "ldr q0, [x8]",
-        "cmeq v1.16b, v0.16b, #0",
-        "shrn v1.8b, v1.8h, #4",
-        "fmov x9, d1",
-        "lsr x9, x9, x10",
-        "cbnz x9, 5f",
-        "41:",
-        "add x8, x8, #16",
-        "ldr q0, [x8]",
-        "uminv b1, v0.16b",
-        "fmov w9, s1",
-        "cbnz w9, 41b",
-        "cmeq v1.16b, v0.16b, #0",
-        "shrn v1.8b, v1.8h, #4",
-        "fmov x9, d1",
-        "rbit x9, x9",
-        "clz x9, x9",
-        "sub x3, x8, x2",
-        "add x3, x3, x9, lsr #2",
-        "b 6f",
+        "cbz x9, 70f",
         "5:",
         "rbit x9, x9",
         "clz x9, x9",
@@ -114,13 +86,10 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "fmov x9, d22",
         "cbnz x9, 15f",        // NUL or candidate in first 32B window!
         // No NUL and no candidate in first 32B window -> enter 32B-aligned main loop!
-        // `last_ptr` aligns to `(x8 + 32) & -32` (adv in 1..=32, strictly within scanned window).
         "12:",
-        "and x9, x8, #-32",
-        "add x9, x9, #32",
-        "sub x10, x9, x8",     // adv in 1..=32
-        "mov x8, x9",          // 32B-aligned last_ptr (`32 | 4096`, page-safe!)
-        "add x0, x0, x10",     // h = last_ptr - span (all bytes `[orig_h .. last_ptr)` non-NUL!)
+        "and x8, x8, #-32",
+        "add x8, x8, #32",     // 32B-aligned last_ptr (`32 | 4096`, page-safe!)
+        "sub x0, x8, x4",      // h = last_ptr - span (all bytes `[orig_h .. last_ptr)` non-NUL!)
         // === Tier 2: 32B-aligned 32B/iter fused candidate + `umin` NUL NEON loop ===
         ".p2align 4",
         "40:",
@@ -149,10 +118,15 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         // Tier 1 hit or NUL (`v4/v5` = NUL in `h[0..32)`, `v6/v7` = NUL in `last[0..32)`).
         ".p2align 4",
         "15:",
+        // Fast exit: if zero candidates in `0..31`, a NUL exists in `[0..span+32)` -> guaranteed miss!
+        "addp d21, v21.2d",
+        "fmov x9, d21",
+        "cbz x9, 98f",
         "addp d18, v18.2d",
         "fmov x9, d18",
         "cbz x9, 16f",
-        // NUL found in `h[0..32)`: if `first_nul < span`, haystack is shorter than needle -> NULL!
+        // NUL in `h[0..32)`: if `first_nul < span`, haystack is shorter than needle -> NULL;
+        // otherwise `span <= first_nul < 32` guarantees NUL is also inside `last[0..32)`!
         "shrn v4.8b, v4.8h, #4",
         "shrn v5.8b, v5.8h, #4",
         "fmov x10, d4",
@@ -163,71 +137,64 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "csel x12, x12, xzr, eq",
         "rbit x10, x10",
         "clz x10, x10",
-        "add x10, x12, x10, lsr #2", // first NUL index in `h[0..32)`
+        "add x10, x12, x10, lsr #2",
         "cmp x10, x4",
         "b.cc 98f",
+        "b 465f",
         "16:",
-        // Now `[h .. h + span)` is proven NUL-free! Check NUL in `last[0..32)` (`v6/v7`).
-        "mov x16, #1",         // resume mode 1 -> go to 12b (align into main loop) if no NUL
-        "b 46f",
-        // Main loop NUL hit (`v2, v3` contains NUL): compute `v6/v7` NUL masks once and mask candidates!
+        // No NUL in `h[0..32)`: check whether `last[0..32)` contains a NUL.
+        "addp d19, v19.2d",
+        "fmov x9, d19",
+        "cbnz x9, 465f",
+        "mov x16, #1",         // resume mode 1 -> go to 12b (align into main loop)
+        "b 455f",
+        // Main loop NUL hit (`v2, v3` contains NUL): fast exit if zero candidates!
         ".p2align 4",
         "44:",
-        "shrn v0.8b, v0.8h, #4",
-        "shrn v1.8b, v1.8h, #4",
-        "fmov x10, d0",
-        "fmov x11, d1",
+        "addp d21, v21.2d",
+        "fmov x9, d21",
+        "cbz x9, 98f",
         "cmeq v6.16b, v2.16b, #0",
         "cmeq v7.16b, v3.16b, #0",
         "b 465f",
-        // Main loop candidate hit (no NUL in `last[0..32)`!): verify candidates and resume `41b`.
+        // Main loop candidate hit (no NUL in `last[0..32)`): verify candidates and resume `41b`.
         ".p2align 4",
         "45:",
         "mov x16, #0",
+        "455:",
         "shrn v0.8b, v0.8h, #4",
         "shrn v1.8b, v1.8h, #4",
         "fmov x10, d0",
         "fmov x11, d1",
         "b 50f",
-        "46:",
-        "shrn v0.8b, v0.8h, #4",
-        "shrn v1.8b, v1.8h, #4",
-        "fmov x10, d0",        // candidates 0..15
-        "fmov x11, d1",        // candidates 16..31
-        "addp d19, v19.2d",
-        "fmov x9, d19",
-        "cbz x9, 50f",         // no NUL in `last[0..32)`: verify all candidates and continue!
-        // NUL in `last[0..32)`: mask off candidates at/past first NUL and return NULL on miss!
+        // NUL in `last[0..32)`: branchlessly mask candidates strictly before first NUL via `(x - 1) & ~x`.
+        ".p2align 4",
         "465:",
         "mov x16, #2",         // resume mode 2 -> return NULL after draining masked candidates
+        "shrn v0.8b, v0.8h, #4",
+        "shrn v1.8b, v1.8h, #4",
+        "fmov x10, d0",
+        "fmov x11, d1",
         "shrn v6.8b, v6.8h, #4",
         "shrn v7.8b, v7.8h, #4",
         "fmov x12, d6",
-        "cbz x12, 47f",
-        // First NUL in `last[0..15]`: zero `x11` and mask `x10` strictly below `nul_bit`.
-        "mov x11, #0",
-        "neg x9, x12",
-        "and x9, x12, x9",     // lowest set bit (bit 4*z)
-        "sub x9, x9, #1",      // all bits strictly below 4*z
+        "fmov x13, d7",
+        "sub x9, x12, #1",
+        "bic x9, x9, x12",
         "and x10, x10, x9",
-        "b 50f",
-        "47:",
-        // First NUL in `last[16..31]`: keep all of `x10`, mask `x11` strictly below `nul_bit`.
-        "fmov x12, d7",
-        "neg x9, x12",
-        "and x9, x12, x9",
-        "sub x9, x9, #1",
+        "sub x9, x13, #1",
+        "bic x9, x9, x13",
         "and x11, x11, x9",
-        // Drain candidate masks `x10` (base `x0`) and `x11` (base `x0 + 16`).
+        "cmp x12, #0",
+        "csel x11, x11, xzr, eq",
+        // Branchless candidate-half selection falling straight into nibble drain `52:`.
         "50:",
-        "cbnz x10, 51f",
-        "cbz x11, 58f",
-        "mov x10, x11",
-        "mov x11, #0",
         "add x12, x0, #16",
-        "b 52f",
-        "51:",
-        "mov x12, x0",
+        "cmp x10, #0",
+        "csel x12, x12, x0, eq",
+        "csel x10, x11, x10, eq",
+        "csel x11, xzr, x11, eq",
+        "cbz x10, 58f",
         "52:",
         "rbit x9, x10",
         "clz x9, x9",
@@ -273,6 +240,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "55:",
         "cmp x3, #32",
         "b.hi 56f",
+        // `17 <= nlen <= 32` (`umaxp` avoids modulo-2^64 `addp` wrap on raw `eor` bytes!).
         "sub x9, x3, #16",
         "ldr q4, [x17]",
         "ldr q5, [x2]",
@@ -281,7 +249,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "eor v4.16b, v4.16b, v5.16b",
         "eor v6.16b, v6.16b, v7.16b",
         "orr v4.16b, v4.16b, v6.16b",
-        "addp d4, v4.2d",
+        "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 59f",
         "b 57f",
@@ -292,7 +260,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "ldr q4, [x17, x9]",
         "ldr q5, [x2, x9]",
         "eor v4.16b, v4.16b, v5.16b",
-        "addp d4, v4.2d",
+        "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbnz x5, 57f",
         "add x9, x9, #16",
@@ -301,7 +269,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "ldr q4, [x17, x13]",
         "ldr q5, [x2, x13]",
         "eor v4.16b, v4.16b, v5.16b",
-        "addp d4, v4.2d",
+        "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 59f",
         // False positive: decrement budget and drain remaining candidates.
@@ -325,6 +293,35 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "59:",
         "mov x0, x17",
         "ret",
+        // Cold out-of-line needle-length scan (`nlen >= 16` or near 4 KiB page boundary).
+        ".p2align 4",
+        "70:",
+        // `[x2..x2+16)` already proven NUL-free: advance directly to next 16B-aligned granule.
+        "and x8, x2, #-16",
+        "b 72f",
+        "71:",
+        "and x8, x2, #-16",
+        "lsl x10, x2, #2",
+        "ldr q0, [x8]",
+        "cmeq v1.16b, v0.16b, #0",
+        "shrn v1.8b, v1.8h, #4",
+        "fmov x9, d1",
+        "lsr x9, x9, x10",
+        "cbnz x9, 5b",
+        "72:",
+        "add x8, x8, #16",
+        "ldr q0, [x8]",
+        "uminv b1, v0.16b",
+        "fmov w9, s1",
+        "cbnz w9, 72b",
+        "cmeq v1.16b, v0.16b, #0",
+        "shrn v1.8b, v1.8h, #4",
+        "fmov x9, d1",
+        "rbit x9, x9",
+        "clz x9, x9",
+        "sub x3, x8, x2",
+        "add x3, x3, x9, lsr #2",
+        "b 6b",
         // Cold page-cross / long-needle path (`span > 32` OR `(h & 0xfff) + span > 0xfc0`).
         // 1. Verify strictly 16B-aligned that `[x0 .. x0 + span)` has no NUL (never faults!).
         ".p2align 4",
@@ -407,7 +404,6 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
 #[cfg(feature = "mte-safe")]
 #[must_use]
 #[unsafe(naked)]
-#[allow(clippy::too_many_lines)]
 pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *const u8 {
     naked_asm!(
         "hint #34", // bti c
@@ -419,7 +415,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "b {strchr}",
         "1:",
         // Strictly 16B-aligned NEON first-byte + NUL scan on `haystack`,
-        // with strictly in-bounds byte-by-byte verification (never reads past NUL!).
+        // prechecking `needle[1]` from `w7` and byte-verifying strictly in-bounds.
         "mov x2, x1",
         "dup v16.16b, w6",
         "mov w15, #64",
@@ -435,7 +431,6 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "lsr x10, x10, x9",
         "lsr x11, x11, x9",
         "mov x12, x0",
-        "cbz x11, 20f",
         "b 15f",
         ".p2align 4",
         "10:",
@@ -452,14 +447,11 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "fmov x10, d1",
         "fmov x11, d2",
         "mov x12, x8",
-        "cbz x11, 20f",
-        // NUL in this 16B granule: mask candidates strictly before NUL.
+        // Branchlessly mask candidates strictly before NUL (`(0 - 1) & ~0 == ~0` preserves all).
         "15:",
-        "neg x9, x11",
-        "and x9, x11, x9",
-        "sub x9, x9, #1",
+        "sub x9, x11, #1",
+        "bic x9, x9, x11",
         "and x10, x10, x9",
-        "20:",
         "cbz x10, 29f",
         "21:",
         "rbit x9, x10",
@@ -468,8 +460,11 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "lsl x13, x13, x9",
         "bic x10, x10, x13",
         "add x17, x12, x9, lsr #2",
-        // Byte-verify `x17` against `x2` stopping immediately on NUL or mismatch.
-        "mov x4, #1",
+        // Fast 2nd-byte precheck against live `w7 = needle[1]`, then byte-verify `needle[2..]`.
+        "ldrb w14, [x17, #1]",
+        "cmp w14, w7",
+        "b.ne 25f",
+        "mov x4, #2",
         "22:",
         "ldrb w5, [x2, x4]",
         "cbz w5, 28f",

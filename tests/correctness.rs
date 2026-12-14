@@ -2345,9 +2345,9 @@ fn test_page_boundary_guard_no_sigsegv() {
                 *d_right_str.add(len - 1) = orig;
             }
 
-            // strstr on flush-right haystack & flush-right needle against PROT_NONE.
+            // strstr on flush-right haystack & flush-right needle against PROT_NONE (including nlen > 32).
             assert_eq!(faststrings::strstr(s_right, d_right_str), s_right);
-            for &nlen in &[0usize, 1, 2, 3, 7, 16, 32] {
+            for &nlen in &[0usize, 1, 2, 3, 7, 16, 32, 33, 64, 128] {
                 if nlen <= len {
                     let tail_n = d_end.sub(nlen + 1);
                     faststrings::memcpy(tail_n, s_right.add(len - nlen), nlen + 1);
@@ -2634,7 +2634,7 @@ fn test_page_cross_handoff_no_sigsegv() {
                     assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(post));
                 }
 
-                // strcpy + stpcpy + strcmp/strncmp/strstr from cold page-cross source to flush-right destination.
+                // strcpy + stpcpy + strncpy + stpncpy + strcmp/strncmp/strstr from cold page-cross source.
                 let d_right = d_end.sub(total_len + 1);
                 assert_eq!(faststrings::stpcpy(d_right, s), d_right.add(total_len));
                 assert_eq!(faststrings::memcmp(d_right, s, total_len + 1), 0);
@@ -2642,6 +2642,17 @@ fn test_page_cross_handoff_no_sigsegv() {
                 assert_eq!(faststrings::strncmp(d_right, s, total_len + 64), 0);
                 assert_eq!(faststrings::strstr(s, d_right), s);
                 assert!(faststrings::strstr(s, c"ZZZ".as_ptr().cast()).is_null());
+
+                for &n in &[start_back, total_len, total_len + 1, total_len + 64] {
+                    let dn = d_end.sub(n);
+                    assert_eq!(faststrings::strncpy(dn, s, n), dn);
+                    let copy_n = n.min(total_len + 1);
+                    assert_eq!(faststrings::memcmp(dn, s, copy_n), 0);
+                    for z in copy_n..n {
+                        assert_eq!(*dn.add(z), 0);
+                    }
+                    assert_eq!(faststrings::stpncpy(dn, s, n), dn.add(n.min(total_len)));
+                }
 
                 // memccpy + strspn/strcspn/strpbrk across cold page-cross handoff (`(s & 0xfff) > 0xfc0`).
                 assert_eq!(
@@ -2684,6 +2695,213 @@ fn test_page_cross_handoff_no_sigsegv() {
             assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(len - 3));
             assert!(faststrings::strchr(s, i32::from(b'?')).is_null());
             assert!(faststrings::strrchr(s, i32::from(b'?')).is_null());
+        }
+    }
+}
+
+#[test]
+fn test_zero_length_null_and_dangling_no_deref() {
+    // C23 N3322 + Rust safety contract: all 12 `n`-bounded functions must never dereference
+    // null or unmapped pointers when `n == 0` (and `memmem` when `nlen == 0` or `nlen > hlen`).
+    let ptrs: [*mut u8; 2] = [
+        core::ptr::null_mut(),
+        core::ptr::without_provenance_mut::<u8>(0x1000),
+    ];
+    for p in ptrs {
+        let pc = p.cast_const();
+        unsafe {
+            assert_eq!(faststrings::memcpy(p, pc, 0), p);
+            assert_eq!(faststrings::memmove(p, pc, 0), p);
+            assert_eq!(faststrings::memset(p, 0x42, 0), p);
+            assert_eq!(faststrings::memcmp(pc, pc, 0), 0);
+            assert!(faststrings::memchr(pc, i32::from(b'a'), 0).is_null());
+            assert!(faststrings::memrchr(pc, i32::from(b'a'), 0).is_null());
+            assert!(faststrings::memccpy(p, pc, i32::from(b'a'), 0).is_null());
+            assert_eq!(faststrings::memmem(pc, 0, pc, 0), pc);
+            assert_eq!(faststrings::memmem(pc, 16, pc, 0), pc);
+            assert!(faststrings::memmem(pc, 0, pc, 1).is_null());
+            assert!(faststrings::memmem(pc, 3, pc, 4).is_null());
+            assert_eq!(faststrings::strnlen(pc, 0), 0);
+            assert_eq!(faststrings::strncmp(pc, pc, 0), 0);
+            assert_eq!(faststrings::strncpy(p, pc, 0), p);
+            assert_eq!(faststrings::stpncpy(p, pc, 0), p);
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_extra_guard_page_edge_cases_no_sigsegv() {
+    let src_map = guard_pages::GuardPages::new();
+    let dst_map = guard_pages::GuardPages::new();
+    let s_left = src_map.rw_start();
+    let s_end = src_map.right_guard();
+    let d_left = dst_map.rw_start();
+    let d_end = dst_map.right_guard();
+
+    // 1. Adversarial periodic `strstr` & `memmem` exhausting the 64-mismatch Two-Way fallback
+    //    flush-right AND flush-left against `PROT_NONE` (both haystack and needle flush-right).
+    let periodic_needles: &[Vec<u8>] = &[
+        [vec![b'a'; 19], vec![b'b'], vec![b'a'; 19]].concat(),
+        [vec![b'a'; 31], vec![b'b'], vec![b'a'; 31]].concat(),
+        [vec![b'a'; 40], vec![b'b']].concat(),
+        [vec![b'a'; 64], vec![b'b']].concat(),
+    ];
+    for &hlen in &[256usize, 512, 1024] {
+        for ndl in periodic_needles {
+            let nlen = ndl.len();
+            unsafe {
+                let h_r = s_end.sub(hlen + 1);
+                let h_bin_r = s_end.sub(hlen);
+                let n_r = d_end.sub(nlen + 1);
+                let n_bin_r = d_end.sub(nlen);
+
+                // Miss (all `'a'`), flush-right & flush-left haystack against flush-right needle.
+                faststrings::memset(h_r, i32::from(b'a'), hlen);
+                *h_r.add(hlen) = 0;
+                faststrings::memcpy(n_r, ndl.as_ptr(), nlen);
+                *n_r.add(nlen) = 0;
+                assert!(faststrings::strstr(h_r, n_r).is_null());
+                faststrings::memcpy(s_left, h_r, hlen + 1);
+                assert!(faststrings::strstr(s_left, n_r).is_null());
+
+                // Plant hit at the very end flush-right against `PROT_NONE`.
+                let plant = hlen - nlen;
+                faststrings::memcpy(h_r.add(plant), ndl.as_ptr(), nlen);
+                assert_eq!(faststrings::strstr(h_r, n_r), h_r.add(plant));
+                faststrings::memcpy(s_left, h_r, hlen + 1);
+                assert_eq!(faststrings::strstr(s_left, n_r), s_left.add(plant));
+
+                // Same for `memmem` strictly in-bounds (no trailing NUL before `PROT_NONE`).
+                faststrings::memset(h_bin_r, i32::from(b'a'), hlen);
+                faststrings::memcpy(n_bin_r, ndl.as_ptr(), nlen);
+                assert!(faststrings::memmem(h_bin_r, hlen, n_bin_r, nlen).is_null());
+                faststrings::memcpy(s_left, h_bin_r, hlen);
+                assert!(faststrings::memmem(s_left, hlen, n_bin_r, nlen).is_null());
+
+                faststrings::memcpy(h_bin_r.add(plant), ndl.as_ptr(), nlen);
+                assert_eq!(
+                    faststrings::memmem(h_bin_r, hlen, n_bin_r, nlen),
+                    h_bin_r.add(plant)
+                );
+                faststrings::memcpy(s_left, h_bin_r, hlen);
+                assert_eq!(
+                    faststrings::memmem(s_left, hlen, n_bin_r, nlen),
+                    s_left.add(plant)
+                );
+            }
+        }
+    }
+
+    // 2. Asymmetric `strcmp` / `strncmp` against `PROT_NONE`: short flush-right string vs long string.
+    let long_len = 512usize;
+    unsafe {
+        faststrings::memset(d_left, i32::from(b'k'), long_len);
+        *d_left.add(long_len) = 0;
+        for short_len in (0..=96).chain([127, 128, 129, 192, 256]) {
+            let short_r = s_end.sub(short_len + 1);
+            faststrings::memset(short_r, i32::from(b'k'), short_len);
+            *short_r.add(short_len) = 0;
+
+            assert!(faststrings::strcmp(short_r, d_left) < 0);
+            assert!(faststrings::strcmp(d_left, short_r) > 0);
+            for &bound in &[short_len, short_len + 1, short_len + 64, usize::MAX] {
+                let want = if bound <= short_len { 0 } else { -1 };
+                assert_eq!(
+                    faststrings::strncmp(short_r, d_left, bound).signum(),
+                    want,
+                    "asym strncmp S-vs-L short_len={short_len} bound={bound}"
+                );
+                assert_eq!(
+                    faststrings::strncmp(d_left, short_r, bound).signum(),
+                    -want,
+                    "asym strncmp L-vs-S short_len={short_len} bound={bound}"
+                );
+            }
+        }
+    }
+
+    // 3. `memrchr` backward page-cross (`s < mid < s + n` with `((s + n - 1) & 0xfff) < 31`).
+    let mid = unsafe { s_left.add(src_map.page) };
+    for end_past in 1..=32usize {
+        for &pre in &[1usize, 2, 7, 15, 16, 17, 31, 32, 33, 64, 128, 260] {
+            let n = pre + end_past;
+            unsafe {
+                let s = mid.sub(pre);
+                faststrings::memset(s, i32::from(b'r'), n);
+                assert!(faststrings::memrchr(s, i32::from(b'!'), n).is_null());
+
+                // Match ONLY before page boundary.
+                let pre_pos = pre / 2;
+                *s.add(pre_pos) = b'!';
+                assert_eq!(
+                    faststrings::memrchr(s, i32::from(b'!'), n),
+                    s.add(pre_pos),
+                    "memrchr page-cross pre-only pre={pre} end_past={end_past}"
+                );
+
+                // Match on BOTH sides -> must pick the one after `mid`.
+                let post_pos = pre + end_past - 1;
+                *s.add(post_pos) = b'!';
+                assert_eq!(
+                    faststrings::memrchr(s, i32::from(b'!'), n),
+                    s.add(post_pos),
+                    "memrchr page-cross both pre={pre} end_past={end_past}"
+                );
+
+                // Match ONLY after page boundary.
+                *s.add(pre_pos) = b'r';
+                assert_eq!(
+                    faststrings::memrchr(s, i32::from(b'!'), n),
+                    s.add(post_pos),
+                    "memrchr page-cross post-only pre={pre} end_past={end_past}"
+                );
+            }
+        }
+    }
+
+    // 4. `strspn` / `strcspn` / `strpbrk`: flush-right exact 16B charset (tests `rsi + 16` NUL
+    //    check at page edge) AND `> 1024B` strings triggering `vpcmpistri -> vpshufb` upgrade
+    //    flush-right and flush-left against `PROT_NONE`.
+    let set16 = b"abcdefghijklmnop\0";
+    let set17 = b"abcdefghijklmnopq\0";
+    let set8 = b"abcdefgh\0";
+    for &gset in &[set8.as_slice(), set16.as_slice(), set17.as_slice()] {
+        unsafe {
+            let set_r = d_end.sub(gset.len());
+            faststrings::memcpy(set_r, gset.as_ptr(), gset.len());
+            // Also align `set_r` to `page_end - 16` (16B charset ending its NUL on the next page)
+            // via `mid.sub(16)` so `esi & 0xfff == 0xff0` is explicitly exercised!
+            let set_edge = d_left.add(dst_map.page).sub(16);
+            faststrings::memcpy(set_edge, gset.as_ptr(), gset.len());
+
+            for &slen in &[0usize, 15, 16, 17, 512, 1024, 1088, 1200, 2048] {
+                let s_r = s_end.sub(slen + 1);
+                // All-in-set (`strspn` scans all `slen` bytes and upgrades `vpcmpistri -> vpshufb`).
+                faststrings::memset(s_r, i32::from(b'a'), slen);
+                *s_r.add(slen) = 0;
+                faststrings::memcpy(s_left, s_r, slen + 1);
+                for &(sp, tp) in &[(s_r, set_r), (s_left, set_r), (s_r, set_edge)] {
+                    assert_span_ops_eq(
+                        sp,
+                        tp,
+                        format_args!("extra guard all-in slen={slen} setlen={}", gset.len() - 1),
+                    );
+                }
+
+                // All-out-of-set (`strcspn` / `strpbrk` scan all `slen` bytes and upgrade).
+                faststrings::memset(s_r, i32::from(b'Z'), slen);
+                *s_r.add(slen) = 0;
+                faststrings::memcpy(s_left, s_r, slen + 1);
+                for &(sp, tp) in &[(s_r, set_r), (s_left, set_r), (s_r, set_edge)] {
+                    assert_span_ops_eq(
+                        sp,
+                        tp,
+                        format_args!("extra guard all-out slen={slen} setlen={}", gset.len() - 1),
+                    );
+                }
+            }
         }
     }
 }

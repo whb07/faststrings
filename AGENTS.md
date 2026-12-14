@@ -7,7 +7,7 @@
 - When adding or changing hot-path code, include benchmark evidence and methodology in the PR notes.
 
 ## CPU Baseline, Straight Assembly & Dispatch (see `src/arch/mod.rs`)
-- Performance targets are 64-bit little-endian `aarch64` (NEON) and `x86_64` System V ABI (AVX2 + SSE2 fallback). Other targets, Windows `x86_64`, Miri, and sanitizer builds route automatically to `src/portable.rs`.
+- Performance targets are 64-bit little-endian `aarch64` (NEON) and `x86_64` System V ABI (AVX2 + SSE2 fallback). Other targets, soft-float kernel targets without `sse2`/`neon`, Windows `x86_64`, Miri, and sanitizer builds route automatically to `src/portable.rs`.
 - **Implementation Strategy**: Write performance kernels directly in `#[unsafe(naked)]` `extern "C"` functions using `core::arch::naked_asm!`, one function per file. Do not rely on compiler auto-vectorization or Rust SIMD intrinsics wrappers on the hot path.
 - **aarch64** (`src/arch/aarch64/`):
   - NEON (AdvSIMD) is baseline on AArch64, so NEON naked-assembly kernels are compiled directly with zero runtime dispatch.
@@ -20,7 +20,7 @@
   - CPUs without AVX2 + SSE4.2 (and builds with `--cfg faststrings_force_sse2`) run baseline SSE2 naked-assembly kernels (`src/arch/x86_64/sse2.rs`). Do not micro-tune SSE2, but keep it 100% correct and in the test matrix (unit tests in `src/arch/x86_64/mod.rs` also sweep both `avx2::*` and `sse2::*` directly against `portable.rs` on every `cargo test`).
   - **Intel CET hardening**: Every `x86_64` naked function (dispatch stubs, AVX2 kernels, and SSE2 fallbacks) MUST begin at offset `+0` with `"endbr64"` (`f3 0f 1e fa`). Never place `.p2align` before `"endbr64"`.
   - **AVX-SSE / YMM hygiene**: Every exit path of an AVX2 kernel that executed any 256-bit `ymm` instruction MUST execute `"vzeroupper"` before `"ret"`. Keep tiny-size paths (`<= 32B` in `memcpy`/`memset`/`memcmp`) off `ymm` so they need no `vzeroupper`.
-  - **System V ABI & Baseline ISA**: Preserve all callee-saved registers (`rbx`, `rbp`, `r12`–`r15`). Avoid BMI1/LZCNT-only instructions (`blsmsk`, `lzcnt`) unless guarded (`tzcnt` is safe on strictly non-zero inputs because it decodes as `bsf` on non-BMI1 CPUs). Avoid 3-component indexed memory operands on ALU ops (`vpcmpeqb ymm, ymm, [base + index + disp]`) inside hot loops due to Zen 3 AGU penalties.
+  - **System V ABI, Kernel `-mno-red-zone` & Baseline ISA**: Preserve all callee-saved registers (`rbx`, `rbp`, `r12`–`r15`), and NEVER use the red zone (`[rsp - ...]`) so all kernels remain safe in `-mno-red-zone` kernel/interrupt contexts (explicitly `sub rsp, N` / `add rsp, N` if stack scratch space is needed). Avoid BMI1/LZCNT-only instructions (`blsmsk`, `lzcnt`) unless guarded (`tzcnt` is safe on strictly non-zero inputs because it decodes as `bsf` on non-BMI1 CPUs). Avoid 3-component indexed memory operands on ALU ops (`vpcmpeqb ymm, ymm, [base + index + disp]`) inside hot loops due to Zen 3 AGU penalties.
 
 ## no_std, Features & Sanitizer Routing
 - The library is `#![no_std]` with zero dependencies (`rust-version = "1.88"`, Rust 2024 edition). Tests and benchmarks may use `std`.

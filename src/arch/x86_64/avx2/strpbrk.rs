@@ -8,7 +8,7 @@
 //! - `len(accept) == 2..=4`: zero-table 32B/iter AVX2 `vpcmpeqb` + `vpor` scan.
 //! - `len(accept) == 5..=16`: zero-setup 2x-unrolled `vpcmpistri` (128-bit XMM, no `vzeroupper`)
 //!   for the first 512 bytes, seamlessly upgrading to the 64B/iter AVX2 `vpshufb` + `vptest` loop.
-//! - `len(accept) >= 17`: zero-frame System V red-zone `[rsp - 32 .. rsp)` 256-bit nibble-indexed
+//! - `len(accept) >= 17`: `-mno-red-zone`-safe 32-byte stack-allocated 256-bit nibble-indexed
 //!   table (NUL bit 0 pre-set) + 64B/iter AVX2 `vpshufb` + `vptest` loop.
 //! - Strictly page-safe on both `s` and `accept`.
 
@@ -91,10 +91,10 @@ pub unsafe extern "C" fn strpbrk(_s: *const u8, _accept: *const u8) -> *const u8
         "50:",
         "xor r10d, r10d",
         "500:",
+        "sub rsp, 32",
         "vpxor xmm0, xmm0, xmm0",
-        "vmovdqu ymmword ptr [rsp - 32], ymm0",
-        "mov byte ptr [rsp - 32], 1",
-        "lea rdx, [rsp - 32]",
+        "vmovdqu ymmword ptr [rsp], ymm0",
+        "mov byte ptr [rsp], 1",
         "movzx eax, byte ptr [rsi]",
         "501:",
         "mov ecx, eax",
@@ -106,7 +106,7 @@ pub unsafe extern "C" fn strpbrk(_s: *const u8, _accept: *const u8) -> *const u8
         "and ecx, 7",
         "mov r9d, 1",
         "shl r9d, cl",
-        "or byte ptr [rdx + rax], r9b",
+        "or byte ptr [rsp + rax], r9b",
         "inc rsi",
         "movzx eax, byte ptr [rsi]",
         "test eax, eax",
@@ -117,8 +117,9 @@ pub unsafe extern "C" fn strpbrk(_s: *const u8, _accept: *const u8) -> *const u8
         "vbroadcasti128 ymm6, xmmword ptr [rdx]",
         "vbroadcasti128 ymm7, xmmword ptr [rdx + 16]",
         "vbroadcasti128 ymm8, xmmword ptr [rdx + 32]",
-        "vbroadcasti128 ymm4, xmmword ptr [rsp - 32]",
-        "vbroadcasti128 ymm5, xmmword ptr [rsp - 16]",
+        "vbroadcasti128 ymm4, xmmword ptr [rsp]",
+        "vbroadcasti128 ymm5, xmmword ptr [rsp + 16]",
+        "add rsp, 32",
         "test r10, r10",
         "jne 520f",
         "mov eax, edi",

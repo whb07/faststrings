@@ -131,7 +131,8 @@ pub use arch::memchr;
 /// Finds the last occurrence of `c as u8` in the first `n` bytes of `s`.
 ///
 /// Returns null if not found or when `n == 0` (without dereferencing `s`).
-/// Never reads outside `[s, s + n)`.
+/// Never crosses a 4 KiB page boundary outside `[s, s + n)` (and under `--features mte-safe`
+/// on `AArch64`, never crosses a 16-byte MTE granule outside `[s, s + n)`).
 ///
 /// # Safety
 ///

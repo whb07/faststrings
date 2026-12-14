@@ -128,6 +128,9 @@ pub unsafe extern "C" fn strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut
 }
 
 pub unsafe extern "C" fn stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if n == 0 {
+        return dst;
+    }
     let mut idx = 0;
     while idx < n {
         // SAFETY: Caller guarantees `src` is readable up to `n` bytes or NUL.
@@ -159,7 +162,7 @@ pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut
     if n == 0 || core::ptr::eq(dst.cast_const(), src) {
         return dst;
     }
-    if (dst as usize) < (src as usize) {
+    if dst.addr() < src.addr() {
         let mut i = 0;
         while i < n {
             // SAFETY: Caller guarantees `[src, src + n)` and `[dst, dst + n)` are valid;

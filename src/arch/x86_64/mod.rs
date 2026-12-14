@@ -15,24 +15,38 @@
 #[cfg(not(faststrings_force_sse2))]
 mod avx2;
 
-#[cfg(any(not(target_feature = "avx2"), faststrings_force_sse2))]
+#[cfg(any(
+    not(all(target_feature = "avx2", target_feature = "sse4.2")),
+    faststrings_force_sse2
+))]
 mod sse2;
 
-#[cfg(all(target_feature = "avx2", not(faststrings_force_sse2)))]
+#[cfg(all(
+    target_feature = "avx2",
+    target_feature = "sse4.2",
+    not(faststrings_force_sse2)
+))]
 use avx2 as backend;
 
 #[cfg(faststrings_force_sse2)]
 use sse2 as backend;
 
-#[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
+#[cfg(all(
+    not(all(target_feature = "avx2", target_feature = "sse4.2")),
+    not(faststrings_force_sse2)
+))]
 use dispatch as backend;
 
 pub use backend::{
-    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
-    strncmp, strnlen, strrchr,
+    memccpy, memchr, memcmp, memcpy, memmem, memmove, memrchr, memset, stpcpy, stpncpy, strchr,
+    strchrnul, strcmp, strcpy, strcspn, strlen, strncmp, strncpy, strnlen, strpbrk, strrchr,
+    strspn, strstr,
 };
 
-#[cfg(all(not(target_feature = "avx2"), not(faststrings_force_sse2)))]
+#[cfg(all(
+    not(all(target_feature = "avx2", target_feature = "sse4.2")),
+    not(faststrings_force_sse2)
+))]
 mod dispatch {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     use core::arch::{asm, naked_asm};
@@ -47,7 +61,8 @@ mod dispatch {
     #[inline(never)]
     #[allow(unused_unsafe)]
     extern "C" fn detect_avx2() -> u8 {
-        const OSXSAVE_AVX: u32 = (1 << 27) | (1 << 28);
+        // ECX bit 20 = SSE4.2 (`vpcmpistri`), bit 27 = OSXSAVE, bit 28 = AVX.
+        const SSE42_OSXSAVE_AVX: u32 = (1 << 20) | (1 << 27) | (1 << 28);
         const XCR0_SSE_AVX: u32 = 0x6;
         const AVX2_BIT: u32 = 1 << 5;
 
@@ -56,8 +71,7 @@ mod dispatch {
             if unsafe { __cpuid(0) }.eax < 7 {
                 break 'probe false;
             }
-            // ECX bit 27 = OSXSAVE, bit 28 = AVX.
-            if (unsafe { __cpuid(1) }.ecx & OSXSAVE_AVX) != OSXSAVE_AVX {
+            if (unsafe { __cpuid(1) }.ecx & SSE42_OSXSAVE_AVX) != SSE42_OSXSAVE_AVX {
                 break 'probe false;
             }
             // XGETBV(0): verify OS saves XMM (bit 1) and YMM (bit 2) registers.
@@ -89,6 +103,37 @@ mod dispatch {
     // strictly inside a single 32B/64B fetch window. Pushing all three System V integer
     // argument registers on the cold one-time probe path keeps `rsp` 16-byte aligned.
     macro_rules! dispatch_stub {
+        ($(#[$meta:meta])* $name:ident($a1:ident: $t1:ty, $a2:ident: $t2:ty, $a3:ident: $t3:ty, $a4:ident: $t4:ty) -> $ret:ty) => {
+            $(#[$meta])*
+            #[unsafe(naked)]
+            pub unsafe extern "C" fn $name($a1: $t1, $a2: $t2, $a3: $t3, $a4: $t4) -> $ret {
+                naked_asm!(
+                    "endbr64",
+                    "cmp byte ptr [rip + {state}], 0",
+                    "jg {avx2_fn}",
+                    "jl {sse2_fn}",
+                    "push rdi",
+                    "push rsi",
+                    "push rdx",
+                    "push rcx",
+                    "sub rsp, 8",
+                    "call {detect}",
+                    "add rsp, 8",
+                    "pop rcx",
+                    "pop rdx",
+                    "pop rsi",
+                    "pop rdi",
+                    "test al, al",
+                    "jne {avx2_fn}",
+                    "jmp {sse2_fn}",
+                    ".p2align 5",
+                    state = sym AVX2_STATE,
+                    avx2_fn = sym avx2::$name,
+                    sse2_fn = sym sse2::$name,
+                    detect = sym detect_avx2,
+                )
+            }
+        };
         ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
             $(#[$meta])*
             #[unsafe(naked)]
@@ -119,17 +164,26 @@ mod dispatch {
     }
 
     dispatch_stub!(memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
     dispatch_stub!(memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
     dispatch_stub!(memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
     dispatch_stub!(#[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
     dispatch_stub!(#[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
     dispatch_stub!(#[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+    dispatch_stub!(#[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
     dispatch_stub!(#[must_use] strlen(_s: *const u8) -> usize);
     dispatch_stub!(#[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
     dispatch_stub!(#[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
     dispatch_stub!(#[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
     dispatch_stub!(#[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub!(#[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
     dispatch_stub!(#[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
     dispatch_stub!(#[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
     dispatch_stub!(strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+    dispatch_stub!(stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+    dispatch_stub!(strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(#[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
+    dispatch_stub!(#[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
+    dispatch_stub!(#[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
 }

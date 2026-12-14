@@ -15,6 +15,9 @@ mod strncmp;
 mod strnlen;
 mod strrchr;
 
+pub use crate::portable::{
+    memccpy, memmem, stpcpy, stpncpy, strcspn, strncpy, strpbrk, strspn, strstr,
+};
 pub use memchr::memchr;
 pub use memcmp::memcmp;
 pub use memcpy::memcpy;

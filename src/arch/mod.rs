@@ -44,6 +44,7 @@ arch_backend! {
 }
 
 pub use backend::{
-    memchr, memcmp, memcpy, memmove, memrchr, memset, strchr, strchrnul, strcmp, strcpy, strlen,
-    strncmp, strnlen, strrchr,
+    memccpy, memchr, memcmp, memcpy, memmem, memmove, memrchr, memset, stpcpy, stpncpy, strchr,
+    strchrnul, strcmp, strcpy, strcspn, strlen, strncmp, strncpy, strnlen, strpbrk, strrchr,
+    strspn, strstr,
 };

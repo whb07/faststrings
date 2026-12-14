@@ -185,3 +185,129 @@ pub unsafe extern "C" fn strchrnul(s: *const c_char, c: c_int) -> *mut c_char {
             .cast_mut()
     }
 }
+
+/// C ABI `stpcpy`.
+///
+/// # Safety
+///
+/// Standard POSIX `stpcpy` contract: `src` is NUL-terminated, `dst` holds `strlen(src) + 1` bytes, non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stpcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char {
+    // SAFETY: Caller upholds the POSIX `stpcpy` contract.
+    unsafe { crate::arch::stpcpy(dst.cast::<u8>(), src.cast::<u8>()).cast::<c_char>() }
+}
+
+/// C ABI `strncpy`.
+///
+/// # Safety
+///
+/// Standard C `strncpy` contract: `dst` valid for `n` byte writes, `src` readable up to `n` or NUL, non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strncpy(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char {
+    // SAFETY: Caller upholds the C `strncpy` contract.
+    unsafe { crate::arch::strncpy(dst.cast::<u8>(), src.cast::<u8>(), n).cast::<c_char>() }
+}
+
+/// C ABI `stpncpy`.
+///
+/// # Safety
+///
+/// Standard POSIX `stpncpy` contract: `dst` valid for `n` byte writes, `src` readable up to `n` or NUL, non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stpncpy(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char {
+    // SAFETY: Caller upholds the POSIX `stpncpy` contract.
+    unsafe { crate::arch::stpncpy(dst.cast::<u8>(), src.cast::<u8>(), n).cast::<c_char>() }
+}
+
+/// C ABI `strstr`.
+///
+/// # Safety
+///
+/// Standard C `strstr` contract: both `haystack` and `needle` point to valid NUL-terminated strings.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strstr(haystack: *const c_char, needle: *const c_char) -> *mut c_char {
+    // SAFETY: Caller upholds the C `strstr` contract; C `strstr` returns `char *`.
+    unsafe {
+        crate::arch::strstr(haystack.cast::<u8>(), needle.cast::<u8>())
+            .cast::<c_char>()
+            .cast_mut()
+    }
+}
+
+/// C ABI `memmem`.
+///
+/// # Safety
+///
+/// Standard GNU/POSIX `memmem` contract: valid readable buffers when `nlen > 0` and `hlen >= nlen`.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memmem(
+    haystack: *const c_void,
+    hlen: usize,
+    needle: *const c_void,
+    nlen: usize,
+) -> *mut c_void {
+    // SAFETY: Caller upholds the `memmem` contract; returns `void *`.
+    unsafe {
+        crate::arch::memmem(haystack.cast::<u8>(), hlen, needle.cast::<u8>(), nlen)
+            .cast::<c_void>()
+            .cast_mut()
+    }
+}
+
+/// C ABI `memccpy`.
+///
+/// # Safety
+///
+/// Standard C23 / POSIX `memccpy` contract: non-overlapping valid ranges up to `n` or first `c`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memccpy(
+    dst: *mut c_void,
+    src: *const c_void,
+    c: c_int,
+    n: usize,
+) -> *mut c_void {
+    // SAFETY: Caller upholds the `memccpy` contract.
+    unsafe { crate::arch::memccpy(dst.cast::<u8>(), src.cast::<u8>(), c, n).cast::<c_void>() }
+}
+
+/// C ABI `strspn`.
+///
+/// # Safety
+///
+/// Standard C `strspn` contract: both `s` and `accept` point to valid NUL-terminated strings.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strspn(s: *const c_char, accept: *const c_char) -> usize {
+    // SAFETY: Caller upholds the C `strspn` contract.
+    unsafe { crate::arch::strspn(s.cast::<u8>(), accept.cast::<u8>()) }
+}
+
+/// C ABI `strcspn`.
+///
+/// # Safety
+///
+/// Standard C `strcspn` contract: both `s` and `reject` point to valid NUL-terminated strings.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strcspn(s: *const c_char, reject: *const c_char) -> usize {
+    // SAFETY: Caller upholds the C `strcspn` contract.
+    unsafe { crate::arch::strcspn(s.cast::<u8>(), reject.cast::<u8>()) }
+}
+
+/// C ABI `strpbrk`.
+///
+/// # Safety
+///
+/// Standard C `strpbrk` contract: both `s` and `accept` point to valid NUL-terminated strings.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strpbrk(s: *const c_char, accept: *const c_char) -> *mut c_char {
+    // SAFETY: Caller upholds the C `strpbrk` contract; C `strpbrk` returns `char *`.
+    unsafe {
+        crate::arch::strpbrk(s.cast::<u8>(), accept.cast::<u8>())
+            .cast::<c_char>()
+            .cast_mut()
+    }
+}

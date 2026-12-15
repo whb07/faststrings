@@ -1,19 +1,51 @@
-//! `x86_64` System V ABI straight-assembly implementations (AVX2 + SSE2 fallback).
+//! `x86_64` System V ABI straight-assembly implementations (AVX-512 + AVX2 + SSE2 fallback).
 //!
 //! Dispatch strategy:
-//! - When compiled with AVX2 enabled (`-C target-cpu=x86-64-v3` or `native`) and
-//!   `not(faststrings_force_sse2)`: exports the AVX2 naked-assembly kernels directly
+//! - When compiled with AVX-512 (`-C target-cpu=x86-64-v4` or `native`) and
+//!   `not(faststrings_force_sse2)`: exports AVX-512 kernels directly (and AVX2 for functions
+//!   without a dedicated AVX-512 kernel) with zero runtime dispatch overhead.
+//! - When compiled with AVX2 + SSE4.2 (`-C target-cpu=x86-64-v3`) without compile-time AVX-512
+//!   and `not(faststrings_force_sse2)`: exports the AVX2 naked-assembly kernels directly
 //!   with zero runtime dispatch overhead.
 //! - When compiled with `--cfg faststrings_force_sse2`: exports the baseline SSE2
 //!   naked-assembly kernels directly (used to verify the fallback path in CI/tests).
-//! - Generic `x86_64` builds: detect AVX2 + OSXSAVE/XGETBV once via CPUID, cache the
-//!   result in a relaxed `AtomicI8`, and dispatch via a 3-instruction `#[unsafe(naked)]`
-//!   tail-jump stub (`endbr64; cmp byte ptr [rip + state], 0; jg avx2_fn`) with zero
-//!   stack frame on the hot path and 32-byte section alignment so `jg` never straddles a
-//!   32B/64B fetch boundary.
+//! - Generic `x86_64` builds: detect AVX-512 (`x86-64-v4`) and AVX2 + SSE4.2 + OSXSAVE/XGETBV
+//!   once via CPUID, cache the tier in a relaxed `AtomicI8` (`2` = AVX-512, `1` = AVX2,
+//!   `-1` = SSE2), and dispatch via a 3-instruction `#[unsafe(naked)]` tail-jump stub with zero
+//!   stack frame on the hot path and 32-byte section alignment.
 
 #[cfg(not(faststrings_force_sse2))]
+#[cfg_attr(
+    all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512dq",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        target_feature = "avx2",
+        target_feature = "sse4.2",
+        not(test),
+    ),
+    allow(dead_code, unused_imports)
+)]
 mod avx2;
+
+#[cfg(all(
+    not(faststrings_force_sse2),
+    any(
+        not(all(target_feature = "avx2", target_feature = "sse4.2")),
+        all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512dq",
+            target_feature = "bmi1",
+            target_feature = "bmi2",
+        ),
+    )
+))]
+mod avx512;
 
 #[cfg(any(
     not(all(target_feature = "avx2", target_feature = "sse4.2")),
@@ -22,8 +54,29 @@ mod avx2;
 mod sse2;
 
 #[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512dq",
+    target_feature = "bmi1",
+    target_feature = "bmi2",
     target_feature = "avx2",
     target_feature = "sse4.2",
+    not(faststrings_force_sse2)
+))]
+use avx512 as backend;
+
+#[cfg(all(
+    target_feature = "avx2",
+    target_feature = "sse4.2",
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512dq",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+    )),
     not(faststrings_force_sse2)
 ))]
 use avx2 as backend;
@@ -52,29 +105,35 @@ mod dispatch {
     use core::arch::{asm, naked_asm};
     use core::sync::atomic::{AtomicI8, Ordering};
 
-    use super::{avx2, sse2};
+    use super::{avx2, avx512, sse2};
 
-    /// `0` = uninitialized, `1` = AVX2 + OS YMM state available, `-1` = SSE2 fallback.
-    static AVX2_STATE: AtomicI8 = AtomicI8::new(0);
+    /// `0` = uninitialized, `2` = AVX-512 (`x86-64-v4`) + OS ZMM/opmask state,
+    /// `1` = AVX2 + SSE4.2 + OS YMM state, `-1` = SSE2 fallback.
+    static CPU_TIER: AtomicI8 = AtomicI8::new(0);
 
     #[cold]
     #[inline(never)]
     #[allow(unused_unsafe)]
-    pub(super) extern "C" fn detect_avx2() -> u8 {
+    pub(super) extern "C" fn detect_cpu_tier() -> i8 {
         // ECX bit 20 = SSE4.2 (`vpcmpistri`), bit 27 = OSXSAVE, bit 28 = AVX.
         const SSE42_OSXSAVE_AVX: u32 = (1 << 20) | (1 << 27) | (1 << 28);
         const XCR0_SSE_AVX: u32 = 0x6;
+        // XMM (1) + YMM (2) + opmask (5) + ZMM_Hi256 (6) + Hi16_ZMM (7).
+        const XCR0_AVX512: u32 = 0xE6;
         const AVX2_BIT: u32 = 1 << 5;
+        // BMI1 (3) + AVX2 (5) + BMI2 (8) + AVX512F (16) + AVX512DQ (17) + AVX512BW (30) + AVX512VL (31).
+        const AVX512_V4_EBX: u32 =
+            (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31);
 
-        let has = 'probe: {
+        let tier: i8 = 'probe: {
             // SAFETY: CPUID is architecturally guaranteed on all x86_64 CPUs.
             if unsafe { __cpuid(0) }.eax < 7 {
-                break 'probe false;
+                break 'probe -1;
             }
             if (unsafe { __cpuid(1) }.ecx & SSE42_OSXSAVE_AVX) != SSE42_OSXSAVE_AVX {
-                break 'probe false;
+                break 'probe -1;
             }
-            // XGETBV(0): verify OS saves XMM (bit 1) and YMM (bit 2) registers.
+            // XGETBV(0): verify OS saves XMM/YMM (and optionally opmask/ZMM) state.
             let xcr0_lo: u32;
             // SAFETY: OSXSAVE is set in CPUID.1:ECX[27], so XGETBV(0) is valid.
             unsafe {
@@ -87,23 +146,26 @@ mod dispatch {
                 );
             }
             if (xcr0_lo & XCR0_SSE_AVX) != XCR0_SSE_AVX {
-                break 'probe false;
+                break 'probe -1;
             }
-            // EBX bit 5 = AVX2.
-            (unsafe { __cpuid_count(7, 0) }.ebx & AVX2_BIT) != 0
+            let ebx7 = unsafe { __cpuid_count(7, 0) }.ebx;
+            if (ebx7 & AVX2_BIT) == 0 {
+                break 'probe -1;
+            }
+            if (xcr0_lo & XCR0_AVX512) == XCR0_AVX512 && (ebx7 & AVX512_V4_EBX) == AVX512_V4_EBX {
+                2
+            } else {
+                1
+            }
         };
 
-        AVX2_STATE.store(if has { 1 } else { -1 }, Ordering::Relaxed);
-        u8::from(has)
+        CPU_TIER.store(tier, Ordering::Relaxed);
+        tier
     }
 
-    // Generates a 3-instruction zero-frame tail-jump dispatch stub with Intel CET
-    // `endbr64` at +0. Trailing `.p2align 5` raises the function section alignment to
-    // 32B without inserting padding before `endbr64`, keeping `endbr64; cmp; jg` (17B)
-    // strictly inside a single 32B/64B fetch window. Pushing all four System V integer
-    // argument registers (`rdi`–`rcx`) + `sub rsp, 8` on the cold one-time probe path
-    // keeps `rsp` 16-byte aligned and fits inside the same 64B aligned stub footprint.
-    macro_rules! dispatch_stub {
+    // 2-tier (AVX2 / SSE2) dispatch stub for functions without an AVX-512 kernel.
+    // Matches both tier 1 (AVX2) and tier 2 (AVX-512) with `jg {avx2_fn}` — zero overhead!
+    macro_rules! dispatch_stub_avx2 {
         ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
             $(#[$meta])*
             #[unsafe(naked)]
@@ -125,41 +187,81 @@ mod dispatch {
                     "pop rsi",
                     "pop rdi",
                     "test al, al",
-                    "jne {avx2_fn}",
+                    "jg {avx2_fn}",
                     "jmp {sse2_fn}",
                     ".p2align 5",
-                    state = sym AVX2_STATE,
+                    state = sym CPU_TIER,
                     avx2_fn = sym avx2::$name,
                     sse2_fn = sym sse2::$name,
-                    detect = sym detect_avx2,
+                    detect = sym detect_cpu_tier,
                 )
             }
         };
     }
 
-    dispatch_stub!(memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub!(memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
-    dispatch_stub!(memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub!(memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
-    dispatch_stub!(#[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-    dispatch_stub!(#[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-    dispatch_stub!(#[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-    dispatch_stub!(#[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
-    dispatch_stub!(#[must_use] strlen(_s: *const u8) -> usize);
-    dispatch_stub!(#[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
-    dispatch_stub!(#[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
-    dispatch_stub!(#[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
-    dispatch_stub!(#[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
-    dispatch_stub!(#[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
-    dispatch_stub!(#[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
-    dispatch_stub!(#[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-    dispatch_stub!(strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-    dispatch_stub!(stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-    dispatch_stub!(strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub!(stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub!(#[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
-    dispatch_stub!(#[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
-    dispatch_stub!(#[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
+    // 3-tier (AVX-512 / AVX2 / SSE2) dispatch stub for functions with an AVX-512 kernel.
+    // On AVX-512 CPUs (`state == 2`), hot path is 3 instructions (`endbr64; cmp; jg`, 17B).
+    macro_rules! dispatch_stub_avx512 {
+        ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
+            $(#[$meta])*
+            #[unsafe(naked)]
+            pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
+                naked_asm!(
+                    "endbr64",
+                    "cmp byte ptr [rip + {state}], 1",
+                    "jg {avx512_fn}",
+                    "je {avx2_fn}",
+                    "cmp byte ptr [rip + {state}], 0",
+                    "jl {sse2_fn}",
+                    "push rdi",
+                    "push rsi",
+                    "push rdx",
+                    "push rcx",
+                    "sub rsp, 8",
+                    "call {detect}",
+                    "add rsp, 8",
+                    "pop rcx",
+                    "pop rdx",
+                    "pop rsi",
+                    "pop rdi",
+                    "cmp al, 1",
+                    "jg {avx512_fn}",
+                    "je {avx2_fn}",
+                    "jmp {sse2_fn}",
+                    ".p2align 5",
+                    state = sym CPU_TIER,
+                    avx512_fn = sym avx512::$name,
+                    avx2_fn = sym avx2::$name,
+                    sse2_fn = sym sse2::$name,
+                    detect = sym detect_cpu_tier,
+                )
+            }
+        };
+    }
+
+    dispatch_stub_avx512!(memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub_avx512!(memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
+    dispatch_stub_avx512!(memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub_avx512!(memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
+    dispatch_stub_avx512!(#[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+    dispatch_stub_avx512!(#[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+    dispatch_stub_avx2!(#[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+    dispatch_stub_avx512!(#[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
+    dispatch_stub_avx512!(#[must_use] strlen(_s: *const u8) -> usize);
+    dispatch_stub_avx512!(#[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
+    dispatch_stub_avx512!(#[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub_avx2!(#[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub_avx512!(#[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub_avx512!(#[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
+    dispatch_stub_avx512!(#[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
+    dispatch_stub_avx512!(#[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+    dispatch_stub_avx512!(strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+    dispatch_stub_avx512!(stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+    dispatch_stub_avx512!(strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub_avx512!(stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub_avx512!(#[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
+    dispatch_stub_avx512!(#[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
+    dispatch_stub_avx512!(#[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
 }
 
 #[cfg(test)]
@@ -167,12 +269,13 @@ mod tests {
     use crate::portable;
 
     const CANARY: u8 = 0xA5;
-    const BUF: usize = 512;
+    const BUF: usize = 1024;
     const GUARD: usize = 16;
     const LENS: &[usize] = &[
-        0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 129, 193, 257,
+        0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128, 129, 192, 193,
+        255, 256, 257, 319, 320, 321, 512, 577,
     ];
-    const ALIGNS: &[usize] = &[0, 1, 7, 15, 16, 31];
+    const ALIGNS: &[usize] = &[0, 1, 7, 15, 16, 31, 63];
 
     struct Backend {
         name: &'static str,
@@ -529,11 +632,43 @@ mod tests {
         sweep_search_and_span(b);
     }
 
+    #[cfg(all(
+        not(faststrings_force_sse2),
+        any(
+            not(all(target_feature = "avx2", target_feature = "sse4.2")),
+            all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512dq",
+                target_feature = "bmi1",
+                target_feature = "bmi2",
+            ),
+        )
+    ))]
+    #[test]
+    fn avx512_backend_matches_portable() {
+        #[cfg(not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512dq",
+            target_feature = "bmi1",
+            target_feature = "bmi2",
+            target_feature = "avx2",
+            target_feature = "sse4.2",
+        )))]
+        if super::dispatch::detect_cpu_tier() < 2 {
+            return;
+        }
+        verify_backend(&backend_table!(avx512));
+    }
+
     #[cfg(not(faststrings_force_sse2))]
     #[test]
     fn avx2_backend_matches_portable() {
         #[cfg(not(all(target_feature = "avx2", target_feature = "sse4.2")))]
-        if super::dispatch::detect_avx2() == 0 {
+        if super::dispatch::detect_cpu_tier() < 1 {
             return;
         }
         verify_backend(&backend_table!(avx2));

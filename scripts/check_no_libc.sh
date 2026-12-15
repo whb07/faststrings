@@ -22,7 +22,7 @@ esac
 
 case "$arch" in
     x86_64|amd64)
-        modes=(generic x86-64-v3)
+        modes=(generic x86-64-v3 x86-64-v4)
         ;;
     aarch64|arm64)
         if [ -z "$target" ]; then

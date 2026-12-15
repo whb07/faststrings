@@ -72,7 +72,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "cmp r9, 256",
         "je 19f",
         // Branchless 256B alignment (`r9 > 256`, so `r9_new >= 1` is guaranteed mod 2^64).
-        "sub rcx, -256",
+        "add rcx, 256",
         "and rcx, -256",
         "mov r9, r8",
         "sub r9, rcx",
@@ -80,7 +80,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         // Tier 3: 256B-aligned 256B/iter P0/P5-balanced `vpminub` + `vpcmpeqb` + `kortestq` loop.
         ".p2align 5",
         "20:",
-        "sub rcx, -256",
+        "add rcx, 256",
         "sub r9, 256",
         "jbe 19f",
         "22:",
@@ -170,17 +170,8 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "mov r9, rsi",
         "sub r9, r10",
         "jbe 19b",
-        "mov rcx, r8",
-        "81:",
-        "add rcx, 64",
-        "test cl, cl",
-        "je 22b",
-        "vpcmpeqb k0, zmm16, zmmword ptr [rcx]",
-        "kmovq rax, k0",
-        "test rax, rax",
-        "jne 26b",
-        "sub r9, 64",
-        "ja 81b",
-        "jmp 19b",
+        // Since `(s & 0xfff) > 0xfc0`, `r8 & 0xfff == 0xfc0` so `r8 + 64` is 4 KiB-aligned (`256 | 4096`).
+        "lea rcx, [r8 + 64]",
+        "jmp 22b",
     )
 }

@@ -1,6 +1,6 @@
 //! `x86_64` AVX-512 `memset` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16` only (zero `vzeroupper` needed, never `rep stosb`):
+//! Uses `#[unsafe(naked)]` with `zmm16` and `k1` only (zero `vzeroupper` needed, never `rep stosb`):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - Direct GPR `vpbroadcastb zmm16, esi`.
 //! - `0..=64B` (~82% of fleet): branchless `bzhi` + masked `vmovdqu8 [rdi]{k1}, zmm16`.
@@ -67,9 +67,8 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "vmovdqu64 zmmword ptr [rdi], zmm16",
         "add rdi, 64",
         "and rdi, -64",
-        "mov rcx, r8",
+        "lea rcx, [r8 - 256]",
         "sub rcx, rdi",
-        "sub rcx, 256",
         ".p2align 5",
         "51:",
         "vmovdqa64 zmmword ptr [rdi], zmm16",

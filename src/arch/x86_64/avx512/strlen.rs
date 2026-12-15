@@ -50,7 +50,7 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "test rax, rax",
         "jne 29f",
         // Branchless 256B alignment (safe: `[rcx..rcx+256)` is already proven NUL-free).
-        "sub rcx, -256",
+        "add rcx, 256",
         "and rcx, -256",
         // Tier 3: 256B-aligned 256B/iter P0/P5-balanced `vpminub` + `vpcmpeqb` + `kortestq` loop.
         ".p2align 5",
@@ -108,16 +108,9 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "shrx rax, rax, rcx",
         "test rax, rax",
         "jne 82f",
-        "mov rcx, r8",
-        "81:",
-        "add rcx, 64",
-        "test cl, cl",
-        "je 20b",
-        "vpcmpeqb k0, zmm16, zmmword ptr [rcx]",
-        "kmovq rax, k0",
-        "test rax, rax",
-        "je 81b",
-        "jmp 26b",
+        // Since `(s & 0xfff) > 0xfc0`, `r8 & 0xfff == 0xfc0` so `r8 + 64` is 4 KiB-aligned (`256 | 4096`).
+        "lea rcx, [r8 + 64]",
+        "jmp 20b",
         "82:",
         "tzcnt rax, rax",
         "ret",

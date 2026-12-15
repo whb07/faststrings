@@ -36,7 +36,12 @@ arch_backend! {
         target_endian = "little",
         target_pointer_width = "64",
         target_feature = "sse2",
-        not(windows),
+        not(any(
+            windows,
+            target_os = "cygwin",
+            target_os = "uefi",
+            target_env = "sgx"
+        )),
         not(miri),
         not(faststrings_sanitizer)
     ))]

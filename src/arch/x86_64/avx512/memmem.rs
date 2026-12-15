@@ -1,11 +1,11 @@
 //! `x86_64` AVX-512 `memmem` tuned for short/medium/long needles with `O(n + m)` worst-case.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm24` and `k0..k7` only (zero `vzeroupper` needed):
+//! Uses `#[unsafe(naked)]` with `zmm16..zmm17`, `zmm20`, `zmm24`, and `k1..k4`, `k7` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `nlen == 0` returns `haystack` without dereferencing; `nlen > hlen` returns null.
 //! - `nlen == 1` tail-jumps directly to [`super::memchr`].
 //! - `nlen <= 64`: preloads needle into `zmm24` with fault-suppressed `vmovdqu8 zmm24{k7}{z}`
-//!   for 1-instruction `vpcmpnequb k3{k7}` verification (zero size branches, strictly in-bounds!).
+//!   for 1-instruction `vpcmpnequb k4{k7}` verification (zero size branches, strictly in-bounds!).
 //! - `span <= 64`: 100% fault-suppressed masked ZMM 2-byte prefilter (eliminates scalar loop
 //!   for all tiny `span` `1..=64`!).
 //! - `span > 64`: 64B/iter ZMM `vpcmpeqb` + masked `vpcmpeqb` prefilter + overlapping final 64B
@@ -74,10 +74,9 @@ pub unsafe extern "C" fn memmem(
         "mov r10, -1",
         "bzhi r10, r10, rsi",
         "kmovq k1, r10",
-        "vmovdqu8 zmm18{{k1}}{{z}}, zmmword ptr [rdi]",
-        "vmovdqu8 zmm19{{k1}}{{z}}, zmmword ptr [r8]",
-        "vpcmpeqb k2{{k1}}, zmm18, zmm16",
-        "vpcmpeqb k3{{k2}}, zmm19, zmm17",
+        "vpcmpeqb k2{{k1}}, zmm16, zmmword ptr [rdi]",
+        "vpcmpeqb k3{{k1}}, zmm17, zmmword ptr [r8]",
+        "kandq k3, k2, k3",
         "kmovq r9, k3",
         "test r9, r9",
         "je 11f",
@@ -104,33 +103,15 @@ pub unsafe extern "C" fn memmem(
         "mov rdx, rsi",
         "mov esi, eax",
         "jmp {memchr_fn}",
-        // `span <= 64` with `nlen > 64`: verify candidates with 64B/iter ZMM loop.
+        // `span <= 64` with `nlen > 64`: reuse `45:` ZMM verify loop (`r11d = 65` cannot trip `50:`
+        // on <= 64 candidates; exhaustion enters `31:` where `sub rsi, 64` hits 0 -> NULL).
         "25:",
-        "tzcnt rax, r9",
-        "add rax, rdi",
-        "xor r10d, r10d",
-        "sub rcx, 64",
-        "26:",
-        "vmovdqu64 zmm20, zmmword ptr [rax + r10]",
-        "vpcmpneqb k4, zmm20, zmmword ptr [rdx + r10]",
-        "kortestq k4, k4",
-        "jne 27f",
-        "add r10, 64",
-        "cmp r10, rcx",
-        "jb 26b",
-        "vmovdqu64 zmm20, zmmword ptr [rax + rcx]",
-        "vpcmpneqb k4, zmm20, zmmword ptr [rdx + rcx]",
-        "kortestq k4, k4",
-        "jne 27f",
-        "ret",
-        "27:",
-        "add rcx, 64",
-        "blsr r9, r9",
-        "jne 25b",
-        "xor eax, eax",
-        "ret",
+        "mov esi, 64",
+        "mov r11d, 65",
+        "jmp 45f",
         // Hot path `span > 64`: 64B/iter ZMM 2-byte prefilter + overlapping final 64B vector.
-        ".p2align 5",
+        // 64B alignment keeps the 37B loop inside a single 64B cache line / DSB window.
+        ".p2align 6",
         "30:",
         "vpcmpeqb k1, zmm16, zmmword ptr [rdi]",
         "vpcmpeqb k2{{k1}}, zmm17, zmmword ptr [r8]",

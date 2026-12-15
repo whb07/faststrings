@@ -1,7 +1,7 @@
 //! `x86_64` AVX-512 `strstr` tuned for zero upfront `strlen(haystack)`, 1-op short-needle
 //! verification, and `O(n + m)` worst-case.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm24` and `k0..k7` only (zero `vzeroupper` needed):
+//! Uses `#[unsafe(naked)]` with `zmm16..zmm18`, `zmm24`, and `k0..k4`, `k7` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - Empty needle returns `haystack`; 1-byte needle tail-jumps to [`super::strchr`].
 //! - Multi-byte needle (`nlen >= 2`): preloads `needle[0..nlen]` into `zmm24` with exact
@@ -34,6 +34,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "and edx, 0xfff",
         "cmp edx, 0xfc0",
         "ja 12f",
+        "13:",
         "vmovdqu64 zmm24, zmmword ptr [rsi]",
         "vptestnmb k0, zmm24, zmm24",
         "kmovq rdx, k0",
@@ -105,11 +106,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "40:",
         "kmovq r9, k2",
         "kmovq rcx, k1",
-        // Mask candidate bits strictly before the first NUL (`(rcx & -rcx) - 1 == -1` if `rcx == 0`).
-        "mov rax, rcx",
-        "neg rax",
-        "and rax, rcx",
-        "dec rax",
+        // Mask candidate bits before first NUL (`blsmsk` yields `-1` if `rcx == 0`; bit `first_nul`
+        // is guaranteed 0 in `r9` because `needle[0] != 0`).
+        "blsmsk rax, rcx",
         "and r9, rax",
         "je 45f",
         // Verify each candidate in `r9`: 1-instruction `vpcmpnequb` if `nlen <= 63` & page-safe!
@@ -177,10 +176,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kmovq r9, k2",
         "kmovq rdx, k1",
         "250:",
-        "mov rax, rdx",
-        "neg rax",
-        "and rax, rdx",
-        "dec rax",
+        "blsmsk rax, rdx",
         "and r9, rax",
         "je 29f",
         "27:",
@@ -234,25 +230,12 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kmovq rdx, k0",
         "shrx rdx, rdx, rcx",
         "test rdx, rdx",
-        "je 125f",
+        "je 13b",
         "tzcnt r10, rdx", // `nlen` in `2..=62`
         "mov r9, -1",
         "bzhi r9, r9, r10",
         "kmovq k7, r9",
         "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rsi]",
-        "lea r8d, [r10 - 1]",
-        "jmp 14b",
-        "125:",
-        "vmovdqu64 zmm24, zmmword ptr [rsi]",
-        "vptestnmb k0, zmm24, zmm24",
-        "kmovq rdx, k0",
-        "mov r8d, 63",
-        "test rdx, rdx",
-        "je 14b",
-        "tzcnt r10, rdx",
-        "mov r9, -1",
-        "bzhi r9, r9, r10",
-        "kmovq k7, r9",
         "lea r8d, [r10 - 1]",
         "jmp 14b",
         // Cold page-cross entry: `(hay & 0xfff) > 0xf80`.

@@ -66,11 +66,10 @@ pub unsafe extern "C" fn memccpy(
         "and rsi, -64",
         "lea rcx, [rcx + r8 - 64]",
         // 64B-aligned `rsi`, `rcx >= 1`, `r9 = dst - src` (also entered from cold `80:`).
+        // Align `rsi` from 64/128/192 mod 256 to 256B with up to 3x 64B fused scan+copy.
         "28:",
         "cmp rcx, 256",
         "jb 35f",
-        // Align `rsi` from 64/128/192 mod 256 to 256B with up to 3x 64B fused scan+copy.
-        "29:",
         "test sil, sil",
         "je 32f",
         "vmovdqa64 zmm17, zmmword ptr [rsi]",
@@ -81,9 +80,7 @@ pub unsafe extern "C" fn memccpy(
         "vmovdqu64 zmmword ptr [rsi + r9], zmm17",
         "add rsi, 64",
         "sub rcx, 64",
-        "cmp rcx, 256",
-        "jb 35f",
-        "jmp 29b",
+        "jmp 28b",
         // Tier 3: 256B-aligned-source 256B/iter fused scan+copy loop (`256 | 4096`).
         ".p2align 5",
         "32:",
@@ -132,14 +129,6 @@ pub unsafe extern "C" fn memccpy(
         "31:",
         "xor eax, eax",
         "ret",
-        // Tier 1 hit with `rcx > 64`: masked store `0..=pos` and return `rdi + pos + 1`.
-        "21:",
-        "blsmsk r10, r8",
-        "tzcnt r8, r8",
-        "kmovq k1, r10",
-        "vmovdqu8 zmmword ptr [rdi]{{k1}}, zmm17",
-        "lea rax, [rdi + r8 + 1]",
-        "ret",
         // Resolve match inside 256B fused block (`k1..k4` already computed).
         ".p2align 4",
         "33:",
@@ -168,6 +157,7 @@ pub unsafe extern "C" fn memccpy(
         "vmovdqa64 zmm17, zmm18",
         "40:",
         "lea rdi, [rsi + r9]",
+        "21:",
         "blsmsk r10, r8",
         "tzcnt r8, r8",
         "kmovq k1, r10",
@@ -180,10 +170,9 @@ pub unsafe extern "C" fn memccpy(
         "mov al, byte ptr [rsi]",
         "mov byte ptr [rdi], al",
         "inc rdi",
-        "dec rcx",
         "cmp al, dl",
         "je 82f",
-        "test rcx, rcx",
+        "dec rcx",
         "je 31b",
         "inc rsi",
         "test esi, 63",

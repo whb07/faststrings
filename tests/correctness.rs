@@ -2904,4 +2904,79 @@ fn test_extra_guard_page_edge_cases_no_sigsegv() {
             }
         }
     }
+
+    // 5. `strstr` flush-right candidate-match-before-NUL against `PROT_NONE`:
+    //    `hay = "...aba\0"` right at page end with needles whose `needle[0]` and `needle[off]`
+    //    both match `"aba"`, exercising scalar fallback (`27:`/`425:`) without crossing `PROT_NONE`.
+    for &prefix in &[0usize, 1, 15, 60, 61, 64, 192, 256] {
+        unsafe {
+            let total = prefix + 3; // prefix + "aba" + NUL
+            let h_r = s_end.sub(total + 1);
+            faststrings::memset(h_r, i32::from(b'x'), prefix);
+            faststrings::memcpy(h_r.add(prefix), c"aba".to_bytes_with_nul().as_ptr(), 4);
+            for &needle in &[
+                b"abada\0".as_slice(),
+                b"abac\0".as_slice(),
+                b"abacdefghijklmnop\0".as_slice(),
+                b"aba\0".as_slice(),
+            ] {
+                let n_r = d_end.sub(needle.len());
+                faststrings::memcpy(n_r, needle.as_ptr(), needle.len());
+                let got = faststrings::strstr(h_r, n_r);
+                let want = if needle == b"aba\0" {
+                    h_r.add(prefix)
+                } else {
+                    core::ptr::null()
+                };
+                assert_eq!(
+                    got,
+                    want,
+                    "strstr flush-right candidate prefix={prefix} nlen={}",
+                    needle.len() - 1
+                );
+            }
+        }
+    }
+
+    // 6. `memmem` `span <= 64 && nlen > 64` flush-right & flush-left against `PROT_NONE`:
+    //    covers both exact hit and full 64-candidate false-positive exhaustion (`25: -> 45: -> 31:`).
+    for &nlen in &[65usize, 96, 128, 129] {
+        for &span in &[1usize, 2, 16, 63, 64] {
+            let hlen = nlen + span - 1;
+            unsafe {
+                let h_r = s_end.sub(hlen);
+                let n_r = d_end.sub(nlen);
+                // All `'a'` haystack vs needle `"aaZaaa..."` (`ndl[0] == ndl[1] == ndl[nlen/2] == ndl[nlen-1] == 'a'`,
+                // mismatching byte at offset 2 forces ALL `span` (up to 64) candidates through `25: -> 45: -> 31:`!).
+                faststrings::memset(h_r, i32::from(b'a'), hlen);
+                faststrings::memset(n_r, i32::from(b'a'), nlen);
+                *n_r.add(2) = b'Z';
+                assert!(
+                    faststrings::memmem(h_r, hlen, n_r, nlen).is_null(),
+                    "memmem flush-right fp-exhaustion nlen={nlen} span={span}"
+                );
+                faststrings::memcpy(s_left, h_r, hlen);
+                assert!(
+                    faststrings::memmem(s_left, hlen, n_r, nlen).is_null(),
+                    "memmem flush-left fp-exhaustion nlen={nlen} span={span}"
+                );
+
+                // Exact hit at last valid start offset `span - 1` (flush against `PROT_NONE`).
+                *h_r.add(span - 1 + 2) = b'Z';
+                assert_eq!(
+                    faststrings::memmem(h_r, hlen, n_r, nlen),
+                    h_r.add(span - 1),
+                    "memmem flush-right hit-last nlen={nlen} span={span}"
+                );
+                // Exact hit at offset 0.
+                *h_r.add(span - 1 + 2) = b'a';
+                *h_r.add(2) = b'Z';
+                assert_eq!(
+                    faststrings::memmem(h_r, hlen, n_r, nlen),
+                    h_r,
+                    "memmem flush-right hit-first nlen={nlen} span={span}"
+                );
+            }
+        }
+    }
 }

@@ -17,7 +17,7 @@ Following the strict acceptance bar — **keep an AVX-512 kernel if and only if 
 
 - Compile-time `x86-64-v4` eliminated **84 losses** vs glibc (`114L -> 30L`, where 16 of the remaining 30 losses belong to the two deliberately pruned AVX2 functions `memrchr` and `strchrnul`) and lifted overall fleet speedup from **1.29x → 1.49x** and fixed-sweep speedup from **1.34x → 1.63x**.
 - Even **generic** `x86_64` builds (zero `-C target-cpu` flags, what downstream crates receive by default) jump from **1.22x / 1.24x** to **1.41x / 1.51x** — decisively outperforming compile-time `x86-64-v3` AVX2.
-- All **21 kept AVX-512 kernels** operate exclusively in `xmm16..zmm31` and opmask registers `k0..k7` (never dirtying `ymm0..15`/`zmm0..15`, requiring **zero `vzeroupper` instructions**), start with Intel CET `endbr64` at offset `+0`, never access the red zone, never clobber callee-saved registers, never use `rep movsb`/`rep stosb`, and reference zero C library symbols.
+- All **21 kept AVX-512 kernels** avoid `ymm0..15`/`zmm0..15` entirely (operating in `xmm16..zmm31` and opmask registers `k0..k7`, with only 128-bit `xmm1` used by `vpcmpistri` in `strspn`/`strcspn`/`strpbrk`, which leaves upper bits zero and requires **zero `vzeroupper` instructions**), start with Intel CET `endbr64` at offset `+0`, never access the red zone, never clobber callee-saved registers, never use `rep movsb`/`rep stosb`, and reference zero C library symbols.
 
 ---
 
@@ -39,12 +39,12 @@ Following the strict acceptance bar — **keep an AVX-512 kernel if and only if 
 
 In `src/arch/x86_64/mod.rs`, compilation and runtime dispatch support four cleanly separated modes:
 
-1. **Compile-time `x86-64-v4`** (`avx512f + avx512bw + avx512vl + avx512dq + bmi1 + bmi2 + avx2 + sse4.2`, without `faststrings_force_sse2`): exports `avx512::*` directly (with `memrchr` and `strchrnul` re-exported directly from `avx2::*`) — **zero runtime dispatch overhead**.
-2. **Compile-time `x86-64-v3`** (`avx2 + sse4.2` without all AVX-512 features, without `faststrings_force_sse2`): exports `avx2::*` directly — zero overhead and clean A/B baseline.
+1. **Compile-time `x86-64-v4`** (native `target_feature` gate via `cfg_x86_tier!` when `avx512f + avx512bw + avx512vl + avx512dq + bmi1 + bmi2 + avx2 + sse4.2` are enabled, without `faststrings_force_sse2`): exports `avx512::*` directly (with `memrchr` and `strchrnul` re-exported directly from `avx2::*`) — **zero runtime dispatch overhead**.
+2. **Compile-time `x86-64-v3`** (native `avx2 + sse4.2` without all AVX-512 features, without `faststrings_force_sse2`): exports `avx2::*` directly — zero overhead and clean A/B baseline.
 3. **Forced SSE2** (`--cfg faststrings_force_sse2`): exports `sse2::*` directly for CI/fallback verification.
 4. **Generic `x86_64` (default):** probes CPUID + `XGETBV` (`XCR0 & 0xE6 == 0xE6` for ZMM/opmask OS state, `CPUID(7,0).EBX` for `BMI1 | AVX2 | BMI2 | AVX512F | AVX512DQ | AVX512BW | AVX512VL`) once and caches `CPU_TIER: AtomicI8` (`2` = AVX-512 v4, `1` = AVX2+SSE4.2, `-1` = SSE2).
-   - **21 AVX-512 functions** use `dispatch_stub_avx512!`: `endbr64; cmp byte ptr [rip + CPU_TIER], 1; jg avx512_fn` (3-instruction, 17-byte zero-frame hot path on AVX-512 CPUs; `je avx2_fn` on AVX2-only CPUs).
-   - **2 pruned functions (`memrchr`, `strchrnul`)** use `dispatch_stub_avx2!`: `endbr64; cmp byte ptr [rip + CPU_TIER], 0; jg avx2_fn` (matches both tier 1 and tier 2 with zero extra branch overhead).
+   - **21 AVX-512 functions** use `dispatch_stub!(@tier3)`: `endbr64; cmp byte ptr [rip + CPU_TIER], 1; jg avx512_fn; je avx2_fn; jae sse2_fn` (3-instruction, 17-byte zero-frame hot path on AVX-512 CPUs; single memory compare across all 4 states, fitting the entire stub inside a single 64-byte cache line).
+   - **2 pruned functions (`memrchr`, `strchrnul`)** use `dispatch_stub!(@tier2)`: `endbr64; cmp byte ptr [rip + CPU_TIER], 0; jg avx2_fn; jl sse2_fn` (matches both tier 1 and tier 2 with zero extra branch overhead).
 
 ---
 
@@ -63,7 +63,7 @@ Tuning on real Sapphire Rapids silicon surfaced six high-impact findings that di
    - Balancing P0/P5 unlocked +30–60% 4 KiB throughput gains:
      - `strlen` / `strnlen`: folded `2x vpminub` + `2x vpcmpeqb` + `kortestq k1, k2` (20.5 ns @ 4 KiB vs 30.8 ns AVX2).
      - `strchr`: zero-`korq` 256B/iter loop using `vpcmpneqb k1`, `vpcmpneqb k4{k1}`, `2x vpxorq`, `5x vpminub`, `vptestmb k0{k4}`, `kortestq` + zero-rescan 256B alignment (24W/1T/0L, 38.9 ns @ 4 KiB vs 54.1 ns AVX2).
-     - `strcmp` / `strncmp`: zero-`kandq` chained `vpcmpeqb k2{k1}/k3{k2}/k4{k3}` + `3x vpminub` + `vptestmb k0{k4}` + `kortestq` (38.5 / 37.3 ns @ 4 KiB vs 68.9 / 69.2 ns AVX2 — **1.80x–1.85x faster**).
+     - `strcmp` / `strncmp`: zero-`kandq` chained `vpcmpeqb k2{k1}/k3{k2}/k4{k3}` + `3x vpminub` + `vptestmb k0{k4}` + `kortestq` (38.5 / 37.3 ns @ 4 KiB vs 68.9 / 69.2 ns AVX2 — **1.79x–1.85x faster**).
      - `strrchr`: replacing `4x kmovq` (P0 saturation, 62.5 ns @ 4 KiB) with 0-cycle renamer `vmovdqa64 zmm24..27` in State 2 dropped 4 KiB path scan to **36.97 ns** (**2.35x vs glibc**, 1.55x vs AVX2).
 4. **Fault-Suppressed Masked Loads/Compares & Cache-Line Splits (`memcmp`):**
    - Both `vmovdqu8 reg{k}{z}, [mem]` and `vpcmpnequb k{k1}, reg, [mem]` suppress page faults on masked-off lanes (including `k = 0` on null/dangling pointers and flush against `PROT_NONE` guard pages).
@@ -72,13 +72,13 @@ Tuning on real Sapphire Rapids silicon surfaced six high-impact findings that di
 5. **Cold Needle Page-Edge Vectorization (`strstr`):**
    - Stack-allocated short needles occasionally land at `(needle & 0xfff) > 0xfc0`; a scalar needle-length loop caused 8–12 ns regressions. Replacing it with a 64B aligned-down + masked `vmovdqu8 zmm24{k7}{z}` load turned `strstr` from **18W/5T/11L** (AVX2) into **33W/1T/0L** (+42.5% fleet hit vs AVX2, 1.73x fixed vs glibc).
 6. **`strspn`/`strcspn`/`strpbrk` `vpcmpistri` → ZMM LUT Crossover:**
-   - Upgrading from `vpcmpistri` to the 32B stack nibble-LUT at 128B caused a regression at 256B (`29.2 ns` vs `17.5 ns`) due to scalar LUT-build + partial-store-to-128B-load STLF stall (~16 ns) plus an 80B backtrack from `-128` alignment. Raising the upgrade threshold to 256B, aligning to `-64` (zero backtrack), using BMI2 `shlx` in LUT construction, and `kortestq` in the 2..4-byte ZMM loops eliminated the 256B dip completely (`strcspn` and `strpbrk` both **27W/0T/0L**; `strspn` **+55.3% fleet small-set**, **6.11x @ 4 KiB**).
+   - Upgrading from `vpcmpistri` to the 32B stack nibble-LUT at 128B caused a regression at 256B (`29.2 ns` vs `17.5 ns`) due to scalar LUT-build + partial-store-to-128-bit-load STLF stall (~16 ns) plus an 80B backtrack from `-128` alignment. Raising the upgrade threshold to 256B, aligning to `-64` (at most 48B backtrack; 16B on 64B-aligned inputs), using BMI2 `shlx` in LUT construction, and `kortestq` in the 2..4-byte ZMM loops eliminated the 256B dip completely (`strcspn` and `strpbrk` both **27W/0T/0L**; `strspn` **+55.3% fleet small-set**, **6.11x @ 4 KiB**).
 
 ---
 
 ## 5. Complete Per-Function Results (Kept vs. Pruned)
 
-Fleet metrics are 3-run medians (`--fleet`); fixed metrics and W/T/L counts are from the full 577-case sweep (`0..=4096B`) on idle core 2.
+Fleet metrics are 3-run medians (`--fleet`); fixed metrics and W/T/L counts are from the full 577-case sweep (`0..=4096B`) on idle core 2. `v4 / v3` columns report direct `ns(v3) / ns(v4)` geometric means (note: on `<= 24B` micro-cases, binary layout differences between the `v4` and `v3` benchmark harnesses can shift both `faststrings` and `libc` by ±1 cycle, so `strlen` and pruned `strchrnul` also note their libc-normalized ratio).
 
 | Function | Decision | `v4` W/T/L | `v3` W/T/L | `v4` Fleet vs libc | `v3` Fleet vs libc | `v4 / v3` Fleet | `v4` Fixed vs libc | `v3` Fixed vs libc | `v4 / v3` Fixed | Generic Fleet vs libc | `v4` 4 KiB (ns) | `v3` 4 KiB (ns) | glibc 4 KiB (ns) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -90,10 +90,10 @@ Fleet metrics are 3-run medians (`--fleet`); fixed metrics and W/T/L counts are 
 | `memrchr` | **PRUNED** | 9/6/10 | 10/4/11 | 1.06x | 1.04x | 1.01x *(AVX2)* | 1.03x | 1.05x | 0.99x *(AVX2)* | 1.02x | 40.38 | 40.09 | 34.89 |
 | `memccpy` | **KEPT** | 25/0/0 | 25/0/0 | 2.37x | 1.87x | **1.31x** | 2.18x | 1.73x | **1.26x** | 2.18x | **26.07** | 50.04 | 73.55 |
 | `memmem` | **KEPT** | 33/0/0 | 33/0/0 | 7.28x | 4.15x | **1.81x** | 9.46x | 6.45x | **1.47x** | 6.91x | **52.91** | 97.53 | 3231.52 |
-| `strlen` | **KEPT** | 24/0/0 | 20/1/3 | 1.02x | 1.06x | 0.95x | 1.47x | 1.25x | **1.00x–1.19x** | 1.02x | **20.52** | 30.82 | 28.17 |
+| `strlen` | **KEPT** | 24/0/0 | 20/1/3 | 1.02x | 1.06x | 0.95x | 1.47x | 1.25x | **1.00x** *(1.18x norm)* | 1.02x | **20.52** | 30.82 | 28.17 |
 | `strnlen` | **KEPT** | 24/1/0 | 13/9/3 | 1.32x | 1.04x | **1.08x** | 1.33x | 1.08x | **1.34x** | 1.12x | **20.97** | 33.08 | 30.94 |
 | `strchr` | **KEPT** | 24/1/0 | 18/2/5 | 1.10x | 1.09x | **1.01x** | 1.41x | 1.21x | **1.17x** | 1.16x | **38.91** | 54.13 | 47.43 |
-| `strchrnul` | **PRUNED** | 15/4/6 | 17/2/6 | 1.00x | 1.01x | 0.98x *(AVX2)* | 1.08x | 1.13x | 1.11x *(AVX2)* | 1.09x | 53.56 | 53.83 | 47.19 |
+| `strchrnul` | **PRUNED** | 15/4/6 | 17/2/6 | 1.00x | 1.01x | 0.98x *(AVX2)* | 1.08x | 1.13x | 1.11x *(AVX2; 0.95x norm)* | 1.09x | 53.56 | 53.83 | 47.19 |
 | `strrchr` | **KEPT** | 23/0/2 | 19/1/5 | 1.30x | 1.16x | **1.12x** | 1.27x | 1.17x | **1.07x** | 1.26x | **36.97** | 57.20 | 86.92 |
 | `strstr` | **KEPT** | 33/1/0 | 18/5/11 | 1.63x | 1.29x | **1.24x** | 1.73x | 1.19x | **1.36x** | 1.53x | **77.19** | 114.79 | 79.95 |
 | `strspn` | **KEPT** | 20/3/3 | 18/5/3 | 2.01x | 1.51x | **1.32x** | 1.77x | 1.37x | **1.28x** | 1.85x | **45.08** | 88.99 | 275.59 |
@@ -116,7 +116,7 @@ Both functions were prototyped and tuned across multiple designs (pure EVEX 64B,
 - **`memrchr`**:
   - Pure EVEX 64B regressed every `1..=64B` fixed size (`2.34–2.67 ns` vs AVX2 `2.00 ns`, -14% to -25%) and regressed `FLEET hit ('/')` (`2.13–2.16 ns` vs `2.07 ns`; `2.84 ns` vs `2.62 ns` in generic, turning generic hit into a -23.5% loss vs glibc). EVEX `vpcmpeqb k + kmovq` (6 cycles) is 2 cycles slower than AVX2 `vpcmpeqb + vpmovmskb` (4 cycles), and hybrid VEX+EVEX dropped `FLEET hit` to `2.48 ns` (`0.88x` loss). Overall `v4/v3` geomean was `1.01x` fleet / `0.99x` fixed.
 
-Routing both directly to `avx2::{memrchr, strchrnul}` via `dispatch_stub_avx2!` preserves peak fleet/short latency with zero code bloat or dispatch overhead.
+Routing both directly to `avx2::{memrchr, strchrnul}` via `dispatch_stub!(@tier2)` preserves peak fleet/short latency with zero code bloat or dispatch overhead.
 
 ---
 
@@ -154,17 +154,17 @@ All checks passed with zero failures and zero warnings:
 
 | Check | Scope / Command | Result |
 |---|---|---|
-| `x86_64` debug tests | `cargo test` (triple-backend unit sweep + 23 correctness/guard-page tests) | **PASS** (4/4 + 23/23) |
-| `x86_64` generic release | `cargo test --release` (runtime dispatch → AVX-512/AVX2) | **PASS** (4/4 + 23/23) |
+| `x86_64` debug tests | `cargo test` (triple-backend + dispatch-stub unit sweep + 23 correctness/guard-page tests) | **PASS** (5/5 + 23/23) |
+| `x86_64` generic release | `cargo test --release` (runtime dispatch → AVX-512/AVX2 + tier transition tests) | **PASS** (5/5 + 23/23) |
 | `x86_64` compile-time `v4` | `RUSTFLAGS="-C target-cpu=x86-64-v4" cargo test --release` | **PASS** (3/3 + 23/23) |
 | `x86_64` compile-time `v3` | `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release` | **PASS** (2/2 + 23/23) |
 | `x86_64` forced SSE2 | `RUSTFLAGS="--cfg faststrings_force_sse2" cargo test --release` | **PASS** (2/2 + 23/23) |
-| `x86_64` features | `cargo test --release --features c-abi` & `--all-features` | **PASS** (4/4 + 23/23 each) |
+| `x86_64` features | `cargo test --release --features c-abi` & `--all-features` | **PASS** (5/5 + 23/23 each) |
 | Clippy pedantic (`-D warnings`) | All 6 modes (`generic`, `--all-features`, `--lib --no-default-features`, `v4`, `v3`, `sse2`) | **PASS** (0 warnings) |
 | Rustdoc (`-D warnings`) | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | **PASS** (0 warnings) |
 | Formatting | `cargo fmt --all -- --check` | **PASS** |
-| Zero libc symbols | `scripts/check_no_libc.sh` (`generic`, `x86-64-v3`, `x86-64-v4`) | **PASS** (0 foreign symbols) |
-| `objdump` CET + Hygiene Audit | All 90 `x86_64` naked fns (23 dispatch + 21 AVX-512 + 23 AVX2 + 23 SSE2) | **PASS**: 90/90 `endbr64` (`f3 0f 1e fa`) at `+0`; 21/21 AVX-512 zero `ymm0..15`/`zmm0..15`, zero red-zone `[rsp-...]`, zero callee-saved clobbers, zero `rep movs`/`rep stos` |
+| Zero libc symbols | `scripts/check_no_libc.sh` (`generic`, `x86-64-v3`, `x86-64-v4`, both `default` and `c-abi`) | **PASS** (0 foreign symbols) |
+| `objdump` CET + Hygiene Audit | All 90 `x86_64` naked fns (23 dispatch + 21 AVX-512 + 23 AVX2 + 23 SSE2) | **PASS**: 90/90 `endbr64` (`f3 0f 1e fa`) at `+0`; 23/23 dispatch stubs `<= 64B`; 21/21 AVX-512 zero `ymm0..15`/`zmm0..15`, zero red-zone `[rsp-...]`, zero callee-saved clobbers, zero `rep movs`/`rep stos` |
 | `aarch64` macOS sanity | `cargo test --release`, `--features mte-safe`, `cargo clippy --all-targets -- -D warnings` | **PASS** |
 | AddressSanitizer | `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --target aarch64-apple-darwin` | **PASS** (1/1 + 23/23) |
 | Miri | `cargo +nightly miri test` | **PASS** (1/1 + 19/19) |

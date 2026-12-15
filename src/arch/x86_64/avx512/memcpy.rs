@@ -1,6 +1,6 @@
 //! `x86_64` AVX-512 `memcpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm23` only (zero `vzeroupper` needed, never `rep movsb`):
+//! Uses `#[unsafe(naked)]` with `zmm16..zmm23` and `k1` only (zero `vzeroupper` needed, never `rep movsb`):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `0..=64B` (~82% of fleet): branchless `bzhi` + masked `vmovdqu8 zmm16{k1}{z}` (0 internal
 //!   branches, fault-suppressed on masked-off bytes, C23 zero-length safe).
@@ -84,9 +84,8 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "add rdi, 64",
         "and rdi, -64",
         "add rsi, rdi",
-        "mov rcx, r8",
+        "lea rcx, [r8 - 256]",
         "sub rcx, rdi",
-        "sub rcx, 256",
         ".p2align 5",
         "51:",
         "vmovdqu64 zmm16, zmmword ptr [rsi]",

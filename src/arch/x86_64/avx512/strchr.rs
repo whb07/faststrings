@@ -42,7 +42,6 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "10:",
         "lea rcx, [rdi + 64]",
         "and rcx, -64",
-        "11:",
         "test cl, cl",
         "je 20f",
         "vmovdqa64 zmm17, zmmword ptr [rcx]",
@@ -140,7 +139,8 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "shrx rax, rax, rcx",
         "test rax, rax",
         "jne 17b",
+        // Since `(s & 0xfff) > 0xfc0`, `r8 & 0xfff == 0xfc0` so `r8 + 64` is 4 KiB-aligned (`256 | 4096`).
         "lea rcx, [r8 + 64]",
-        "jmp 11b",
+        "jmp 20b",
     )
 }

@@ -14,81 +14,111 @@
 //!   `-1` = SSE2), and dispatch via a 3-instruction `#[unsafe(naked)]` tail-jump stub with zero
 //!   stack frame on the hot path and 32-byte section alignment.
 
-#[cfg(not(faststrings_force_sse2))]
-#[cfg_attr(
-    all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vl",
-        target_feature = "avx512dq",
-        target_feature = "bmi1",
-        target_feature = "bmi2",
-        target_feature = "avx2",
-        target_feature = "sse4.2",
-        not(test),
-    ),
-    allow(dead_code, unused_imports)
-)]
-mod avx2;
+// Centralize native `target_feature` tier predicates so compile-time gating tracks `rustc`'s
+// actual enabled features (including `cargo rustc -- -C target-feature=...` and non-Cargo builds).
+macro_rules! cfg_x86_tier {
+    (mod_avx2 => $($item:item)*) => {
+        $(
+            #[cfg(not(faststrings_force_sse2))]
+            #[cfg_attr(
+                all(
+                    not(test),
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512dq",
+                    target_feature = "bmi1",
+                    target_feature = "bmi2",
+                    target_feature = "avx2",
+                    target_feature = "sse4.2",
+                ),
+                allow(dead_code, unused_imports)
+            )]
+            $item
+        )*
+    };
+    (avx512 => $($item:item)*) => {
+        $(
+            #[cfg(all(
+                not(faststrings_force_sse2),
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512dq",
+                target_feature = "bmi1",
+                target_feature = "bmi2",
+                target_feature = "avx2",
+                target_feature = "sse4.2",
+            ))]
+            $item
+        )*
+    };
+    (avx2_only => $($item:item)*) => {
+        $(
+            #[cfg(all(
+                not(faststrings_force_sse2),
+                target_feature = "avx2",
+                target_feature = "sse4.2",
+                not(all(
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512dq",
+                    target_feature = "bmi1",
+                    target_feature = "bmi2",
+                )),
+            ))]
+            $item
+        )*
+    };
+    (generic => $($item:item)*) => {
+        $(
+            #[cfg(all(
+                not(faststrings_force_sse2),
+                not(all(target_feature = "avx2", target_feature = "sse4.2")),
+            ))]
+            $item
+        )*
+    };
+    (has_avx512 => $($item:item)*) => {
+        $(
+            #[cfg(all(
+                not(faststrings_force_sse2),
+                any(
+                    not(all(target_feature = "avx2", target_feature = "sse4.2")),
+                    all(
+                        target_feature = "avx512f",
+                        target_feature = "avx512bw",
+                        target_feature = "avx512vl",
+                        target_feature = "avx512dq",
+                        target_feature = "bmi1",
+                        target_feature = "bmi2",
+                    ),
+                ),
+            ))]
+            $item
+        )*
+    };
+    (has_sse2 => $($item:item)*) => {
+        $(
+            #[cfg(any(
+                faststrings_force_sse2,
+                not(all(target_feature = "avx2", target_feature = "sse4.2")),
+            ))]
+            $item
+        )*
+    };
+}
 
-#[cfg(all(
-    not(faststrings_force_sse2),
-    any(
-        not(all(target_feature = "avx2", target_feature = "sse4.2")),
-        all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            target_feature = "bmi1",
-            target_feature = "bmi2",
-        ),
-    )
-))]
-mod avx512;
+cfg_x86_tier! { mod_avx2 => mod avx2; }
+cfg_x86_tier! { has_avx512 => mod avx512; }
+cfg_x86_tier! { has_sse2 => mod sse2; }
 
-#[cfg(any(
-    not(all(target_feature = "avx2", target_feature = "sse4.2")),
-    faststrings_force_sse2
-))]
-mod sse2;
-
-#[cfg(all(
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vl",
-    target_feature = "avx512dq",
-    target_feature = "bmi1",
-    target_feature = "bmi2",
-    target_feature = "avx2",
-    target_feature = "sse4.2",
-    not(faststrings_force_sse2)
-))]
-use avx512 as backend;
-
-#[cfg(all(
-    target_feature = "avx2",
-    target_feature = "sse4.2",
-    not(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vl",
-        target_feature = "avx512dq",
-        target_feature = "bmi1",
-        target_feature = "bmi2",
-    )),
-    not(faststrings_force_sse2)
-))]
-use avx2 as backend;
-
+cfg_x86_tier! { avx512 => use avx512 as backend; }
+cfg_x86_tier! { avx2_only => use avx2 as backend; }
 #[cfg(faststrings_force_sse2)]
 use sse2 as backend;
-
-#[cfg(all(
-    not(all(target_feature = "avx2", target_feature = "sse4.2")),
-    not(faststrings_force_sse2)
-))]
-use dispatch as backend;
+cfg_x86_tier! { generic => use dispatch as backend; }
 
 pub use backend::{
     memccpy, memchr, memcmp, memcpy, memmem, memmove, memrchr, memset, stpcpy, stpncpy, strchr,
@@ -96,10 +126,8 @@ pub use backend::{
     strspn, strstr,
 };
 
-#[cfg(all(
-    not(all(target_feature = "avx2", target_feature = "sse4.2")),
-    not(faststrings_force_sse2)
-))]
+cfg_x86_tier! {
+generic =>
 mod dispatch {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     use core::arch::{asm, naked_asm};
@@ -114,7 +142,7 @@ mod dispatch {
     #[cold]
     #[inline(never)]
     #[allow(unused_unsafe)]
-    pub(super) extern "C" fn detect_cpu_tier() -> i8 {
+    pub(super) fn probe_cpu_tier() -> i8 {
         // ECX bit 20 = SSE4.2 (`vpcmpistri`), bit 27 = OSXSAVE, bit 28 = AVX.
         const SSE42_OSXSAVE_AVX: u32 = (1 << 20) | (1 << 27) | (1 << 28);
         const XCR0_SSE_AVX: u32 = 0x6;
@@ -125,56 +153,93 @@ mod dispatch {
         const AVX512_V4_EBX: u32 =
             (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31);
 
-        let tier: i8 = 'probe: {
-            // SAFETY: CPUID is architecturally guaranteed on all x86_64 CPUs.
-            if unsafe { __cpuid(0) }.eax < 7 {
-                break 'probe -1;
-            }
-            if (unsafe { __cpuid(1) }.ecx & SSE42_OSXSAVE_AVX) != SSE42_OSXSAVE_AVX {
-                break 'probe -1;
-            }
-            // XGETBV(0): verify OS saves XMM/YMM (and optionally opmask/ZMM) state.
-            let xcr0_lo: u32;
-            // SAFETY: OSXSAVE is set in CPUID.1:ECX[27], so XGETBV(0) is valid.
-            unsafe {
-                asm!(
-                    "xgetbv",
-                    in("ecx") 0u32,
-                    lateout("eax") xcr0_lo,
-                    lateout("edx") _,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
-            if (xcr0_lo & XCR0_SSE_AVX) != XCR0_SSE_AVX {
-                break 'probe -1;
-            }
-            let ebx7 = unsafe { __cpuid_count(7, 0) }.ebx;
-            if (ebx7 & AVX2_BIT) == 0 {
-                break 'probe -1;
-            }
-            if (xcr0_lo & XCR0_AVX512) == XCR0_AVX512 && (ebx7 & AVX512_V4_EBX) == AVX512_V4_EBX {
-                2
-            } else {
-                1
-            }
-        };
+        // SAFETY: CPUID is architecturally guaranteed on all x86_64 CPUs.
+        if unsafe { __cpuid(0) }.eax < 7 {
+            return -1;
+        }
+        if (unsafe { __cpuid(1) }.ecx & SSE42_OSXSAVE_AVX) != SSE42_OSXSAVE_AVX {
+            return -1;
+        }
+        // XGETBV(0): verify OS saves XMM/YMM (and optionally opmask/ZMM) state.
+        let xcr0_lo: u32;
+        // SAFETY: OSXSAVE is set in CPUID.1:ECX[27], so XGETBV(0) is valid.
+        unsafe {
+            asm!(
+                "xgetbv",
+                in("ecx") 0u32,
+                lateout("eax") xcr0_lo,
+                lateout("edx") _,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if (xcr0_lo & XCR0_SSE_AVX) != XCR0_SSE_AVX {
+            return -1;
+        }
+        let ebx7 = unsafe { __cpuid_count(7, 0) }.ebx;
+        if (ebx7 & AVX2_BIT) == 0 {
+            return -1;
+        }
+        if (xcr0_lo & XCR0_AVX512) == XCR0_AVX512 && (ebx7 & AVX512_V4_EBX) == AVX512_V4_EBX {
+            2
+        } else {
+            1
+        }
+    }
 
+    #[cold]
+    #[inline(never)]
+    extern "C" fn detect_cpu_tier() -> i8 {
+        let tier = probe_cpu_tier();
         CPU_TIER.store(tier, Ordering::Relaxed);
         tier
     }
 
-    // 2-tier (AVX2 / SSE2) dispatch stub for functions without an AVX-512 kernel.
-    // Matches both tier 1 (AVX2) and tier 2 (AVX-512) with `jg {avx2_fn}` — zero overhead!
-    macro_rules! dispatch_stub_avx2 {
-        ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
+    #[cfg(test)]
+    pub(super) fn set_cpu_tier(tier: i8) {
+        CPU_TIER.store(tier, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_cpu_tier() -> i8 {
+        CPU_TIER.load(Ordering::Relaxed)
+    }
+
+    // Zero-frame runtime dispatch stubs (all <= 64B, fitting in one cache line).
+    // - `@tier2` (AVX2 / SSE2): `cmp state, 0; jg avx2; jl sse2` (matches both tier 1 & tier 2).
+    // - `@tier3` (AVX-512 / AVX2 / SSE2): `cmp state, 1; jg avx512; je avx2; jae sse2`:
+    //   a single byte compare separates all four states (`2` -> `jg`, `1` -> `je`, `-1`/`0xff` ->
+    //   `jae` since unsigned `255 >= 1`, `0` -> falls through with `CF=1` to one-time `detect`).
+    macro_rules! dispatch_stub {
+        (@tier2 $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
+            dispatch_stub!(@emit
+                $(#[$meta])* $name($($arg: $ty),+) -> $ret;
+                cmp_imm = "0",
+                branches = "jg {avx2_fn}\njl {sse2_fn}",
+                extra_syms = []
+            );
+        };
+        (@tier3 $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
+            dispatch_stub!(@emit
+                $(#[$meta])* $name($($arg: $ty),+) -> $ret;
+                cmp_imm = "1",
+                branches = "jg {avx512_fn}\nje {avx2_fn}\njae {sse2_fn}",
+                extra_syms = [avx512_fn = sym avx512::$name,]
+            );
+        };
+        (@emit
+            $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty;
+            cmp_imm = $imm:literal,
+            branches = $branches:literal,
+            extra_syms = [$($extra:tt)*]
+        ) => {
             $(#[$meta])*
             #[unsafe(naked)]
             pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
                 naked_asm!(
                     "endbr64",
-                    "cmp byte ptr [rip + {state}], 0",
-                    "jg {avx2_fn}",
-                    "jl {sse2_fn}",
+                    "0:",
+                    concat!("cmp byte ptr [rip + {state}], ", $imm),
+                    $branches,
                     "push rdi",
                     "push rsi",
                     "push rdx",
@@ -186,11 +251,10 @@ mod dispatch {
                     "pop rdx",
                     "pop rsi",
                     "pop rdi",
-                    "test al, al",
-                    "jg {avx2_fn}",
-                    "jmp {sse2_fn}",
+                    "jmp 0b",
                     ".p2align 5",
                     state = sym CPU_TIER,
+                    $($extra)*
                     avx2_fn = sym avx2::$name,
                     sse2_fn = sym sse2::$name,
                     detect = sym detect_cpu_tier,
@@ -199,69 +263,30 @@ mod dispatch {
         };
     }
 
-    // 3-tier (AVX-512 / AVX2 / SSE2) dispatch stub for functions with an AVX-512 kernel.
-    // On AVX-512 CPUs (`state == 2`), hot path is 3 instructions (`endbr64; cmp; jg`, 17B).
-    macro_rules! dispatch_stub_avx512 {
-        ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
-            $(#[$meta])*
-            #[unsafe(naked)]
-            pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
-                naked_asm!(
-                    "endbr64",
-                    "cmp byte ptr [rip + {state}], 1",
-                    "jg {avx512_fn}",
-                    "je {avx2_fn}",
-                    "cmp byte ptr [rip + {state}], 0",
-                    "jl {sse2_fn}",
-                    "push rdi",
-                    "push rsi",
-                    "push rdx",
-                    "push rcx",
-                    "sub rsp, 8",
-                    "call {detect}",
-                    "add rsp, 8",
-                    "pop rcx",
-                    "pop rdx",
-                    "pop rsi",
-                    "pop rdi",
-                    "cmp al, 1",
-                    "jg {avx512_fn}",
-                    "je {avx2_fn}",
-                    "jmp {sse2_fn}",
-                    ".p2align 5",
-                    state = sym CPU_TIER,
-                    avx512_fn = sym avx512::$name,
-                    avx2_fn = sym avx2::$name,
-                    sse2_fn = sym sse2::$name,
-                    detect = sym detect_cpu_tier,
-                )
-            }
-        };
-    }
-
-    dispatch_stub_avx512!(memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub_avx512!(memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
-    dispatch_stub_avx512!(memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub_avx512!(memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
-    dispatch_stub_avx512!(#[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-    dispatch_stub_avx512!(#[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-    dispatch_stub_avx2!(#[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-    dispatch_stub_avx512!(#[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
-    dispatch_stub_avx512!(#[must_use] strlen(_s: *const u8) -> usize);
-    dispatch_stub_avx512!(#[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
-    dispatch_stub_avx512!(#[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
-    dispatch_stub_avx2!(#[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
-    dispatch_stub_avx512!(#[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
-    dispatch_stub_avx512!(#[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
-    dispatch_stub_avx512!(#[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
-    dispatch_stub_avx512!(#[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-    dispatch_stub_avx512!(strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-    dispatch_stub_avx512!(stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-    dispatch_stub_avx512!(strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub_avx512!(stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-    dispatch_stub_avx512!(#[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
-    dispatch_stub_avx512!(#[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
-    dispatch_stub_avx512!(#[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
+    dispatch_stub!(@tier3 memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(@tier3 memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
+    dispatch_stub!(@tier3 memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(@tier3 memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
+    dispatch_stub!(@tier3 #[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+    dispatch_stub!(@tier3 #[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+    dispatch_stub!(@tier2 #[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+    dispatch_stub!(@tier3 #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
+    dispatch_stub!(@tier3 #[must_use] strlen(_s: *const u8) -> usize);
+    dispatch_stub!(@tier3 #[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
+    dispatch_stub!(@tier3 #[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub!(@tier2 #[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub!(@tier3 #[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
+    dispatch_stub!(@tier3 #[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
+    dispatch_stub!(@tier3 #[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
+    dispatch_stub!(@tier3 #[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+    dispatch_stub!(@tier3 strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+    dispatch_stub!(@tier3 stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+    dispatch_stub!(@tier3 strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(@tier3 stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+    dispatch_stub!(@tier3 #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
+    dispatch_stub!(@tier3 #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
+    dispatch_stub!(@tier3 #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
+}
 }
 
 #[cfg(test)]
@@ -551,8 +576,8 @@ mod tests {
     fn sweep_search_and_span(b: &Backend) {
         let mut hay = [0u8; BUF];
         let mut ndl = [0u8; 96];
-        for &hlen in &[0usize, 1, 2, 7, 15, 16, 31, 32, 33, 64, 129, 257] {
-            for &al in &[0usize, 1, 15, 31] {
+        for &hlen in &[0usize, 1, 2, 7, 15, 16, 31, 32, 33, 64, 129, 257, 385, 577] {
+            for &al in &[0usize, 1, 15, 31, 63] {
                 for i in 0..hlen {
                     hay[al + i] = b'a' + (i % 13) as u8;
                 }
@@ -601,18 +626,17 @@ mod tests {
                     b"abcdefghijklmnopqrstuvwxyz\x80\xff\0",
                 ];
                 for &set in sets {
-                    let s = unsafe { hay.as_ptr().add(al) };
                     assert_eq!(
-                        unsafe { (b.strspn)(s, set.as_ptr()) },
-                        unsafe { portable::strspn(s, set.as_ptr()) }
+                        unsafe { (b.strspn)(h, set.as_ptr()) },
+                        unsafe { portable::strspn(h, set.as_ptr()) }
                     );
                     assert_eq!(
-                        unsafe { (b.strcspn)(s, set.as_ptr()) },
-                        unsafe { portable::strcspn(s, set.as_ptr()) }
+                        unsafe { (b.strcspn)(h, set.as_ptr()) },
+                        unsafe { portable::strcspn(h, set.as_ptr()) }
                     );
                     assert_eq!(
-                        unsafe { (b.strpbrk)(s, set.as_ptr()) },
-                        unsafe { portable::strpbrk(s, set.as_ptr()) }
+                        unsafe { (b.strpbrk)(h, set.as_ptr()) },
+                        unsafe { portable::strpbrk(h, set.as_ptr()) }
                     );
                 }
             }
@@ -632,54 +656,307 @@ mod tests {
         sweep_search_and_span(b);
     }
 
-    #[cfg(all(
-        not(faststrings_force_sse2),
-        any(
-            not(all(target_feature = "avx2", target_feature = "sse4.2")),
-            all(
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vl",
-                target_feature = "avx512dq",
-                target_feature = "bmi1",
-                target_feature = "bmi2",
-            ),
-        )
-    ))]
-    #[test]
-    fn avx512_backend_matches_portable() {
-        #[cfg(not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            target_feature = "bmi1",
-            target_feature = "bmi2",
-            target_feature = "avx2",
-            target_feature = "sse4.2",
-        )))]
-        if super::dispatch::detect_cpu_tier() < 2 {
-            return;
+    cfg_x86_tier! {
+        generic =>
+        fn host_tier() -> i8 {
+            super::dispatch::probe_cpu_tier()
         }
-        verify_backend(&backend_table!(avx512));
+    }
+    cfg_x86_tier! {
+        avx2_only =>
+        fn host_tier() -> i8 {
+            1
+        }
+    }
+    cfg_x86_tier! {
+        avx512 =>
+        fn host_tier() -> i8 {
+            2
+        }
+    }
+
+    cfg_x86_tier! {
+        has_avx512 =>
+        #[test]
+        fn avx512_backend_matches_portable() {
+            if host_tier() < 2 {
+                return;
+            }
+            verify_backend(&backend_table!(avx512));
+        }
     }
 
     #[cfg(not(faststrings_force_sse2))]
     #[test]
     fn avx2_backend_matches_portable() {
-        #[cfg(not(all(target_feature = "avx2", target_feature = "sse4.2")))]
-        if super::dispatch::detect_cpu_tier() < 1 {
+        if host_tier() < 1 {
             return;
         }
         verify_backend(&backend_table!(avx2));
     }
 
-    #[cfg(any(
-        not(all(target_feature = "avx2", target_feature = "sse4.2")),
-        faststrings_force_sse2
-    ))]
-    #[test]
-    fn sse2_backend_matches_portable() {
-        verify_backend(&backend_table!(sse2));
+    cfg_x86_tier! {
+        has_sse2 =>
+        #[test]
+        fn sse2_backend_matches_portable() {
+            verify_backend(&backend_table!(sse2));
+        }
+    }
+
+    cfg_x86_tier! {
+        generic =>
+        /// Exercises every `dispatch::*` stub across cold `CPU_TIER == 0` init (including the
+        /// 4-argument `memccpy` and `memmem` stubs where `rcx` must survive `detect_cpu_tier`)
+        /// as well as every reachable steady-state tier (`-1`, `1`, `2`), verifying both exact
+        /// results and that steady-state calls never re-enter `detect_cpu_tier`.
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn dispatch_stubs_all_tiers_and_cold_init() {
+            struct TierGuard(i8);
+            impl Drop for TierGuard {
+                fn drop(&mut self) {
+                    super::dispatch::set_cpu_tier(self.0);
+                }
+            }
+
+            let real_tier = super::dispatch::probe_cpu_tier();
+            assert!(matches!(real_tier, -1 | 1 | 2), "unexpected tier {real_tier}");
+            let _guard = TierGuard(real_tier);
+
+            let check_all_23 = |reset_cold: bool, expected_tier: i8| {
+                let prep = || {
+                    super::dispatch::set_cpu_tier(if reset_cold { 0 } else { expected_tier });
+                };
+                let check_tier = |name: &str| {
+                    assert_eq!(
+                        super::dispatch::get_cpu_tier(),
+                        expected_tier,
+                        "{name} tier mismatch (reset_cold={reset_cold})"
+                    );
+                };
+
+                let src = b"hello_world_0123456789_abcdef_XYZ\0";
+                let mut dst = [0xA5u8; 64];
+                let mut ref_dst = [0xA5u8; 64];
+
+                // 1. memcpy
+                prep();
+                let r = unsafe { super::dispatch::memcpy(dst.as_mut_ptr(), src.as_ptr(), 33) };
+                let e = unsafe { portable::memcpy(ref_dst.as_mut_ptr(), src.as_ptr(), 33) };
+                assert_eq!(r.addr() - dst.as_ptr().addr(), e.addr() - ref_dst.as_ptr().addr());
+                assert_eq!(dst, ref_dst);
+                check_tier("memcpy");
+
+                // 2. memccpy (4-arg: checks `rcx` preservation across cold detect)
+                dst.fill(0xA5);
+                ref_dst.fill(0xA5);
+                prep();
+                let r = unsafe {
+                    super::dispatch::memccpy(dst.as_mut_ptr(), src.as_ptr(), i32::from(b'9'), 33)
+                };
+                let e = unsafe {
+                    portable::memccpy(ref_dst.as_mut_ptr(), src.as_ptr(), i32::from(b'9'), 33)
+                };
+                assert_eq!(r.addr() - dst.as_ptr().addr(), e.addr() - ref_dst.as_ptr().addr());
+                assert_eq!(dst, ref_dst);
+                check_tier("memccpy");
+
+                // 3. memmove (overlapping)
+                dst[..34].copy_from_slice(src);
+                ref_dst[..34].copy_from_slice(src);
+                prep();
+                let _ = unsafe { super::dispatch::memmove(dst.as_mut_ptr().add(5), dst.as_ptr(), 25) };
+                let _ = unsafe { portable::memmove(ref_dst.as_mut_ptr().add(5), ref_dst.as_ptr(), 25) };
+                assert_eq!(dst, ref_dst);
+                check_tier("memmove");
+
+                // 4. memset
+                dst.fill(0xA5);
+                ref_dst.fill(0xA5);
+                prep();
+                let _ = unsafe { super::dispatch::memset(dst.as_mut_ptr(), 0x5C, 37) };
+                let _ = unsafe { portable::memset(ref_dst.as_mut_ptr(), 0x5C, 37) };
+                assert_eq!(dst, ref_dst);
+                check_tier("memset");
+
+                // 5. memcmp
+                let other = b"hello_world_0123456789_abcdeZ_XYZ\0";
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::memcmp(src.as_ptr(), other.as_ptr(), 33) }.signum(),
+                    unsafe { portable::memcmp(src.as_ptr(), other.as_ptr(), 33) }.signum()
+                );
+                check_tier("memcmp");
+
+                // 6. memchr
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::memchr(src.as_ptr(), i32::from(b'f'), 33) },
+                    unsafe { portable::memchr(src.as_ptr(), i32::from(b'f'), 33) }
+                );
+                check_tier("memchr");
+
+                // 7. memrchr (`@tier2` stub)
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::memrchr(src.as_ptr(), i32::from(b'_'), 33) },
+                    unsafe { portable::memrchr(src.as_ptr(), i32::from(b'_'), 33) }
+                );
+                check_tier("memrchr");
+
+                // 8. memmem (4-arg: checks `rcx` preservation across cold detect)
+                let ndl = b"abcdef";
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::memmem(src.as_ptr(), 33, ndl.as_ptr(), ndl.len()) },
+                    unsafe { portable::memmem(src.as_ptr(), 33, ndl.as_ptr(), ndl.len()) }
+                );
+                check_tier("memmem");
+
+                // 9. strlen
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strlen(src.as_ptr()) },
+                    unsafe { portable::strlen(src.as_ptr()) }
+                );
+                check_tier("strlen");
+
+                // 10. strnlen
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strnlen(src.as_ptr(), 20) },
+                    unsafe { portable::strnlen(src.as_ptr(), 20) }
+                );
+                check_tier("strnlen");
+
+                // 11. strchr
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strchr(src.as_ptr(), i32::from(b'X')) },
+                    unsafe { portable::strchr(src.as_ptr(), i32::from(b'X')) }
+                );
+                check_tier("strchr");
+
+                // 12. strchrnul (`@tier2` stub)
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strchrnul(src.as_ptr(), i32::from(b'!')) },
+                    unsafe { portable::strchrnul(src.as_ptr(), i32::from(b'!')) }
+                );
+                check_tier("strchrnul");
+
+                // 13. strrchr
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strrchr(src.as_ptr(), i32::from(b'_')) },
+                    unsafe { portable::strrchr(src.as_ptr(), i32::from(b'_')) }
+                );
+                check_tier("strrchr");
+
+                // 14. strstr
+                let ndl_c = b"abcdef\0";
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strstr(src.as_ptr(), ndl_c.as_ptr()) },
+                    unsafe { portable::strstr(src.as_ptr(), ndl_c.as_ptr()) }
+                );
+                check_tier("strstr");
+
+                // 15. strcmp
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strcmp(src.as_ptr(), other.as_ptr()) }.signum(),
+                    unsafe { portable::strcmp(src.as_ptr(), other.as_ptr()) }.signum()
+                );
+                check_tier("strcmp");
+
+                // 16. strncmp
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strncmp(src.as_ptr(), other.as_ptr(), 30) }.signum(),
+                    unsafe { portable::strncmp(src.as_ptr(), other.as_ptr(), 30) }.signum()
+                );
+                check_tier("strncmp");
+
+                // 17. strcpy
+                dst.fill(0xA5);
+                ref_dst.fill(0xA5);
+                prep();
+                let r = unsafe { super::dispatch::strcpy(dst.as_mut_ptr(), src.as_ptr()) };
+                let e = unsafe { portable::strcpy(ref_dst.as_mut_ptr(), src.as_ptr()) };
+                assert_eq!(r.addr() - dst.as_ptr().addr(), e.addr() - ref_dst.as_ptr().addr());
+                assert_eq!(dst, ref_dst);
+                check_tier("strcpy");
+
+                // 18. stpcpy
+                dst.fill(0xA5);
+                ref_dst.fill(0xA5);
+                prep();
+                let r = unsafe { super::dispatch::stpcpy(dst.as_mut_ptr(), src.as_ptr()) };
+                let e = unsafe { portable::stpcpy(ref_dst.as_mut_ptr(), src.as_ptr()) };
+                assert_eq!(r.addr() - dst.as_ptr().addr(), e.addr() - ref_dst.as_ptr().addr());
+                assert_eq!(dst, ref_dst);
+                check_tier("stpcpy");
+
+                // 19. strncpy
+                dst.fill(0xA5);
+                ref_dst.fill(0xA5);
+                prep();
+                let r = unsafe { super::dispatch::strncpy(dst.as_mut_ptr(), src.as_ptr(), 45) };
+                let e = unsafe { portable::strncpy(ref_dst.as_mut_ptr(), src.as_ptr(), 45) };
+                assert_eq!(r.addr() - dst.as_ptr().addr(), e.addr() - ref_dst.as_ptr().addr());
+                assert_eq!(dst, ref_dst);
+                check_tier("strncpy");
+
+                // 20. stpncpy
+                dst.fill(0xA5);
+                ref_dst.fill(0xA5);
+                prep();
+                let r = unsafe { super::dispatch::stpncpy(dst.as_mut_ptr(), src.as_ptr(), 45) };
+                let e = unsafe { portable::stpncpy(ref_dst.as_mut_ptr(), src.as_ptr(), 45) };
+                assert_eq!(r.addr() - dst.as_ptr().addr(), e.addr() - ref_dst.as_ptr().addr());
+                assert_eq!(dst, ref_dst);
+                check_tier("stpncpy");
+
+                // 21. strspn
+                let accept = b"helo_wrd\0";
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strspn(src.as_ptr(), accept.as_ptr()) },
+                    unsafe { portable::strspn(src.as_ptr(), accept.as_ptr()) }
+                );
+                check_tier("strspn");
+
+                // 22. strcspn
+                let reject = b"XYZ\0";
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strcspn(src.as_ptr(), reject.as_ptr()) },
+                    unsafe { portable::strcspn(src.as_ptr(), reject.as_ptr()) }
+                );
+                check_tier("strcspn");
+
+                // 23. strpbrk
+                prep();
+                assert_eq!(
+                    unsafe { super::dispatch::strpbrk(src.as_ptr(), reject.as_ptr()) },
+                    unsafe { portable::strpbrk(src.as_ptr(), reject.as_ptr()) }
+                );
+                check_tier("strpbrk");
+            };
+
+            // Cold-init path (`CPU_TIER == 0`) on all 23 stubs individually.
+            check_all_23(true, real_tier);
+            // Steady-state SSE2 (`-1`) path on all 23 stubs.
+            check_all_23(false, -1);
+            // Steady-state AVX2 (`1`) path on all 23 stubs (when host supports AVX2).
+            if real_tier >= 1 {
+                check_all_23(false, 1);
+            }
+            // Steady-state AVX-512 (`2`) path on all 23 stubs (when host supports AVX-512).
+            if real_tier >= 2 {
+                check_all_23(false, 2);
+            }
+        }
     }
 }

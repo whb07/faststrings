@@ -1,9 +1,10 @@
 //! `x86_64` AVX-512 `memcmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm25` and `k0..k1` only (zero `vzeroupper` needed):
+//! Uses `#[unsafe(naked)]` with `ymm16`, `zmm16..zmm20`, and `k0..k1` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - `0..=64B` (~82% of fleet): 100% branchless `bzhi` + fault-suppressed masked `vmovdqu8`
-//!   loads + `vpcmpneqb` (zero size branches, C23 zero-length safe, strictly in-bounds).
+//! - `0..=32B` (~75% of fleet): fault-suppressed 256-bit EVEX `vmovdqu8 ymm16{k1}{z}` +
+//!   `vpcmpnequb k0{k1}` (halves cache-line splits vs 64B ZMM, C23 zero-length safe).
+//! - `33..=64B`: fault-suppressed masked 64B `vmovdqu8 zmm16{k1}{z}` + `vpcmpnequb k0{k1}`.
 //! - `65..=128B` (P85): early-exit `[0..64)` + tail `[n-64..n)`.
 //! - `129..=256B` (P90): early-exit `[0..64)` + `vporq`-fused `[+64]`, `[n-128]`, `[n-64]`.
 //! - `> 256B`: 256B/iter `vpxorq` + `vporq` + `vpternlogq(0xFE)` + `vptestmq` loop with exact
@@ -160,12 +161,12 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         // Fall-through 129..=192B remainder: 3x 64B (zero overlap at 192B!).
         "vmovdqu64 zmm16, zmmword ptr [rdi]",
         "vpxorq zmm16, zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [r8 - 128]",
-        "vpxorq zmm17, zmm17, zmmword ptr [r9 - 128]",
-        "vmovdqu64 zmm18, zmmword ptr [r8 - 64]",
-        "vpxorq zmm18, zmm18, zmmword ptr [r9 - 64]",
-        "vporq zmm20, zmm16, zmm17",
-        "vporq zmm20, zmm20, zmm18",
+        "vmovdqu64 zmm18, zmmword ptr [r8 - 128]",
+        "vpxorq zmm18, zmm18, zmmword ptr [r9 - 128]",
+        "vmovdqu64 zmm19, zmmword ptr [r8 - 64]",
+        "vpxorq zmm19, zmm19, zmmword ptr [r9 - 64]",
+        "vporq zmm20, zmm16, zmm18",
+        "vporq zmm20, zmm20, zmm19",
         "vptestmq k0, zmm20, zmm20",
         "kortestw k0, k0",
         "jne 51f",
@@ -194,11 +195,11 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "je 39f",
         "cmp r11d, 64",
         "jbe 36f",
-        "vmovdqu64 zmm17, zmmword ptr [r8 - 128]",
-        "vpxorq zmm17, zmm17, zmmword ptr [r9 - 128]",
-        "vmovdqu64 zmm18, zmmword ptr [r8 - 64]",
-        "vpxorq zmm18, zmm18, zmmword ptr [r9 - 64]",
-        "vporq zmm20, zmm17, zmm18",
+        "vmovdqu64 zmm18, zmmword ptr [r8 - 128]",
+        "vpxorq zmm18, zmm18, zmmword ptr [r9 - 128]",
+        "vmovdqu64 zmm19, zmmword ptr [r8 - 64]",
+        "vpxorq zmm19, zmm19, zmmword ptr [r9 - 64]",
+        "vporq zmm20, zmm18, zmm19",
         "vptestmq k0, zmm20, zmm20",
         "kortestw k0, k0",
         "jne 53f",
@@ -245,29 +246,23 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "kmovq rax, k0",
         "test rax, rax",
         "jne 46b",
+        "53:",
         "vptestmb k0, zmm18, zmm18",
         "kmovq rax, k0",
         "test rax, rax",
         "jne 55f",
         "vptestmb k0, zmm19, zmm19",
         "kmovq rax, k0",
-        "jmp 54f",
+        "54:",
+        "lea rdi, [r8 - 64]",
+        "lea rsi, [r9 - 64]",
+        "jmp 40b",
         "51:",
         "vptestmb k0, zmm16, zmm16",
         "kmovq rax, k0",
         "test rax, rax",
         "jne 40b",
-        "53:",
-        "vptestmb k0, zmm17, zmm17",
-        "kmovq rax, k0",
-        "test rax, rax",
-        "jne 55f",
-        "vptestmb k0, zmm18, zmm18",
-        "kmovq rax, k0",
-        "54:",
-        "lea rdi, [r8 - 64]",
-        "lea rsi, [r9 - 64]",
-        "jmp 40b",
+        "jmp 53b",
         "55:",
         "lea rdi, [r8 - 128]",
         "lea rsi, [r9 - 128]",

@@ -1,9 +1,13 @@
 //! `x86_64` AVX-512 `memcpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm23` and `k1` only (zero `vzeroupper` needed, never `rep movsb`):
+//! Uses `#[unsafe(naked)]` with GPRs and `ymm16..zmm23` only (zero `vzeroupper` needed, never `rep movsb`):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - `0..=64B` (~82% of fleet): branchless `bzhi` + masked `vmovdqu8 zmm16{k1}{z}` (0 internal
-//!   branches, fault-suppressed on masked-off bytes, C23 zero-length safe).
+//! - `0..=32B` (~75% of fleet): branchless 4x 8-byte GPR copy for `8..=32B` (plus `0..=7B`
+//!   size classes), stored tail-first / head-last.
+//! - `33..=64B`: 2x overlapping EVEX `vmovdqu64 ymm16/ymm17`.
+//! - No masked stores (`vmovdqu8 [mem]{k}`) on any path: a masked store cannot forward to a
+//!   caller's later load of `dst` (~6 ns stall on Golden Cove), and masked-off lanes that touch
+//!   an untouched, read-only, or unmapped page take a ~120 ns microcode assist.
 //! - `65..=128B` (P85): 2x `vmovdqu64 zmm`.
 //! - `129..=256B` (P90): 4x `vmovdqu64 zmm`.
 //! - `257..=512B`: 8x `vmovdqu64 zmm` (zero loop).
@@ -18,14 +22,58 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
     naked_asm!(
         "endbr64",
         "mov rax, rdi",
+        "cmp rdx, 32",
+        "ja 20f",
+        "cmp rdx, 8",
+        "jb 10f",
+        // Branchless 8..=32 bytes (P50 & P80): 4 overlapping qwords. Stores run tail-first and
+        // head-last so a caller's load at `dst` forwards from a single, fully covering store.
+        "lea r8, [rdx - 1]",
+        "shr r8, 1",
+        "and r8, 8",
+        "lea r9, [rdx - 8]",
+        "sub r9, r8",
+        "mov rcx, qword ptr [rsi]",
+        "mov r10, qword ptr [rsi + r8]",
+        "mov r11, qword ptr [rsi + r9]",
+        "mov rsi, qword ptr [rsi + rdx - 8]",
+        "mov qword ptr [rdi + rdx - 8], rsi",
+        "mov qword ptr [rdi + r9], r11",
+        "mov qword ptr [rdi + r8], r10",
+        "mov qword ptr [rdi], rcx",
+        "ret",
+        ".p2align 4",
+        "10:",
+        "cmp rdx, 4",
+        "jb 11f",
+        "mov ecx, dword ptr [rsi]",
+        "mov r8d, dword ptr [rsi + rdx - 4]",
+        "mov dword ptr [rdi + rdx - 4], r8d",
+        "mov dword ptr [rdi], ecx",
+        "ret",
+        "11:",
+        // 0..=3 bytes (`n == 0` touches neither pointer).
+        "test rdx, rdx",
+        "je 12f",
+        "mov r8, rdx",
+        "shr r8, 1",
+        "movzx ecx, byte ptr [rsi]",
+        "movzx r9d, byte ptr [rsi + r8]",
+        "movzx r10d, byte ptr [rsi + rdx - 1]",
+        "mov byte ptr [rdi + rdx - 1], r10b",
+        "mov byte ptr [rdi + r8], r9b",
+        "mov byte ptr [rdi], cl",
+        "12:",
+        "ret",
+        // 33..=64 bytes: 2x overlapping EVEX `ymm16/ymm17` (no `vzeroupper` needed).
+        ".p2align 4",
+        "20:",
         "cmp rdx, 64",
         "ja 30f",
-        // 0..=64 bytes (~82% of fleet): 100% branchless masked ZMM copy, zero `vzeroupper`.
-        "mov rcx, -1",
-        "bzhi rcx, rcx, rdx",
-        "kmovq k1, rcx",
-        "vmovdqu8 zmm16{{k1}}{{z}}, zmmword ptr [rsi]",
-        "vmovdqu8 zmmword ptr [rdi]{{k1}}, zmm16",
+        "vmovdqu64 ymm16, ymmword ptr [rsi]",
+        "vmovdqu64 ymm17, ymmword ptr [rsi + rdx - 32]",
+        "vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm17",
+        "vmovdqu64 ymmword ptr [rdi], ymm16",
         "ret",
         // 65..=128 bytes (P85): 2x `vmovdqu64 zmm`.
         ".p2align 4",

@@ -7,19 +7,21 @@
 - When adding or changing hot-path code, include benchmark evidence and methodology in the PR notes.
 
 ## CPU Baseline, Straight Assembly & Dispatch (see `src/arch/mod.rs`)
-- Performance targets are 64-bit little-endian `aarch64` (NEON) and `x86_64` System V ABI (AVX2 + SSE2 fallback). Other targets, soft-float kernel targets without `sse2`/`neon`, Windows `x86_64`, Miri, and sanitizer builds route automatically to `src/portable.rs`.
+- Performance targets are 64-bit little-endian `aarch64` (NEON) and `x86_64` System V ABI (AVX-512 + AVX2 + SSE2 fallback). Other targets, soft-float kernel targets without `sse2`/`neon`, Windows `x86_64`, Miri, and sanitizer builds route automatically to `src/portable.rs`.
 - **Implementation Strategy**: Write performance kernels directly in `#[unsafe(naked)]` `extern "C"` functions using `core::arch::naked_asm!`, one function per file. Do not rely on compiler auto-vectorization or Rust SIMD intrinsics wrappers on the hot path.
 - **aarch64** (`src/arch/aarch64/`):
   - NEON (AdvSIMD) is baseline on AArch64, so NEON naked-assembly kernels are compiled directly with zero runtime dispatch.
   - **BTI hardening**: Every AArch64 naked function MUST begin at offset `+0` with `"hint #34"` (`bti c`, opcode `d503245f`) for Linux BTI compatibility (a free NOP on Apple Silicon / ARMv8.0–8.4). Never place `.p2align` before `"hint #34"`.
   - **Apple Silicon `ldp q` cliff**: Never use `ldp q` in AArch64 read paths; on Apple Silicon, `ldp q` incurs a 4–5 ns replay stall whenever `addr & 4095` is in `0..47` or `4064..4095` (including every 4 KiB-aligned buffer). Use unpaired `ldr q` loads instead (`stp q` stores do not stall).
 - **x86_64** (`src/arch/x86_64/`):
-  - AVX2 is the performance target (`src/arch/x86_64/avx2/`); post-2020 hardware is assumed.
-  - Builds with AVX2 + SSE4.2 enabled at compile time (`-C target-cpu=x86-64-v3`/`native`, without `faststrings_force_sse2`) export the AVX2 `#[unsafe(naked)]` kernels directly with zero runtime dispatch overhead.
-  - Generic builds (what downstream crates get) detect AVX2 + SSE4.2 + OSXSAVE/XGETBV once via CPUID (cached in `AtomicI8`) and dispatch through a 3-instruction zero-frame `#[unsafe(naked)]` stub (`endbr64; cmp byte ptr [rip + state], 0; jg avx2_fn`).
-  - CPUs without AVX2 + SSE4.2 (and builds with `--cfg faststrings_force_sse2`) run baseline SSE2 naked-assembly kernels (`src/arch/x86_64/sse2.rs`). Do not micro-tune SSE2, but keep it 100% correct and in the test matrix (unit tests in `src/arch/x86_64/mod.rs` also sweep both `avx2::*` and `sse2::*` directly against `portable.rs` on every `cargo test`).
-  - **Intel CET hardening**: Every `x86_64` naked function (dispatch stubs, AVX2 kernels, and SSE2 fallbacks) MUST begin at offset `+0` with `"endbr64"` (`f3 0f 1e fa`). Never place `.p2align` before `"endbr64"`.
-  - **AVX-SSE / YMM hygiene**: Every exit path of an AVX2 kernel that executed any 256-bit `ymm` instruction MUST execute `"vzeroupper"` before `"ret"`. Keep tiny-size paths (`<= 32B` in `memcpy`/`memset`/`memcmp`) off `ymm` so they need no `vzeroupper`.
+  - AVX2 (`src/arch/x86_64/avx2/`) and AVX-512 (`src/arch/x86_64/avx512/`, `x86-64-v4`: AVX512F/BW/VL/DQ + BMI1/BMI2) are the performance targets; post-2020 hardware is assumed. 21 routines have AVX-512 kernels; `memrchr` and `strchrnul` stay on AVX2 (EVEX was slower on short hits).
+  - Builds with all of `avx512f`/`avx512bw`/`avx512vl`/`avx512dq`/`bmi1`/`bmi2`/`avx2`/`sse4.2` enabled at compile time (`-C target-cpu=x86-64-v4`/`native` on AVX-512 hardware) export the AVX-512 kernels directly; builds with AVX2 + SSE4.2 but not the full AVX-512 set (`-C target-cpu=x86-64-v3`) export the AVX2 kernels directly (both without `faststrings_force_sse2`, zero runtime dispatch overhead). The `cfg_x86_tier!` macro in `src/arch/x86_64/mod.rs` owns these predicates.
+  - Generic builds (what downstream crates get) probe CPUID + XGETBV once (tier `2` = AVX-512 with OS opmask/ZMM state `XCR0 & 0xE6`, `1` = AVX2 + SSE4.2, `-1` = SSE2; cached in an `AtomicI8`) and dispatch through a zero-frame `#[unsafe(naked)]` stub: `endbr64; cmp byte ptr [rip + state], 1; jg avx512_fn; je avx2_fn; jae sse2_fn` (`memrchr`/`strchrnul`: `cmp ..., 0; jg avx2_fn; jl sse2_fn`), all within one 64B cache line.
+  - CPUs without AVX2 + SSE4.2 (and builds with `--cfg faststrings_force_sse2`) run baseline SSE2 naked-assembly kernels (`src/arch/x86_64/sse2.rs`). Do not micro-tune SSE2, but keep it 100% correct and in the test matrix (unit tests in `src/arch/x86_64/mod.rs` also sweep `avx512::*` (on AVX-512 hosts), `avx2::*`, and `sse2::*` directly against `portable.rs` on every `cargo test`).
+  - **Intel CET hardening**: Every `x86_64` naked function (dispatch stubs, AVX-512 and AVX2 kernels, and SSE2 fallbacks) MUST begin at offset `+0` with `"endbr64"` (`f3 0f 1e fa`). Never place `.p2align` before `"endbr64"`.
+  - **AVX-SSE / YMM hygiene**: Every exit path of an AVX2 kernel that executed any 256-bit `ymm` instruction MUST execute `"vzeroupper"` before `"ret"`. Keep tiny-size paths (`<= 32B` in `memcpy`/`memset`/`memcmp`) off `ymm` so they need no `vzeroupper`. AVX-512 kernels instead use only `xmm16..31`/`ymm16..31`/`zmm16..31` and `k0..k7` (plus the 128-bit VEX `xmm1` for `vpcmpistri` in `strspn`/`strcspn`/`strpbrk`), so they need no `vzeroupper` at all; never touch `ymm0..15`/`zmm0..15` there.
+  - **AVX-512 masked memory accesses**: Never use masked stores (`vmovdqu8 [mem]{k}, ...`) in AVX-512 kernels. A masked store cannot store-to-load forward to the caller's later loads of `dst` (~6 ns stall per call on Golden Cove), and its masked-off lanes take a ~100–160 ns microcode assist when they touch a page that is unmapped, never touched, or read-only (including copy-on-write after `fork`). Masked loads/compares are fine for forwarding but have the same assist, so use them only where the whole vector window is proven to stay on one 4 KiB page (check exactly with `(p ^ (p + w - 1)) & 0x1000`, not with `(a | b) & 0xfff`), with a cold fallback otherwise, and never with `k = 0` on a possibly-null pointer (handle `n == 0` first). Use plain overlapping stores by size class for short copies/fills.
+  - **AVX-512 ISA**: Stay within AVX512F/BW/VL/DQ + BMI1/BMI2 + AVX2/SSE4.2 (exactly what the tier-2 probe and the compile-time gate require). No VBMI/VBMI2/BITALG/VPOPCNTDQ/GFNI/LZCNT: Skylake-SP/Cascade Lake lack them and would fault. `blsmsk`/`blsr`/`bzhi`/`shrx` are fine in AVX-512 kernels (BMI1/BMI2 are required for that tier).
   - **System V ABI, Kernel `-mno-red-zone` & Baseline ISA**: Preserve all callee-saved registers (`rbx`, `rbp`, `r12`–`r15`), and NEVER use the red zone (`[rsp - ...]`) so all kernels remain safe in `-mno-red-zone` kernel/interrupt contexts (explicitly `sub rsp, N` / `add rsp, N` if stack scratch space is needed). Avoid BMI1/LZCNT-only instructions (`blsmsk`, `lzcnt`) unless guarded (`tzcnt` is safe on strictly non-zero inputs because it decodes as `bsf` on non-BMI1 CPUs). Avoid 3-component indexed memory operands on ALU ops (`vpcmpeqb ymm, ymm, [base + index + disp]`) inside hot loops due to Zen 3 AGU penalties.
 
 ## no_std, Features & Sanitizer Routing
@@ -41,7 +43,7 @@
 - Do not describe or recommend `rep movsb` / `rep stosb` (ERMS/FSRM) as a performant implementation strategy for this project.
 - It has already been benchmarked on the target hardware and rejected because it performs poorly relative to explicit SIMD implementations.
 - Do not propose retesting, adding, or dispatching to `rep movsb` / `rep stosb` unless the user explicitly asks for that investigation.
-- Prefer explicit SSE2/AVX2 and NEON implementations and optimize their size thresholds, alignment handling, unrolling, branch entropy, and cache behavior using benchmark evidence.
+- Prefer explicit SSE2/AVX2/AVX-512 and NEON implementations and optimize their size thresholds, alignment handling, unrolling, branch entropy, and cache behavior using benchmark evidence.
 
 ## Project Structure & Module Organization
 - `build.rs`: detects sanitizer rustflags (`cfg(faststrings_sanitizer)`) and registers custom check-cfgs (`faststrings_sanitizer`, `faststrings_force_sse2`).
@@ -52,7 +54,8 @@
 - `src/arch/mod.rs`: architecture and Miri/sanitizer dispatch.
 - `src/arch/aarch64/`: `mod.rs` (including shared `impl_strncpy_kernel!` and `impl_strcspn_kernel!` macros) + one standalone naked-assembly file per function for all 23 routines, with `#[cfg(feature = "mte-safe")]` 16B-aligned-only variants for all 18 scanning/copy-until routines.
 - `src/arch/x86_64/`:
-  - `mod.rs`: compile-time AVX2+SSE4.2 / forced SSE2 / generic naked-asm runtime CPUID+XGETBV dispatch, plus `#[cfg(test)]` dual-backend (`avx2` + `sse2` vs `portable`) sweep across all 23 routines.
+  - `mod.rs`: `cfg_x86_tier!` compile-time AVX-512 / AVX2+SSE4.2 / forced SSE2 / generic naked-asm runtime CPUID+XGETBV 3-tier dispatch, plus `#[cfg(test)]` triple-backend (`avx512` + `avx2` + `sse2` vs `portable`) sweep across all 23 routines and a dispatch-stub test across cold init and every tier.
+  - `avx512/`: `mod.rs` (shared `impl_strcpy_kernel!`, `impl_strncpy_kernel!`, and `strspn`/`strcspn`/`strpbrk` engine macros) + one naked-assembly file per function for 21 routines (`memrchr`/`strchrnul` dispatch to AVX2).
   - `avx2/`: `mod.rs` (including `ZERO_MASK`, `SPN_LUTS`, and `impl_strncpy_kernel!`) + one standalone naked-assembly file per function for all 23 routines.
   - `sse2.rs`: baseline SSE2 naked-assembly fallback kernels for all 23 functions.
 - **Memory-safety invariants**:
@@ -69,7 +72,9 @@
 - Compare against system glibc with identical workload shape; both sides are called through `black_box`ed `extern "C"` function pointers with interleaved measurements.
 - The benchmark is `benches/vs_glibc.rs` (no Criterion; ~0.5s full suite, ~0.1s `--fleet`). Keep it fast; do not add slow benchmark suites.
   - `taskset -c <core> cargo bench --bench vs_glibc [-- <filter>]` measures the generic build (run-time dispatch on `x86_64`, direct NEON on `aarch64`).
-  - Add `RUSTFLAGS="-C target-cpu=x86-64-v3"` on `x86_64` to measure compile-time AVX2.
+  - Add `RUSTFLAGS="-C target-cpu=x86-64-v3"` on `x86_64` to measure compile-time AVX2, or `-C target-cpu=x86-64-v4` (on AVX-512 hardware) for compile-time AVX-512.
+  - Copying functions also run a "+ read dst" fleet trace (the next call's address depends on a load from the previous `dst`), and the full run ends with page-edge cases (buffers flush against `PROT_NONE`, null with `n == 0`). Back-to-back call loops hide store-forwarding stalls and microcode assists; keep these cases when tuning.
+  - Comparing two different bench binaries: code layout alone moves glibc's own timings by up to ~30% on sub-3 ns workloads, so compare raw `faststrings` ns between builds, not the `faststrings/libc` ratios.
   - `-- --fleet` runs only the empirical fleet-distribution workloads (P50=8–16B, P80=24–32B, P85=64–128B, P90=128–256B, 10% tail to 4 KiB). Fixed-size cases predict every size-class branch perfectly; fleet traces do not. Tune against both and prioritize fleet wins when they trade off.
   - Check that the machine is idle (`uptime`) and pin to a dedicated core (`taskset -c <core>`) before trusting measurements.
 
@@ -77,6 +82,7 @@
 - Exhaustive correctness & guard-page suite lives in `tests/correctness.rs` (all sizes, alignments, canary guards, SWAR borrow regressions, safe helpers, and left+right `PROT_NONE` OS guard pages; differential-checked against system libc, or a pure-Rust reference under Miri / `c-abi`).
 - Run the test matrix across dispatch and hardening modes before merging assembly changes:
   - **x86_64 generic**: `cargo test --release`
+  - **x86_64 AVX-512 compile-time** (AVX-512 host): `RUSTFLAGS="-C target-cpu=x86-64-v4" cargo test --release`
   - **x86_64 AVX2 compile-time**: `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo test --release`
   - **x86_64 SSE2 fallback**: `RUSTFLAGS="--cfg faststrings_force_sse2" cargo test --release`
   - **aarch64 NEON**: `cargo test --release`, `cargo test --release --features mte-safe`, and `cargo test --release --all-features`
@@ -84,11 +90,11 @@
   - **Miri**: `cargo +nightly miri test`
   - **AddressSanitizer**: `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --target <host-triple>`
 - Lints, docs, formatting, and symbol checks:
-  - `cargo clippy --all-targets -- -D warnings` (plus `--features mte-safe`, `--all-features`, `--lib --no-default-features`, and on `x86_64` with `-C target-cpu=x86-64-v3` and `--cfg faststrings_force_sse2`)
+  - `cargo clippy --all-targets -- -D warnings` (plus `--features mte-safe`, `--all-features`, `--lib --no-default-features`, and on `x86_64` with `-C target-cpu=x86-64-v4`, `-C target-cpu=x86-64-v3`, and `--cfg faststrings_force_sse2`)
   - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`
   - `cargo fmt --all -- --check`
-  - `scripts/check_no_libc.sh`
-  - Verify entry-point hardening with `objdump`: `bti c` (`d503245f`) at `+0` on all 23 AArch64 kernels (default + `mte-safe`, plus zero `ldp q` on read paths), and `endbr64` (`f3 0f 1e fa`) at `+0` on all 69 `x86_64` dispatch/AVX2/SSE2 functions.
+  - `scripts/check_no_libc.sh` (generic, `x86-64-v3`, and `x86-64-v4`, each with and without `c-abi`)
+  - Verify entry-point hardening with `objdump`: `bti c` (`d503245f`) at `+0` on all 23 AArch64 kernels (default + `mte-safe`, plus zero `ldp q` on read paths), and `endbr64` (`f3 0f 1e fa`) at `+0` on all 90 `x86_64` dispatch/AVX-512/AVX2/SSE2 functions in a generic build (23 in compile-time `x86-64-v3`/`x86-64-v4` builds).
 
 ## Coding Style & Naming Conventions
 - Follow Rust 2024 defaults: 4-space indentation and standard rustfmt layout.

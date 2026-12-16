@@ -2980,3 +2980,112 @@ fn test_extra_guard_page_edge_cases_no_sigsegv() {
         }
     }
 }
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+#[test]
+fn test_strcpy_cold_page_cross_start_then_vector_tiers() {
+    // Strings starting within 64 bytes of a page end that continue onto the next page take the
+    // cold byte loop, then re-enter the vector tiers at the page boundary. NULs at every position
+    // through ~320 bytes past the boundary cover each tier transition and tail store (the x86_64
+    // AVX-512 tails copy the 64 bytes ending at the NUL, which needs >= 64 preceding bytes).
+    // `dst` ends flush against `PROT_NONE` with a canary before it.
+    let src_map = guard_pages::GuardPages::new();
+    let dst_map = guard_pages::GuardPages::new();
+    let page = src_map.page;
+    for back in 1..=64usize {
+        for len in 0..=back + 320 {
+            unsafe {
+                let s = src_map.rw_start().add(page - back);
+                for i in 0..len {
+                    *s.add(i) = b'a' + (i % 26) as u8;
+                }
+                *s.add(len) = 0;
+                let d = dst_map.right_guard().sub(len + 1);
+                *d.sub(1) = 0xA5;
+                assert_eq!(
+                    faststrings::strcpy(d, s),
+                    d,
+                    "strcpy ret back={back} len={len}"
+                );
+                for i in 0..=len {
+                    assert_eq!(
+                        *d.add(i),
+                        *s.add(i),
+                        "strcpy byte {i} back={back} len={len}"
+                    );
+                }
+                assert_eq!(*d.sub(1), 0xA5, "strcpy underflow back={back} len={len}");
+                faststrings::memset(d, 0x5A, len + 1);
+                assert_eq!(
+                    faststrings::stpcpy(d, s),
+                    d.add(len),
+                    "stpcpy ret back={back} len={len}"
+                );
+                for i in 0..=len {
+                    assert_eq!(
+                        *d.add(i),
+                        *s.add(i),
+                        "stpcpy byte {i} back={back} len={len}"
+                    );
+                }
+                assert_eq!(*d.sub(1), 0xA5, "stpcpy underflow back={back} len={len}");
+            }
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+#[test]
+fn test_strstr_dense_run_across_page_edge() {
+    // A haystack made of `needle[0]` crossing a page boundary, with the only match planted at
+    // every position around the boundary (including matches whose second probe byte is on the
+    // next page), plus all-miss haystacks that end flush against `PROT_NONE`. Guards the
+    // page-edge second-probe filter (it must neither drop such matches nor touch the next page).
+    let map = guard_pages::GuardPages::new();
+    let page = map.page;
+    let needles: [&[u8]; 5] = [
+        b"ab\0",
+        b"aab\0",
+        b"aaaaaaab\0",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\0",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\0",
+    ];
+    let hay_len = 400usize;
+    for &back in &[1usize, 17, 63, 64, 65, 127, 128, 200, 300] {
+        let h = unsafe { map.rw_start().add(page - back) };
+        for needle in needles {
+            let nlen = needle.len() - 1;
+            for b_pos in 0..hay_len {
+                unsafe {
+                    faststrings::memset(h, i32::from(b'a'), hay_len);
+                    *h.add(hay_len) = 0;
+                    *h.add(b_pos) = b'b';
+                    let got = faststrings::strstr(h, needle.as_ptr());
+                    let want = ref_impl::strstr(h, needle.as_ptr());
+                    assert_eq!(got, want, "strstr back={back} nlen={nlen} b_pos={b_pos}");
+                    if b_pos + 1 >= nlen {
+                        assert_eq!(
+                            got,
+                            h.add(b_pos + 1 - nlen),
+                            "strstr hit back={back} nlen={nlen}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // All-miss dense haystacks whose NUL is the last byte before `PROT_NONE`.
+    for len in 0..=300usize {
+        unsafe {
+            let h = map.right_guard().sub(len + 1);
+            faststrings::memset(h, i32::from(b'a'), len);
+            *h.add(len) = 0;
+            for needle in needles {
+                assert!(
+                    faststrings::strstr(h, needle.as_ptr()).is_null(),
+                    "strstr miss len={len}"
+                );
+            }
+        }
+    }
+}

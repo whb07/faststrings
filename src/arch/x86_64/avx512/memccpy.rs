@@ -5,10 +5,13 @@
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `dst` or `src`.
 //! - Direct GPR `vpbroadcastb zmm16, edx`.
-//! - Tier 1 (`1..=64B`, ~82% of fleet): 100% BRANCHLESS on BOTH size AND hit/miss via
-//!   `tzcnt` + `cmovae` + `bzhi` + fault-suppressed masked `vmovdqu8 [rdi]{k1}, zmm17`!
+//! - Tier 1 (`1..=64B`, ~82% of fleet): one 64B scan, branchless `tzcnt` + `cmovb` copy length
+//!   `min(pos + 1, n)`, then an exact-length copy (branchless 4x GPR for `8..=32B`, 2x EVEX
+//!   `ymm` for `33..=64B`) re-read from the page-safe source window.
 //! - Tier 2.5 / 3 (`> 64B`): aligns `rsi` to 64B (`64 | 4096`), fuses 64B and 256B/iter
-//!   `vpcmpeqb k1..k4` + `kortestq` scan+copy with masked `vmovdqu8` hit termination.
+//!   `vpcmpeqb k1..k4` + `kortestq` scan+copy with the same exact-length hit termination.
+//! - No masked stores on any path: a caller's load of `dst` forwards normally, and no lane ever
+//!   touches a page past `c` (no microcode assist on untouched/read-only/unmapped neighbours).
 
 use core::arch::naked_asm;
 
@@ -35,19 +38,59 @@ pub unsafe extern "C" fn memccpy(
         "kmovq r8, k0",
         "cmp rcx, 64",
         "ja 20f",
-        // 1..=64 bytes (~82% of fleet): 100% BRANCHLESS on BOTH size AND hit vs miss!
+        // 1..=64 bytes (~82% of fleet): branchless hit vs miss, `rcx = min(pos + 1, n)`.
         "1:",
         "tzcnt r9, r8",
         "lea r10, [r9 + 1]",
         "lea rax, [rdi + r10]",
         "xor r11d, r11d",
         "cmp r9, rcx",
-        "cmovae r10, rcx",
+        "cmovb rcx, r10",
         "cmovae rax, r11",
-        "mov r8, -1",
-        "bzhi r8, r8, r10",
-        "kmovq k1, r8",
-        "vmovdqu8 zmmword ptr [rdi]{{k1}}, zmm17",
+        // Exact-length copy of `rcx` (`1..=64`) bytes from the page-safe window at `rsi` to `rdi`
+        // (`rax` preserved). Overlapping stores run tail-first / head-last for store forwarding.
+        "90:",
+        "cmp rcx, 32",
+        "ja 93f",
+        "cmp rcx, 8",
+        "jb 91f",
+        "lea r8, [rcx - 1]",
+        "shr r8, 1",
+        "and r8, 8",
+        "lea r9, [rcx - 8]",
+        "sub r9, r8",
+        "mov rdx, qword ptr [rsi]",
+        "mov r10, qword ptr [rsi + r8]",
+        "mov r11, qword ptr [rsi + r9]",
+        "mov rsi, qword ptr [rsi + rcx - 8]",
+        "mov qword ptr [rdi + rcx - 8], rsi",
+        "mov qword ptr [rdi + r9], r11",
+        "mov qword ptr [rdi + r8], r10",
+        "mov qword ptr [rdi], rdx",
+        "ret",
+        "91:",
+        "cmp rcx, 4",
+        "jb 92f",
+        "mov edx, dword ptr [rsi]",
+        "mov r8d, dword ptr [rsi + rcx - 4]",
+        "mov dword ptr [rdi + rcx - 4], r8d",
+        "mov dword ptr [rdi], edx",
+        "ret",
+        "92:",
+        "mov r8, rcx",
+        "shr r8, 1",
+        "movzx edx, byte ptr [rsi]",
+        "movzx r9d, byte ptr [rsi + r8]",
+        "movzx r10d, byte ptr [rsi + rcx - 1]",
+        "mov byte ptr [rdi + rcx - 1], r10b",
+        "mov byte ptr [rdi + r8], r9b",
+        "mov byte ptr [rdi], dl",
+        "ret",
+        "93:",
+        "vmovdqu64 ymm18, ymmword ptr [rsi]",
+        "vmovdqu64 ymm19, ymmword ptr [rsi + rcx - 32]",
+        "vmovdqu64 ymmword ptr [rdi + rcx - 32], ymm19",
+        "vmovdqu64 ymmword ptr [rdi], ymm18",
         "ret",
         "99:",
         "xor eax, eax",
@@ -157,13 +200,12 @@ pub unsafe extern "C" fn memccpy(
         "vmovdqa64 zmm17, zmm18",
         "40:",
         "lea rdi, [rsi + r9]",
+        // Hit at `tzcnt(r8)` inside the page-safe 64B source block at `rsi`: copy `pos + 1` bytes.
         "21:",
-        "blsmsk r10, r8",
-        "tzcnt r8, r8",
-        "kmovq k1, r10",
-        "vmovdqu8 zmmword ptr [rdi]{{k1}}, zmm17",
-        "lea rax, [rdi + r8 + 1]",
-        "ret",
+        "tzcnt rcx, r8",
+        "lea rax, [rdi + rcx + 1]",
+        "inc rcx",
+        "jmp 90b",
         // Cold page-cross path: `(src & 0xfff) > 0xfc0` (`rcx >= 1`, `dl = c as u8`).
         ".p2align 4",
         "80:",

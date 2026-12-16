@@ -650,7 +650,36 @@ mod tests {
         );
     }
 
+    /// Serializes the backend sweeps against `dispatch_stubs_all_tiers_and_cold_init`. The
+    /// sweeps reach the generic dispatch stubs indirectly (the Two-Way fallback calls
+    /// `crate::arch::{memchr, strchr, strlen, strnlen}`), so without this a sweep thread can run
+    /// `detect_cpu_tier` while the dispatch test has `CPU_TIER` reset to 0 and overwrite the
+    /// tier that test forces next.
+    static TIER_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    struct TierLock;
+
+    impl TierLock {
+        fn acquire() -> Self {
+            use core::sync::atomic::Ordering::{Acquire, Relaxed};
+            while TIER_LOCK
+                .compare_exchange_weak(false, true, Acquire, Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            TierLock
+        }
+    }
+
+    impl Drop for TierLock {
+        fn drop(&mut self) {
+            TIER_LOCK.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn verify_backend(b: &Backend) {
+        let _lock = TierLock::acquire();
         sweep_memory(b);
         sweep_strings(b);
         sweep_search_and_span(b);
@@ -719,6 +748,7 @@ mod tests {
                 }
             }
 
+            let _lock = TierLock::acquire();
             let real_tier = super::dispatch::probe_cpu_tier();
             assert!(matches!(real_tier, -1 | 1 | 2), "unexpected tier {real_tier}");
             let _guard = TierGuard(real_tier);

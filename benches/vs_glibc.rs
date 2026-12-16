@@ -12,7 +12,13 @@
 //! cargo bench --bench vs_glibc               # run all 23 functions (21 on non-Linux) (fleet + sweep)
 //! cargo bench --bench vs_glibc -- memcpy     # filter to specific function(s)
 //! cargo bench --bench vs_glibc -- --fleet    # fleet distribution summary only
+//! cargo bench --bench vs_glibc -- edge       # page-edge / null cases only (Linux, macOS)
 //! ```
+//!
+//! Copying functions also run a "+ read dst" fleet trace that loads the start of `dst` after
+//! each call and feeds it into the next call's address (store-to-load forwarding), and the full
+//! run ends with buffers flush against a `PROT_NONE` page plus null `n == 0` calls (masked
+//! vector accesses near an inaccessible page can take a microcode assist).
 
 use core::ffi::c_int;
 use core::hint::black_box;
@@ -243,6 +249,21 @@ fn measure_pair<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, mut run: R) ->
     (tf[SAMPLES / 2], tg[SAMPLES / 2])
 }
 
+/// Reads what a caller typically reads right after a copy/fill: the first 8 bytes of `dst`
+/// (or its first byte when `len < 8`). "+ read dst" fleet workloads feed this value into the
+/// next call's destination address, so a store-to-load forwarding stall after the call (e.g.
+/// after a masked store) shows up as latency instead of hiding behind back-to-back calls.
+#[inline]
+fn first_word(d: *const u8, len: usize) -> usize {
+    if len >= 8 {
+        unsafe { core::ptr::read_unaligned(d.cast::<u64>()) as usize }
+    } else if len > 0 {
+        usize::from(unsafe { *d })
+    } else {
+        0
+    }
+}
+
 struct AlignedBuf {
     raw: Vec<u8>,
     base: usize,
@@ -295,6 +316,19 @@ fn bench_memcpy(sweep: bool, stats: &mut Stats) {
         black_box(acc);
     });
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
+    let zero = black_box(0usize);
+    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+        let mut carry = 0usize;
+        for _ in 0..FLEET_PASSES {
+            for &(da, sa, len) in &ops {
+                let d = unsafe { dst_ptr.add(da + (carry & zero)) };
+                unsafe { f(d, src.as_ptr().add(sa), len) };
+                carry = first_word(d, len);
+            }
+        }
+        black_box(carry);
+    });
+    stats.record_fleet("FLEET + read dst (dep)", sf_ns, lc_ns);
 
     if sweep {
         for &sz in SWEEP_SIZES {
@@ -354,6 +388,19 @@ fn bench_memset(sweep: bool, stats: &mut Stats) {
         black_box(acc);
     });
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
+    let zero = black_box(0usize);
+    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+        let mut carry = 0usize;
+        for _ in 0..FLEET_PASSES {
+            for &(da, val, len) in &ops {
+                let d = unsafe { dst_ptr.add(da + (carry & zero)) };
+                unsafe { f(d, val, len) };
+                carry = first_word(d, len);
+            }
+        }
+        black_box(carry);
+    });
+    stats.record_fleet("FLEET + read dst (dep)", sf_ns, lc_ns);
 
     if sweep {
         for &sz in SWEEP_SIZES {
@@ -699,6 +746,19 @@ fn bench_strcpy_like(
         black_box(acc);
     });
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
+    let zero = black_box(0usize);
+    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+        let mut carry = 0usize;
+        for _ in 0..FLEET_PASSES {
+            for &off in &arena.offsets {
+                let d = unsafe { dst_ptr.add((off & 15) + (carry & zero)) };
+                unsafe { f(d, arena.buf.as_ptr().add(off)) };
+                carry = usize::from(unsafe { *d });
+            }
+        }
+        black_box(carry);
+    });
+    stats.record_fleet("FLEET + read dst[0] (dep)", sf_ns, lc_ns);
 
     if sweep {
         let mut src_alloc = AlignedBuf::new(8192, 64, b'a');
@@ -1074,6 +1134,21 @@ fn bench_strncpy_like(
         });
         stats.record_fleet(label, sf_ns, lc_ns);
     }
+    {
+        let zero = black_box(0usize);
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut carry = 0usize;
+            for _ in 0..FLEET_PASSES {
+                for &(da, off, n) in &ops_pad {
+                    let d = unsafe { dst_ptr.add(da + (carry & zero)) };
+                    unsafe { f(d, arena.buf.as_ptr().add(off), n) };
+                    carry = usize::from(unsafe { *d });
+                }
+            }
+            black_box(carry);
+        });
+        stats.record_fleet("FLEET (NUL + pad) + read dst[0] (dep)", sf_ns, lc_ns);
+    }
 
     if sweep {
         let mut src_alloc = AlignedBuf::new(8192, 64, b'a');
@@ -1328,6 +1403,22 @@ fn bench_memccpy(sweep: bool, stats: &mut Stats) {
         });
         stats.record_fleet(label, sf_ns, lc_ns);
     }
+    {
+        let zero = black_box(0usize);
+        let stop = i32::from(b'/');
+        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
+            let mut carry = 0usize;
+            for _ in 0..FLEET_PASSES {
+                for &(off, len) in &ops {
+                    let d = unsafe { dst_ptr.add((off & 15) + (carry & zero)) };
+                    unsafe { f(d, arena.buf.as_ptr().add(off), stop, len + 32) };
+                    carry = usize::from(unsafe { *d });
+                }
+            }
+            black_box(carry);
+        });
+        stats.record_fleet("FLEET hit ('/') + read dst[0] (dep)", sf_ns, lc_ns);
+    }
 
     if sweep {
         let mut src_alloc = AlignedBuf::new(8192, 64, b'a');
@@ -1502,6 +1593,132 @@ fn bench_strcspn_like<F: Copy>(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod guard {
+    use core::ffi::{c_int, c_void};
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: isize,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn sysconf(name: c_int) -> isize;
+    }
+
+    const PROT_READ_WRITE: c_int = 3;
+    const MAP_PRIVATE: c_int = 0x02;
+    #[cfg(target_os = "linux")]
+    const MAP_ANON: c_int = 0x20;
+    #[cfg(target_os = "macos")]
+    const MAP_ANON: c_int = 0x1000;
+    #[cfg(target_os = "linux")]
+    const SC_PAGESIZE: c_int = 30;
+    #[cfg(target_os = "macos")]
+    const SC_PAGESIZE: c_int = 29;
+
+    /// Maps (and leaks) `[RW page][RW page][PROT_NONE page]`; returns `(start, guard_start)`.
+    pub fn rw_then_guard() -> (*mut u8, *mut u8) {
+        unsafe {
+            let page = sysconf(SC_PAGESIZE) as usize;
+            let base = mmap(
+                core::ptr::null_mut(),
+                3 * page,
+                PROT_READ_WRITE,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(base as usize, usize::MAX, "mmap failed");
+            let base = base.cast::<u8>();
+            let guard = base.add(2 * page);
+            assert_eq!(mprotect(guard.cast(), page, 0), 0, "mprotect failed");
+            (base, guard)
+        }
+    }
+}
+
+/// Short buffers that end right before an inaccessible page, and `n == 0` calls with null
+/// pointers. Masked vector accesses whose masked-off lanes touch such a page are legal (no
+/// fault) but can take a ~100+ ns microcode assist; fixed-size sweeps never place buffers there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn bench_page_edge(stats: &mut Stats) {
+    println!("\n=== page edge (flush against PROT_NONE; null with n = 0) ===");
+    let (base, guard) = guard::rw_then_guard();
+    let rw_len = guard as usize - base as usize;
+    for i in 0..rw_len {
+        unsafe { *base.add(i) = b'a' + (i % 7) as u8 };
+    }
+    let iters = 5_000;
+    let scratch = unsafe { base.add(512) };
+    let (cpy_sf, cpy_lc): (MemcpyFn, MemcpyFn) = (faststrings::memcpy, libc_memcpy);
+    let (set_sf, set_lc): (MemsetFn, MemsetFn) = (faststrings::memset, libc_memset);
+    let (cmp_sf, cmp_lc): (MemcmpFn, MemcmpFn) = (faststrings::memcmp, libc_memcmp);
+    let (mem_sf, mem_lc): (MemmemFn, MemmemFn) = (faststrings::memmem, libc_memmem);
+
+    for &n in &[8usize, 24] {
+        let edge = unsafe { guard.sub(n) };
+        let (a, b) = measure_pair(iters, cpy_sf, cpy_lc, |f| {
+            for _ in 0..iters {
+                black_box(unsafe { f(black_box(scratch), black_box(edge), n) });
+            }
+        });
+        stats.record_fixed(n, "memcpy src@edge", a, b);
+        let (a, b) = measure_pair(iters, set_sf, set_lc, |f| {
+            for _ in 0..iters {
+                black_box(unsafe { f(black_box(edge), 0x61, n) });
+            }
+        });
+        stats.record_fixed(n, "memset dst@edge", a, b);
+        let (a, b) = measure_pair(iters, cmp_sf, cmp_lc, |f| {
+            for _ in 0..iters {
+                black_box(unsafe { f(black_box(edge), black_box(edge), n) });
+            }
+        });
+        stats.record_fixed(n, "memcmp a,b@edge", a, b);
+    }
+
+    let needle = b"zzzzzzzz";
+    let hay_edge = unsafe { guard.sub(40) };
+    let (a, b) = measure_pair(iters, mem_sf, mem_lc, |f| {
+        for _ in 0..iters {
+            black_box(unsafe { f(black_box(hay_edge), 40, needle.as_ptr(), 8) });
+        }
+    });
+    stats.record_fixed(40, "memmem hay@edge", a, b);
+    let needle_edge = unsafe { guard.sub(8) };
+    let (a, b) = measure_pair(iters, mem_sf, mem_lc, |f| {
+        for _ in 0..iters {
+            black_box(unsafe { f(black_box(scratch), 40, black_box(needle_edge), 8) });
+        }
+    });
+    stats.record_fixed(40, "memmem needle@edge", a, b);
+
+    let null = core::ptr::null_mut::<u8>();
+    let (a, b) = measure_pair(iters, cpy_sf, cpy_lc, |f| {
+        for _ in 0..iters {
+            black_box(unsafe { f(black_box(null), black_box(null), 0) });
+        }
+    });
+    stats.record_fixed(0, "memcpy null", a, b);
+    let (a, b) = measure_pair(iters, set_sf, set_lc, |f| {
+        for _ in 0..iters {
+            black_box(unsafe { f(black_box(null), 0, 0) });
+        }
+    });
+    stats.record_fixed(0, "memset null", a, b);
+    let (a, b) = measure_pair(iters, cmp_sf, cmp_lc, |f| {
+        for _ in 0..iters {
+            black_box(unsafe { f(black_box(null), black_box(null), 0) });
+        }
+    });
+    stats.record_fixed(0, "memcmp null", a, b);
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1666,6 +1883,10 @@ fn main() {
             sweep,
             &mut stats,
         );
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if sweep && run("edge") {
+        bench_page_edge(&mut stats);
     }
     stats.print_summary();
     println!(

@@ -11,7 +11,7 @@ Safe Rust slice / `CStr` wrappers are provided alongside the raw `extern "C"` en
 
 ### Architecture & Dispatch
 
-- **`x86_64` (System V ABI):** Hand-tuned AVX2 (+ SSE4.2) kernels with a baseline SSE2 fallback. Generic builds detect AVX2/SSE4.2/OSXSAVE once via CPUID + XGETBV and dispatch through a 3-instruction zero-frame tail-jump stub. Compiling with `-C target-cpu=x86-64-v3` (or `native`) exports AVX2 directly with zero dispatch overhead.
+- **`x86_64` (System V ABI):** Hand-tuned AVX-512 (`x86-64-v4`: AVX512F/BW/VL/DQ + BMI1/BMI2) and AVX2 (+ SSE4.2) kernels with a baseline SSE2 fallback. Generic builds probe CPUID + XGETBV once (including OS opmask/ZMM state) and dispatch through a zero-frame tail-jump stub (`cmp` + up to three `jcc`, one cache line). Compiling with `-C target-cpu=x86-64-v4` exports the AVX-512 kernels directly, and `-C target-cpu=x86-64-v3` the AVX2 kernels (`native` picks whichever the build machine supports), with zero dispatch overhead. The AVX-512 kernels use only `xmm16`–`zmm31` (no `vzeroupper`), never use masked stores, and only use masked loads inside a single page.
 - **`aarch64`:** Hand-tuned NEON kernels compiled directly with zero runtime dispatch (avoiding Apple Silicon's `ldp q` page-boundary replay cliff). Optional `mte-safe` feature restricts scanning loads to strictly 16-byte-aligned granules for Arm MTE systems.
 - **Portable fallback:** Other architectures, Windows `x86_64`, soft-float kernel targets (`-sse2` / `-neon`), Miri, and sanitizer builds automatically route to volatile-safe portable Rust implementations with zero libc calls.
 
@@ -19,10 +19,12 @@ Safe Rust slice / `CStr` wrappers are provided alongside the raw `extern "C"` en
 
 Kernels are tuned primarily for **mixed-size production fleet traces** (P50 = 8–16B, P80 = 24–32B, P85 = 64–128B, P90 = 128–256B, 10% tail up to 4 KiB) where branch predictors cannot memorize a single size class, while keeping high throughput on large buffers.
 
-Measured with `benches/vs_glibc.rs` (`--fleet`, interleaved calls through `black_box`ed `extern "C"` function pointers):
+Measured with `benches/vs_glibc.rs` (`--fleet`, interleaved calls through `black_box`ed `extern "C"` function pointers). The Sapphire Rapids rows use the current 50-workload fleet set, which adds "+ read dst" traces for the copying functions; the other rows predate those workloads (43 workloads).
 
 | Platform | Baseline | Fleet Win / Tie / Loss | Fleet Geomean | Notable Fleet Wins |
 | --- | --- | --- | --- | --- |
+| Linux `x86_64` (Xeon 8481C Sapphire Rapids, `-C target-cpu=x86-64-v4`) | glibc 2.39 | **34–38W / 5–9T / 7L** | **1.40–1.41x** | `memmem` miss 10.3x, `strspn` 2B 3.0x, `strcspn`/`strpbrk` 4B 2.8x, `strstr` miss 2.4x, `memccpy` 1.8–2.2x, `memset` + read 1.9x |
+| Linux `x86_64` (Xeon 8481C Sapphire Rapids, generic runtime dispatch) | glibc 2.39 | **30–31W / 8–9T / 10–12L** | **1.32–1.33x** | `memmem` miss 9.9x, `strspn` 2B 2.9x, `strcspn`/`strpbrk` 4B 2.7x, `strstr` miss 2.1x, `memccpy` 1.9–2.1x |
 | Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **43W / 0T / 0L** | **1.52x** | `strstr` miss 9.3x, `memmem` miss 5.7x, `strcspn` 4B 2.6x, `memccpy` 1.7–2.0x, `memcpy`/`memset` 1.4–1.5x |
 | Linux `x86_64` (Ryzen 9 5950X, generic runtime dispatch) | glibc 2.39 | **35W / 5T / 3L** | **1.38x** | `strstr` miss 8.7x, `memmem` miss 5.9x, `strcspn` 4B 2.3x, `memccpy` 1.5–2.0x, `memcpy`/`memset` 1.4–1.5x |
 | Linux `aarch64` | glibc 2.41 | **41W / 2T / 0L** | **1.87x** | `strspn` 2B 7.2x, `strstr` miss 6.7x, `memmem` miss 6.1x, `strpbrk` 3.8–4.6x, `strcmp`/`strncmp` 2.3–2.6x |
@@ -32,8 +34,9 @@ Run the benchmark suite yourself (~0.8s for `--fleet`, ~2s for the full sweep):
 
 ```sh
 cargo bench --bench vs_glibc -- --fleet
-# On x86_64 with compile-time AVX2 (no runtime dispatch):
+# On x86_64 with compile-time AVX2 or AVX-512 (no runtime dispatch):
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo bench --bench vs_glibc -- --fleet
+RUSTFLAGS="-C target-cpu=x86-64-v4" cargo bench --bench vs_glibc -- --fleet
 ```
 
 ## Correctness & Safety Assurance
@@ -45,10 +48,10 @@ Because hand-written SIMD assembly bypasses Rust's borrow checker, the test suit
   - Strictly in-bounds routines (`memcpy`, `memmove`, `memset`, `memcmp`, `memmem`).
   - Page-safe NUL/stop-byte scans, cold page-cross handoffs, backward page-cross (`memrchr`), asymmetric `strcmp`/`strncmp`, and Two-Way fallback flush against guard pages.
   - C11/POSIX sequential-stop semantics with oversized bounds up to `usize::MAX` (`memchr`, `memccpy`, `strnlen`, `strncmp`) and C23 zero-length `NULL` / dangling-pointer no-deref guarantees across all 12 bounded routines.
-- **Dual-backend `x86_64` coverage:** Every `cargo test` run directly sweeps both `avx2` and `sse2` kernels against `portable.rs`, supplemented by dedicated `--cfg faststrings_force_sse2` and `-C target-cpu=x86-64-v3` test passes.
+- **Triple-backend `x86_64` coverage:** Every `cargo test` run directly sweeps the `avx512` (on AVX-512 hosts), `avx2`, and `sse2` kernels against `portable.rs` and exercises every dispatch stub across cold init and each tier, supplemented by dedicated `--cfg faststrings_force_sse2`, `-C target-cpu=x86-64-v3`, and `-C target-cpu=x86-64-v4` test passes.
 - **Miri & Sanitizers:** Under `cargo +nightly miri test` and `-Zsanitizer=address` / `hwaddress` / `memory` (detected automatically in `build.rs`), all calls route cleanly to `src/portable.rs`.
 - **Hardening & kernel compatibility:**
-  - Every `x86_64` entry point starts with `endbr64` (Intel CET IBT) and executes `vzeroupper` on every exit that touches `ymm`.
+  - Every `x86_64` entry point starts with `endbr64` (Intel CET IBT). AVX2 kernels execute `vzeroupper` on every exit that touches `ymm`; AVX-512 kernels never touch `ymm0`–`ymm15`/`zmm0`–`zmm15`, so they need none.
   - Every `aarch64` entry point starts with `bti c` (`hint #34`) and never spills `x30` (PAC-RET compatible).
   - Zero `x86_64` red-zone usage (`-mno-red-zone`-safe for kernel/interrupt contexts) and automatic portable fallback when `sse2`/`neon` are disabled.
   - Zero libc symbol call-through, verified in release builds by `scripts/check_no_libc.sh`.
@@ -91,6 +94,7 @@ With `--features c-abi`, `faststrings` compiles into a self-contained native obj
 ```sh
 # 1. Build with C ABI exports
 #    Optional flags:
+#      x86_64 AVX-512 without dispatch stub: RUSTFLAGS="-C target-cpu=x86-64-v4"
 #      x86_64 AVX2 without dispatch stub: RUSTFLAGS="-C target-cpu=x86-64-v3"
 #      AArch64 Arm MTE granule safety:    --features c-abi,mte-safe
 cargo build --release --lib --features c-abi

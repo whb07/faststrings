@@ -1,6 +1,6 @@
 //! `x86_64` AVX-512 `memmem` tuned for short/medium/long needles with `O(n + m)` worst-case.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm17`, `zmm20`, `zmm24`, and `k1..k4`, `k7` only (zero `vzeroupper` needed):
+//! Uses `#[unsafe(naked)]` with `zmm16..zmm17`, `zmm20`, `zmm24`, and `k1..k5`, `k7` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `nlen == 0` returns `haystack` without dereferencing; `nlen > hlen` returns null.
 //! - `nlen == 1` tail-jumps directly to [`super::memchr`].
@@ -8,6 +8,11 @@
 //!   for 1-instruction `vpcmpnequb k4{k7}` verification (zero size branches, strictly in-bounds!).
 //! - `span <= 64`: 100% fault-suppressed masked ZMM 2-byte prefilter (eliminates scalar loop
 //!   for all tiny `span` `1..=64`!).
+//! - Masked-off lanes that land on another page (untouched, read-only, or unmapped) cost a
+//!   ~120 ns microcode assist even though they cannot fault, so every masked access first checks
+//!   exactly whether its 64B window crosses a 4 KiB boundary (`(p ^ (p + 63)) & 0x1000`). Cold
+//!   fallbacks: the needle is staged on the stack, the one-shot prefilter uses the windows
+//!   *ending* at `hay + span`, and candidates are verified with a scalar loop.
 //! - `span > 64`: 64B/iter ZMM `vpcmpeqb` + masked `vpcmpeqb` prefilter + overlapping final 64B
 //!   vector, with a 64-mismatch anti-quadratic budget into [`crate::twoway::memmem_twoway`].
 
@@ -65,12 +70,24 @@ pub unsafe extern "C" fn memmem(
         "mov r10, -1",
         "bzhi r10, r10, rcx",
         "kmovq k7, r10",
+        "lea r10d, [rdx + 63]",
+        "xor r10d, edx",
+        "test r10d, 0x1000",
+        "jne 17f",
         "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rdx]",
         "16:",
         "mov r11d, 64", // anti-quadratic false-positive budget
         "cmp rsi, 64",
         "ja 30f",
-        // `1 <= span <= 64`: one-shot fault-suppressed masked ZMM 2-byte prefilter!
+        // `1 <= span <= 64`: one-shot fault-suppressed masked ZMM 2-byte prefilter (cold `18:` if
+        // either 64B window crosses a 4 KiB boundary).
+        "lea eax, [rdi + 63]",
+        "xor eax, edi",
+        "lea r10d, [r8 + 63]",
+        "xor r10d, r8d",
+        "or eax, r10d",
+        "test eax, 0x1000",
+        "jne 18f",
         "mov r10, -1",
         "bzhi r10, r10, rsi",
         "kmovq k1, r10",
@@ -78,6 +95,7 @@ pub unsafe extern "C" fn memmem(
         "vpcmpeqb k3{{k1}}, zmm17, zmmword ptr [r8]",
         "kandq k3, k2, k3",
         "kmovq r9, k3",
+        "19:",
         "test r9, r9",
         "je 11f",
         "cmp rcx, 2",
@@ -87,9 +105,14 @@ pub unsafe extern "C" fn memmem(
         "21:",
         "tzcnt rax, r9",
         "add rax, rdi",
+        "lea r10d, [rax + 63]",
+        "xor r10d, eax",
+        "test r10d, 0x1000",
+        "jne 22f",
         "vpcmpnequb k4{{k7}}, zmm24, zmmword ptr [rax]",
         "kortestq k4, k4",
         "je 48f",
+        "211:",
         "blsr r9, r9",
         "jne 21b",
         "11:",
@@ -143,9 +166,14 @@ pub unsafe extern "C" fn memmem(
         "41:",
         "tzcnt rax, r9",
         "add rax, rdi",
+        "lea r10d, [rax + 63]",
+        "xor r10d, eax",
+        "test r10d, 0x1000",
+        "jne 42f",
         "vpcmpnequb k4{{k7}}, zmm24, zmmword ptr [rax]",
         "kortestq k4, k4",
         "je 48f",
+        "411:",
         "dec r11",
         "je 50f",
         "blsr r9, r9",
@@ -187,6 +215,69 @@ pub unsafe extern "C" fn memmem(
         "50:",
         "lea rsi, [rsi + rcx - 1]",
         "jmp {twoway_fn}",
+        // Cold: `nlen <= 64` needle whose 64B window crosses a 4 KiB boundary. Stage it on the
+        // stack (plain byte copies; `rsp` restored before continuing, no red zone) so the masked
+        // preload's masked-off lanes stay inside our own scratch.
+        ".p2align 4",
+        "17:",
+        "sub rsp, 64",
+        "xor r10d, r10d",
+        "170:",
+        "movzx eax, byte ptr [rdx + r10]",
+        "mov byte ptr [rsp + r10], al",
+        "inc r10",
+        "cmp r10, rcx",
+        "jb 170b",
+        "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rsp]",
+        "add rsp, 64",
+        "jmp 16b",
+        // Cold one-shot prefilter: compare the 64B windows ending at `hay + span` / `p2 + span`
+        // with only the top `span` lanes live (masked-off lanes stay on the crossing pointer's
+        // page), then shift the candidate mask back down to `hay`.
+        ".p2align 4",
+        "18:",
+        "mov r9d, 64",
+        "sub r9, rsi",
+        "mov r10, -1",
+        "shlx r10, r10, r9",
+        "kmovq k1, r10",
+        "vpcmpeqb k2{{k1}}, zmm16, zmmword ptr [rdi + rsi - 64]",
+        "vpcmpeqb k3{{k1}}, zmm17, zmmword ptr [r8 + rsi - 64]",
+        "kandq k3, k2, k3",
+        "kmovq r10, k3",
+        "shrx r9, r10, r9",
+        "jmp 19b",
+        // Cold scalar verify of candidate `rax` whose 64B window crosses a 4 KiB boundary
+        // (`22:` resumes the one-shot loop at `211:`, `42:` the main loop at `411:`).
+        ".p2align 4",
+        "22:",
+        "kmovq k5, r9",
+        "xor r10d, r10d",
+        "220:",
+        "movzx r9d, byte ptr [rdx + r10]",
+        "cmp byte ptr [rax + r10], r9b",
+        "jne 221f",
+        "inc r10",
+        "cmp r10, rcx",
+        "jb 220b",
+        "ret",
+        "221:",
+        "kmovq r9, k5",
+        "jmp 211b",
+        "42:",
+        "kmovq k5, r9",
+        "xor r10d, r10d",
+        "420:",
+        "movzx r9d, byte ptr [rdx + r10]",
+        "cmp byte ptr [rax + r10], r9b",
+        "jne 421f",
+        "inc r10",
+        "cmp r10, rcx",
+        "jb 420b",
+        "ret",
+        "421:",
+        "kmovq r9, k5",
+        "jmp 411b",
         memchr_fn = sym super::memchr,
         twoway_fn = sym crate::twoway::memmem_twoway,
     )

@@ -2,9 +2,16 @@
 //!
 //! Uses `#[unsafe(naked)]` with `ymm16`, `zmm16..zmm20`, and `k0..k1` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - `0..=32B` (~75% of fleet): fault-suppressed 256-bit EVEX `vmovdqu8 ymm16{k1}{z}` +
-//!   `vpcmpnequb k0{k1}` (halves cache-line splits vs 64B ZMM, C23 zero-length safe).
+//! - `n == 0` returns 0 without touching either pointer (C23 zero-length safe, including null).
+//! - `1..=32B` (~75% of fleet): fault-suppressed 256-bit EVEX `vmovdqu8 ymm16{k1}{z}` +
+//!   `vpcmpnequb k0{k1}` (halves cache-line splits vs 64B ZMM).
 //! - `33..=64B`: fault-suppressed masked 64B `vmovdqu8 zmm16{k1}{z}` + `vpcmpnequb k0{k1}`.
+//! - Masked-off lanes that land on another page (untouched, read-only, or unmapped) cost a
+//!   ~120 ns microcode assist even though they cannot fault, so both short tiers first check
+//!   exactly whether either forward window crosses a 4 KiB boundary
+//!   (`((p ^ (p + w - 1)) | (q ^ (q + w - 1))) & 0x1000`, no false positives) and, if so,
+//!   compare the 64B windows *ending* at `p + n` / `q + n` instead, whose masked-off lanes stay
+//!   on the crossing pointer's own page.
 //! - `65..=128B` (P85): early-exit `[0..64)` + tail `[n-64..n)`.
 //! - `129..=256B` (P90): early-exit `[0..64)` + `vporq`-fused `[+64]`, `[n-128]`, `[n-64]`.
 //! - `> 256B`: 256B/iter `vpxorq` + `vporq` + `vpternlogq(0xFE)` + `vptestmq` loop with exact
@@ -20,8 +27,18 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "endbr64",
         "cmp rdx, 32",
         "ja 20f",
-        // 0..=32 bytes (~75% of fleet): 256-bit EVEX halves cache-line splits vs 64B ZMM,
-        // fault-suppressed `vmovdqu8` + folded `vpcmpnequb` (C23 zero-length safe!).
+        "test rdx, rdx",
+        "je 9f",
+        // Exact page-cross check of both 32B forward windows (cold `60:` if either crosses).
+        "lea eax, [rdi + 31]",
+        "xor eax, edi",
+        "lea ecx, [rsi + 31]",
+        "xor ecx, esi",
+        "or eax, ecx",
+        "test eax, 0x1000",
+        "jne 60f",
+        // 1..=32 bytes (~75% of fleet): 256-bit EVEX halves cache-line splits vs 64B ZMM,
+        // fault-suppressed `vmovdqu8` + folded `vpcmpnequb`.
         "mov eax, -1",
         "bzhi eax, eax, edx",
         "kmovd k1, eax",
@@ -30,6 +47,9 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "kmovd eax, k0",
         "test eax, eax",
         "jne 40f",
+        "ret",
+        "9:",
+        "xor eax, eax",
         "ret",
         // Mismatch at `[rdi..rdi+64)` with non-zero mask in `rax` (32-bit zero-extended or 64-bit).
         ".p2align 4",
@@ -44,6 +64,13 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "20:",
         "cmp rdx, 64",
         "ja 21f",
+        "lea eax, [rdi + 63]",
+        "xor eax, edi",
+        "lea ecx, [rsi + 63]",
+        "xor ecx, esi",
+        "or eax, ecx",
+        "test eax, 0x1000",
+        "jne 60f",
         "mov rcx, -1",
         "bzhi rcx, rcx, rdx",
         "kmovq k1, rcx",
@@ -267,5 +294,21 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "lea rdi, [r8 - 128]",
         "lea rsi, [r9 - 128]",
         "jmp 40b",
+        // Cold `1..=64B` where a forward window crosses a 4 KiB boundary: compare the 64B windows
+        // ending at `a + n` / `b + n` with only the top `n` lanes live. The masked-off lanes
+        // `[p + n - 64, p)` stay on the crossing pointer's own page (its offset is `> 0xfc0`).
+        ".p2align 4",
+        "60:",
+        "mov ecx, 64",
+        "sub ecx, edx",
+        "mov r8, -1",
+        "shlx r8, r8, rcx",
+        "kmovq k1, r8",
+        "vmovdqu8 zmm16{{k1}}{{z}}, zmmword ptr [rsi + rdx - 64]",
+        "vpcmpnequb k0{{k1}}, zmm16, zmmword ptr [rdi + rdx - 64]",
+        "kmovq rax, k0",
+        "test rax, rax",
+        "jne 41b",
+        "ret",
     )
 }

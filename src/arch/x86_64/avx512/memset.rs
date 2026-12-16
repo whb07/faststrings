@@ -1,9 +1,11 @@
 //! `x86_64` AVX-512 `memset` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16` and `k1` only (zero `vzeroupper` needed, never `rep stosb`):
+//! Uses `#[unsafe(naked)]` with GPRs and `zmm16` only (zero `vzeroupper` needed, never `rep stosb`):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Direct GPR `vpbroadcastb zmm16, esi`.
-//! - `0..=64B` (~82% of fleet): branchless `bzhi` + masked `vmovdqu8 [rdi]{k1}, zmm16`.
+//! - `0..=32B` (~75% of fleet): `imul` byte splat + branchless 4x 8-byte GPR stores for
+//!   `8..=32B` (plus `0..=7B` size classes), stored tail-first / head-last.
+//! - `33..=64B`: direct GPR `vpbroadcastb zmm16, esi` + 2x overlapping EVEX `ymm16` stores.
+//! - No masked stores on any path (store-to-load forwarding and page-assist safe, see `memcpy`).
 //! - `65..=128B` (P85): 2x `vmovdqu64 zmm16`.
 //! - `129..=256B` (P90): 4x `vmovdqu64 zmm16`.
 //! - `257..=512B`: 8x `vmovdqu64 zmm16` (zero loop).
@@ -18,14 +20,50 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
     naked_asm!(
         "endbr64",
         "mov rax, rdi",
+        "cmp rdx, 32",
+        "ja 20f",
+        "movzx ecx, sil",
+        "movabs r8, 0x0101010101010101",
+        "imul rcx, r8",
+        "cmp rdx, 8",
+        "jb 10f",
+        // Branchless 8..=32 bytes (P50 & P80): 4 overlapping qwords, tail-first / head-last.
+        "lea r8, [rdx - 1]",
+        "shr r8, 1",
+        "and r8, 8",
+        "lea r9, [rdx - 8]",
+        "sub r9, r8",
+        "mov qword ptr [rdi + rdx - 8], rcx",
+        "mov qword ptr [rdi + r9], rcx",
+        "mov qword ptr [rdi + r8], rcx",
+        "mov qword ptr [rdi], rcx",
+        "ret",
+        ".p2align 4",
+        "10:",
+        "cmp rdx, 4",
+        "jb 11f",
+        "mov dword ptr [rdi + rdx - 4], ecx",
+        "mov dword ptr [rdi], ecx",
+        "ret",
+        "11:",
+        // 0..=3 bytes (`n == 0` touches nothing).
+        "test rdx, rdx",
+        "je 12f",
+        "mov r8, rdx",
+        "shr r8, 1",
+        "mov byte ptr [rdi + rdx - 1], cl",
+        "mov byte ptr [rdi + r8], cl",
+        "mov byte ptr [rdi], cl",
+        "12:",
+        "ret",
+        // > 32 bytes: ZMM broadcast; 33..=64 bytes use 2x overlapping EVEX `ymm16` stores.
+        ".p2align 4",
+        "20:",
         "vpbroadcastb zmm16, esi",
         "cmp rdx, 64",
         "ja 30f",
-        // 0..=64 bytes (~82% of fleet): 100% branchless masked ZMM store, zero `vzeroupper`.
-        "mov rcx, -1",
-        "bzhi rcx, rcx, rdx",
-        "kmovq k1, rcx",
-        "vmovdqu8 zmmword ptr [rdi]{{k1}}, zmm16",
+        "vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16",
+        "vmovdqu64 ymmword ptr [rdi], ymm16",
         "ret",
         // 65..=128 bytes (P85): 2x `vmovdqu64 zmm16`.
         ".p2align 4",

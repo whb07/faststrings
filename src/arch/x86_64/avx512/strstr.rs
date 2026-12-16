@@ -10,8 +10,14 @@
 //! - Runs a page-budgeted 64B/iter ZMM loop checking `NUL || (b0 && b1)` with `vpcmpeqb` +
 //!   `vptestnmb` + `kortestq` across `(p & 0xfff) <= 0xf80` (proving `[p..p+64)`, `[p+off..p+off+64)`,
 //!   and `[cand..cand+nlen)` all stay strictly inside the same 4 KiB page!).
+//! - The page-edge chunk (`(p & 0xfff) == 0xfc0`) and the cold page-cross entry apply the second
+//!   probe from the block's own `b1` mask shifted down by `off` (top `off` lanes, whose `b1` byte
+//!   lies in the next block, count as candidates), so a run of `needle[0]` at a page edge no
+//!   longer spends the whole false-positive budget, and no load ever touches the next page.
 //! - Candidate verification for `nlen <= 63` executes a single fault-suppressed `vpcmpnequb k3{k7}`
-//!   (zero scalar loop!), with a 64-mismatch anti-quadratic budget into [`crate::twoway::strstr_twoway`].
+//!   when the candidate's whole 64B window stays on its page (else a scalar loop, so masked-off
+//!   lanes never touch a neighbouring page), with a 64-mismatch anti-quadratic budget into
+//!   [`crate::twoway::strstr_twoway`].
 
 use core::arch::naked_asm;
 
@@ -97,11 +103,24 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add r8, 64",
         "sub edx, 64",
         "ja 30b",
-        // Page-edge 64B chunk (`(p & 0xfff) == 0xfc0`, `edx == 0`): load ONLY `[rdi]`!
+        // Page-edge 64B chunk (`(p & 0xfff) == 0xfc0`, `edx == 0`): load ONLY `[rdi]`! Lane `i`
+        // needs `b1` at byte `i + off`: take it from this block's `b1` mask shifted down by
+        // `off`, counting the top `off` lanes (their `b1` byte is on the next page) as matches.
         "60:",
         "vmovdqa64 zmm18, zmmword ptr [rdi]",
         "vptestnmb k1, zmm18, zmm18",
         "vpcmpeqb k2, zmm18, zmm16",
+        "vpcmpeqb k3, zmm18, zmm17",
+        "kmovq r9, k3",
+        "mov rcx, r8",
+        "sub rcx, rdi",
+        "shrx r9, r9, rcx",
+        "mov rax, -1",
+        "shrx rax, rax, rcx",
+        "not rax",
+        "or r9, rax",
+        "kmovq k3, r9",
+        "kandq k2, k2, k3",
         // Shared hit/NUL handler for both `30:` (`edx != 0`) and `60:` (`edx == 0`).
         "40:",
         "kmovq r9, k2",
@@ -138,10 +157,11 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add r8, 64",
         "mov edx, 0xfc0",
         "jmp 30b",
+        // Vector verify only if the whole 64B window `[cand, cand + 64)` stays on its page.
         "425:",
         "mov ecx, eax",
         "and ecx, 0xfff",
-        "add ecx, r10d",
+        "add ecx, 64",
         "cmp ecx, 4096",
         "jbe 422b",
         // Cold scalar verify (long needle `>= 64B` or candidate straddling 4 KiB page boundary).
@@ -186,7 +206,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "je 270f",
         "mov ecx, eax",
         "and ecx, 0xfff",
-        "add ecx, r10d",
+        "add ecx, 64",
         "cmp ecx, 4096",
         "ja 270f",
         "vpcmpnequb k3{{k7}}, zmm24, zmmword ptr [rax]",
@@ -216,8 +236,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kmovq r9, k4",
         "jmp 28b",
         // Cold page-edge needle (`(needle & 0xfff) > 0xfc0`): align down to 64B (strictly page-safe!).
-        // - If a NUL appears before page end (`rdx != 0`): entire needle fits on this page (`nlen <= 63`),
-        //   so fault-suppressed `vmovdqu8 zmm24{k7}{z}, [rsi]` safely preloads `zmm24` + `k7`!
+        // - If a NUL appears before page end (`rdx != 0`): the whole needle is on this page. Skip
+        //   the `zmm24` preload (a masked load there would touch the next page) and verify every
+        //   candidate with the scalar loop (`r10d = 0`).
         // - If no NUL before page end (`rdx == 0`): next page is guaranteed mapped, so `[rsi..rsi+64)` is safe!
         ".p2align 4",
         "12:",
@@ -232,11 +253,8 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "test rdx, rdx",
         "je 13b",
         "tzcnt r10, rdx", // `nlen` in `2..=62`
-        "mov r9, -1",
-        "bzhi r9, r9, r10",
-        "kmovq k7, r9",
-        "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rsi]",
         "lea r8d, [r10 - 1]",
+        "xor r10d, r10d",
         "jmp 14b",
         // Cold page-cross entry: `(hay & 0xfff) > 0xf80`.
         ".p2align 4",
@@ -248,7 +266,17 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "vmovdqa64 zmm18, zmmword ptr [rax]",
         "vptestnmb k1, zmm18, zmm18",
         "vpcmpeqb k2, zmm18, zmm16",
+        "vpcmpeqb k3, zmm18, zmm17",
         "kmovq r9, k2",
+        // Second probe from this block's own `b1` mask (`r8 = off` here; top `off` lanes count
+        // as matches), then shift both masks down to `hay`.
+        "kmovq rax, k3",
+        "shrx rax, rax, r8",
+        "mov rdx, -1",
+        "shrx rdx, rdx, r8",
+        "not rdx",
+        "or rax, rdx",
+        "and r9, rax",
         "kmovq rdx, k1",
         "shrx r9, r9, rcx",
         "shrx rdx, rdx, rcx",

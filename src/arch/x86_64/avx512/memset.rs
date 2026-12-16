@@ -2,8 +2,9 @@
 //!
 //! Uses `#[unsafe(naked)]` with GPRs and `zmm16` only (zero `vzeroupper` needed, never `rep stosb`):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - `0..=32B` (~75% of fleet): `imul` byte splat + branchless 4x 8-byte GPR stores for
-//!   `8..=32B` (plus `0..=7B` size classes), stored tail-first / head-last.
+//! - `n == 0` returns immediately without touching `dst`.
+//! - `1..=32B` (~75% of fleet): `imul` byte splat + branchless 4x 8-byte GPR stores for
+//!   `8..=32B` (plus `1..=7B` size classes), stored tail-first / head-last.
 //! - `33..=64B`: direct GPR `vpbroadcastb zmm16, esi` + 2x overlapping EVEX `ymm16` stores.
 //! - No masked stores on any path (store-to-load forwarding and page-assist safe, see `memcpy`).
 //! - `65..=128B` (P85): 2x `vmovdqu64 zmm16`.
@@ -20,6 +21,9 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
     naked_asm!(
         "endbr64",
         "mov rax, rdi",
+        // `n == 0` returns before any other branch (one not-taken branch for every other size).
+        "test rdx, rdx",
+        "je 12f",
         "cmp rdx, 32",
         "ja 20f",
         "movzx ecx, sil",
@@ -46,9 +50,7 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "mov dword ptr [rdi], ecx",
         "ret",
         "11:",
-        // 0..=3 bytes (`n == 0` touches nothing).
-        "test rdx, rdx",
-        "je 12f",
+        // 1..=3 bytes.
         "mov r8, rdx",
         "shr r8, 1",
         "mov byte ptr [rdi + rdx - 1], cl",

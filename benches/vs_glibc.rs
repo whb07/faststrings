@@ -1655,10 +1655,16 @@ fn bench_page_edge(stats: &mut Stats) {
     }
     let iters = 5_000;
     let scratch = unsafe { base.add(512) };
-    let (cpy_sf, cpy_lc): (MemcpyFn, MemcpyFn) = (faststrings::memcpy, libc_memcpy);
-    let (set_sf, set_lc): (MemsetFn, MemsetFn) = (faststrings::memset, libc_memset);
-    let (cmp_sf, cmp_lc): (MemcmpFn, MemcmpFn) = (faststrings::memcmp, libc_memcmp);
-    let (mem_sf, mem_lc): (MemmemFn, MemmemFn) = (faststrings::memmem, libc_memmem);
+    // `black_box` the function pointers: otherwise LLVM sees a direct call to the `memcpy` /
+    // `memset` / `memcmp` builtins with constant sizes and inlines or deletes the libc side.
+    let (cpy_sf, cpy_lc): (MemcpyFn, MemcpyFn) =
+        (black_box(faststrings::memcpy), black_box(libc_memcpy));
+    let (set_sf, set_lc): (MemsetFn, MemsetFn) =
+        (black_box(faststrings::memset), black_box(libc_memset));
+    let (cmp_sf, cmp_lc): (MemcmpFn, MemcmpFn) =
+        (black_box(faststrings::memcmp), black_box(libc_memcmp));
+    let (mem_sf, mem_lc): (MemmemFn, MemmemFn) =
+        (black_box(faststrings::memmem), black_box(libc_memmem));
 
     for &n in &[8usize, 24] {
         let edge = unsafe { guard.sub(n) };

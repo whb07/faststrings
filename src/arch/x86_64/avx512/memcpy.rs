@@ -2,7 +2,8 @@
 //!
 //! Uses `#[unsafe(naked)]` with GPRs and `ymm16..zmm23` only (zero `vzeroupper` needed, never `rep movsb`):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - `0..=32B` (~75% of fleet): branchless 4x 8-byte GPR copy for `8..=32B` (plus `0..=7B`
+//! - `n == 0` returns immediately without touching either pointer.
+//! - `1..=32B` (~75% of fleet): branchless 4x 8-byte GPR copy for `8..=32B` (plus `1..=7B`
 //!   size classes), stored tail-first / head-last.
 //! - `33..=64B`: 2x overlapping EVEX `vmovdqu64 ymm16/ymm17`.
 //! - No masked stores (`vmovdqu8 [mem]{k}`) on any path: a masked store cannot forward to a
@@ -22,6 +23,9 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
     naked_asm!(
         "endbr64",
         "mov rax, rdi",
+        // `n == 0` returns before any other branch (one not-taken branch for every other size).
+        "test rdx, rdx",
+        "je 12f",
         "cmp rdx, 32",
         "ja 20f",
         "cmp rdx, 8",
@@ -52,9 +56,7 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "mov dword ptr [rdi], ecx",
         "ret",
         "11:",
-        // 0..=3 bytes (`n == 0` touches neither pointer).
-        "test rdx, rdx",
-        "je 12f",
+        // 1..=3 bytes.
         "mov r8, rdx",
         "shr r8, 1",
         "movzx ecx, byte ptr [rsi]",

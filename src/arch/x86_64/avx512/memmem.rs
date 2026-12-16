@@ -1,6 +1,6 @@
 //! `x86_64` AVX-512 `memmem` tuned for short/medium/long needles with `O(n + m)` worst-case.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm17`, `zmm20`, `zmm24`, and `k1..k5`, `k7` only (zero `vzeroupper` needed):
+//! Uses `#[unsafe(naked)]` with `zmm16..zmm17`, `zmm20..zmm22`, `zmm24`, and `k1..k7` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `nlen == 0` returns `haystack` without dereferencing; `nlen > hlen` returns null.
 //! - `nlen == 1` tail-jumps directly to [`super::memchr`].
@@ -11,12 +11,19 @@
 //! - Masked-off lanes that land on another page (untouched, read-only, or unmapped) cost a
 //!   ~120 ns microcode assist even though they cannot fault, so every masked access first checks
 //!   exactly whether its 64B window crosses a 4 KiB boundary (`(p ^ (p + 63)) & 0x1000`). Cold
-//!   fallbacks: the needle is staged on the stack, the one-shot prefilter uses the windows
-//!   *ending* at `hay + span`, and candidates are verified with a scalar loop.
+//!   fallbacks: a page-edge needle is loaded from its aligned block and shifted into place with
+//!   `vpermw` (register-only, no store-forwarding round trip), the one-shot prefilter uses the
+//!   windows *ending* at `hay + span`, and candidates are verified with a scalar loop.
 //! - `span > 64`: 64B/iter ZMM `vpcmpeqb` + masked `vpcmpeqb` prefilter + overlapping final 64B
 //!   vector, with a 64-mismatch anti-quadratic budget into [`crate::twoway::memmem_twoway`].
 
 use core::arch::naked_asm;
+
+/// `0..32` as 16-bit words: `vpermw` index base for the page-edge needle shift.
+static WORD_IOTA: [u16; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31,
+];
 
 #[must_use]
 #[unsafe(naked)]
@@ -215,21 +222,50 @@ pub unsafe extern "C" fn memmem(
         "50:",
         "lea rsi, [rsi + rcx - 1]",
         "jmp {twoway_fn}",
-        // Cold: `nlen <= 64` needle whose 64B window crosses a 4 KiB boundary. Stage it on the
-        // stack (plain byte copies; `rsp` restored before continuing, no red zone) so the masked
-        // preload's masked-off lanes stay inside our own scratch.
+        // Cold: `nlen <= 64` needle whose 64B window crosses a 4 KiB boundary.
+        // - If the needle itself continues onto the next page, that page is readable (and the
+        //   unmasked lanes fault it in), so the plain masked preload cannot take an assist.
+        // - Otherwise the needle ends on its page: masked-load its 64B-aligned block (every lane
+        //   on this page, only needle bytes live), then shift it down by `ofs = needle & 63`
+        //   bytes in registers: two `vpermw` word permutes (indices `q + i`, `q + 1 + i`, with
+        //   `q = ofs >> 1`) merged by a `0`/`8`-bit word shift (`8 * (ofs & 1)`). Lanes past
+        //   `nlen` hold garbage but are masked off by `k7` in every verify.
         ".p2align 4",
         "17:",
-        "sub rsp, 64",
-        "xor r10d, r10d",
-        "170:",
-        "movzx eax, byte ptr [rdx + r10]",
-        "mov byte ptr [rsp + r10], al",
-        "inc r10",
-        "cmp r10, rcx",
-        "jb 170b",
-        "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rsp]",
-        "add rsp, 64",
+        "lea r10, [rdx + rcx - 1]",
+        "xor r10, rdx",
+        "test r10d, 0x1000",
+        "jne 171f",
+        "mov eax, edx",
+        "and eax, 63",
+        "mov r10, -1",
+        "bzhi r10, r10, rcx",
+        "shlx r10, r10, rax",
+        "kmovq k6, r10",
+        "mov r10, rdx",
+        "and r10, -64",
+        "vmovdqu8 zmm24{{k6}}{{z}}, zmmword ptr [r10]",
+        "mov r10d, eax",
+        "shr r10d, 1",
+        "vpbroadcastw zmm20, r10d",
+        "vpaddw zmm20, zmm20, zmmword ptr [rip + {iota}]",
+        "inc r10d",
+        "vpbroadcastw zmm21, r10d",
+        "vpaddw zmm21, zmm21, zmmword ptr [rip + {iota}]",
+        "vpermw zmm20, zmm20, zmm24",
+        "vpermw zmm21, zmm21, zmm24",
+        "and eax, 1",
+        "shl eax, 3",
+        "vmovd xmm22, eax",
+        "vpsrlw zmm20, zmm20, xmm22",
+        "neg eax",
+        "add eax, 16",
+        "vmovd xmm22, eax",
+        "vpsllw zmm21, zmm21, xmm22",
+        "vporq zmm24, zmm20, zmm21",
+        "jmp 16b",
+        "171:",
+        "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rdx]",
         "jmp 16b",
         // Cold one-shot prefilter: compare the 64B windows ending at `hay + span` / `p2 + span`
         // with only the top `span` lanes live (masked-off lanes stay on the crossing pointer's
@@ -280,5 +316,6 @@ pub unsafe extern "C" fn memmem(
         "jmp 411b",
         memchr_fn = sym super::memchr,
         twoway_fn = sym crate::twoway::memmem_twoway,
+        iota = sym WORD_IOTA,
     )
 }

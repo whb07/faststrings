@@ -2,14 +2,11 @@
 //!
 //! Uses `#[unsafe(naked)]` with `xmm16..zmm24` only (zero `vzeroupper` needed, never `rep movsb`):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - `0..=512B`: non-masked load-all-then-store-all tiers (inherently overlap-safe with ZERO
-//!   overlap branch and ZERO masked-store STLF stall on tight overlapping loops):
+//! - `0..=512B`: plain load-all-then-store-all tiers (overlap-safe with no overlap branch),
+//!   storing head-first (see `copy_33_512!`):
 //!   - `0..=15B`: pure GPR (2x qword / 2x dword / 3x byte).
 //!   - `16..=32B`: 2x `vmovdqu64 xmm16/17`.
-//!   - `33..=64B`: 2x `vmovdqu64 ymm16/17`.
-//!   - `65..=128B` (P85): 2x `vmovdqu64 zmm16/17`.
-//!   - `129..=256B` (P90): 4x `vmovdqu64 zmm16..19`.
-//!   - `257..=512B`: 8x `vmovdqu64 zmm16..23`.
+//!   - `33..=512B`: shared with `memcpy` via `copy_33_512!` (2x `ymm`, then 2x / 4x / 8x `zmm`).
 //! - `> 512B`: unsigned `(dst - src) < n` check selects 64B-aligned 256B/iter forward or
 //!   backward ZMM loop with pre-saved head and tail vectors.
 
@@ -27,7 +24,7 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "jb 11f",
         "cmp rdx, 16",
         "jb 10f",
-        // 16..=32 bytes: 2x `vmovdqu64 xmm` (overlap-safe, zero `vzeroupper`, zero masked STLF).
+        // 16..=32 bytes: 2x `vmovdqu64 xmm` (overlap-safe: both loads before either store).
         "vmovdqu64 xmm16, xmmword ptr [rsi]",
         "vmovdqu64 xmm17, xmmword ptr [rsi + rdx - 16]",
         "vmovdqu64 xmmword ptr [rdi], xmm16",
@@ -63,62 +60,7 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "mov byte ptr [rdi + rdx - 1], sil",
         "13:",
         "ret",
-        // 33..=64 bytes: 2x `vmovdqu64 ymm` (load-all-then-store-all, zero `vzeroupper`).
-        ".p2align 4",
-        "20:",
-        "cmp rdx, 64",
-        "ja 30f",
-        "vmovdqu64 ymm16, ymmword ptr [rsi]",
-        "vmovdqu64 ymm17, ymmword ptr [rsi + rdx - 32]",
-        "vmovdqu64 ymmword ptr [rdi], ymm16",
-        "vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm17",
-        "ret",
-        // 65..=128 bytes (P85): 2x `vmovdqu64 zmm`.
-        ".p2align 4",
-        "30:",
-        "cmp rdx, 128",
-        "ja 40f",
-        "vmovdqu64 zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [rsi + rdx - 64]",
-        "vmovdqu64 zmmword ptr [rdi], zmm16",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm17",
-        "ret",
-        // 129..=256 bytes (P90): 4x `vmovdqu64 zmm`.
-        ".p2align 4",
-        "40:",
-        "cmp rdx, 256",
-        "ja 45f",
-        "vmovdqu64 zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [rsi + 64]",
-        "vmovdqu64 zmm18, zmmword ptr [rsi + rdx - 128]",
-        "vmovdqu64 zmm19, zmmword ptr [rsi + rdx - 64]",
-        "vmovdqu64 zmmword ptr [rdi], zmm16",
-        "vmovdqu64 zmmword ptr [rdi + 64], zmm17",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm18",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm19",
-        "ret",
-        // 257..=512 bytes: 8x `vmovdqu64 zmm` load-all-then-store-all (inherently overlap-safe!).
-        ".p2align 4",
-        "45:",
-        "cmp rdx, 512",
-        "ja 50f",
-        "vmovdqu64 zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [rsi + 64]",
-        "vmovdqu64 zmm18, zmmword ptr [rsi + 128]",
-        "vmovdqu64 zmm19, zmmword ptr [rsi + 192]",
-        "vmovdqu64 zmm20, zmmword ptr [rsi + rdx - 256]",
-        "vmovdqu64 zmm21, zmmword ptr [rsi + rdx - 192]",
-        "vmovdqu64 zmm22, zmmword ptr [rsi + rdx - 128]",
-        "vmovdqu64 zmm23, zmmword ptr [rsi + rdx - 64]",
-        "vmovdqu64 zmmword ptr [rdi], zmm16",
-        "vmovdqu64 zmmword ptr [rdi + 64], zmm17",
-        "vmovdqu64 zmmword ptr [rdi + 128], zmm18",
-        "vmovdqu64 zmmword ptr [rdi + 192], zmm19",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 256], zmm20",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 192], zmm21",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm22",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm23",
-        "ret",
+        copy_33_512!(head_first),
         // > 512 bytes: unsigned `(dst - src) < n` selects backward overlap path.
         ".p2align 4",
         "50:",

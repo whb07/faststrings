@@ -10,10 +10,11 @@ A pre-merge review found no correctness bugs (full test matrix, ~545M guard-page
 The revision (same branch):
 
 - Removes **every** masked store. `memcpy`/`memset <= 64B` use branchless overlapping GPR stores (`8..=32B`) and EVEX `ymm16`/`ymm17` (`33..=64B`); `memccpy` and `strcpy`/`stpcpy` short copies use the same exact-length copy; `strcpy`/`stpcpy` tiers 2.5/3 finish with one plain 64B copy ending at the NUL (at least 64 string bytes always precede it; the cold page-cross path now re-enters Tier 1); `strncpy`/`stpncpy <= 64B` store the head from the NUL-padded register and the tail from a NUL-masked *load* of the same page-safe window, and pad with plain size-class stores. Short overlapping stores go tail-first / head-last so a read at `dst` always forwards from one store (this also removes the n=12 stall that AVX2 and glibc both have).
-- Guards every masked load with an exact page-window check (`(p ^ (p + w - 1)) & 0x1000`) and an assist-free cold path: `memcmp` (plus an `n == 0` early return) compares windows ending at `p + n`; `memmem` loads a page-edge needle from its aligned 64B block and shifts it into place in registers (two `vpermw` + a word shift; no VBMI, no stack round trip), runs its one-shot prefilter on windows ending at `hay + span`, and verifies page-edge candidates with a scalar loop; `strstr` verifies page-edge candidates (and page-edge needles) with its scalar loop.
+- Guards every masked load with an exact page-window check (`(p ^ (p + w - 1)) & 0x1000`) and an assist-free cold path: `memcmp` (plus an `n == 0` early return) tail-calls the AVX2 kernel, which uses no masks; `memmem` loads a page-edge needle from its aligned 64B block and shifts it into place in registers (two `vpermw` + a word shift; no VBMI, no stack round trip), runs its one-shot prefilter on windows ending at `hay + span`, and verifies page-edge candidates with a scalar loop; `strstr` verifies page-edge candidates (and page-edge needles) with its scalar loop.
 - `memcpy`/`memset` return for `n == 0` before any other branch (also 4% faster on a fleet-shaped `<= 64B` mix in a same-binary A/B: the old layout took three taken branches for `n == 0`).
 - Fixes a `strstr` regression: the page-edge chunk and the cold page-cross entry checked only `needle[0]`, so one 64B run of `needle[0]` at a page boundary spent the whole false-positive budget (1,000-byte run of spaces at offset `0xfc0`, needle `" x"`: 2,653 ns vs AVX2 59 ns). Both now apply the second probe byte from the block's own match mask shifted by `off` (top `off` lanes count as candidates), without touching the next page.
-- Fixes a flaky unit test: backend sweeps reach the dispatch stubs through the Two-Way fallback, racing `dispatch_stubs_all_tiers_and_cold_init`; the two are now serialized.
+- Fixes a flaky unit test: backend sweeps reach the dispatch stubs through the Two-Way fallback and raced `dispatch_stubs_all_tiers_and_cold_init`, which mutated the process-wide `CPU_TIER`. The test now sweeps test-only copies of the stubs bound to their own tier byte (warm at every reachable tier, then cold), so production state is never touched.
+- `memcpy`/`memmove` share one `33..=512B` block (`copy_33_512!`), which keeps each kernel's measured store order: `memcpy` stores the `33..=64B` tail first, `memmove` stores head-first (head-last stores at every size made tight overlapping `memmove` loops 1.1–1.35x slower at `64..=512B` on Zen 4). `memcmp`'s cold page-cross path for `<= 64B` now tail-calls the AVX2 kernel (+0.7 ns on that path on Zen 4, still ~90x faster than glibc's 275 ns there).
 - Adds the missing cases to `vs_glibc`: "+ read dst" fleet traces for the copying functions and page-edge / null `n == 0` fixed cases.
 
 Revised results (`vs_glibc`, new 50-workload / 595-case harness, Xeon 8481C, glibc 2.39, pinned core, interleaved runs):
@@ -28,9 +29,10 @@ Revised results (`vs_glibc`, new 50-workload / 595-case harness, Xeon 8481C, gli
 
 - Every "+ read dst" workload went from a loss vs glibc to a win (e.g. `memcpy` 9.55 -> 5.33 ns, glibc 7.47; `strcpy` 9.88 -> 5.70 ns, glibc 5.91), and every page-edge / null case dropped to 1.7–2.6 ns (`memmem` 4.5–9.5 ns). glibc in the same cases: 2.9–3.8 ns for `memcpy`/`memset` and `memcpy(NULL, NULL, 0)`, 23 ns for `memmem` with a page-edge haystack, and 111–263 ns for `memset(NULL, 0, 0)`, `memcmp`, and `memmem` with a page-edge needle (all measured with `black_box`ed function pointers; an earlier harness let LLVM delete the libc call for `n == 0`).
 - The cost is plain back-to-back short copies: e.g. `memset` fleet 2.25 -> 2.63 ns and `memccpy` hit 2.99 -> 3.55 ns, still ahead of AVX2 (3.08 / 4.13 ns) and glibc (2.91 / 8.10 ns). `strcpy`/`stpcpy` were restructured to a 32B-first scan (one size branch for `<= 31B`) to stay ahead of AVX2 and glibc (4.33 / 4.51 ns vs AVX2 4.46 / 4.80 ns, glibc 4.47 / 4.76 ns).
-- Remaining fleet losses vs glibc are all in functions this revision did not touch and were already marginal: `strcmp`/`strncmp` (0.97–0.98x), and `memrchr`/`strchrnul`, which run AVX2 by design. Single-binary comparisons of sub-3 ns workloads move by up to ~15% from code layout alone, so compare raw ns across builds.
+- Remaining fleet losses vs glibc are all in functions this revision did not touch and were already marginal: `strcmp`/`strncmp` (0.97–0.98x), and `memrchr`/`strchrnul`, which run AVX2 by design. Comparing different bench binaries, code layout alone moves sub-3 ns workloads (glibc's included) by up to ~30%, so compare raw `faststrings` ns across builds.
 - Golden Cove store forwarding, measured: a 512-bit store forwards only to loads within its low 32 bytes, while a 256-bit store forwards to any 8-byte-aligned load inside it. So reads of bytes 32..63 of any 64B store issued right after `memcpy`/`memset` of `65B+` wait for the store to commit (~10 ns dependent latency vs ~4.7 ns). glibc 2.39 (`zmm` stores) behaves the same; the AVX2 kernels (`ymm` stores) do not. Switching the `65..=128B` path to 4x `ymm` stores removes it but costs ~0.67 ns (~25%) per back-to-back call in that size class, so it is left as a tuning decision.
-- A `memmem` needle that ends within 64B of a page end costs ~1–4 ns extra per call (register shift); and the AVX-512 tier is selected on any CPU with the required features, but it has only been benchmarked on Sapphire Rapids (Skylake-SP/Cascade Lake/Ice Lake lower clocks for 512-bit code, and Zen 4 is unmeasured).
+- Zen 4 (EPYC 9B14) follow-up: copy-then-read of 33–256B strings was 0.6–1.3 ns behind glibc because unaligned reads of `src` sharing page offsets with the previous call's `dst` stores were held behind those stores (4 KiB aliasing). `strcpy`/`stpcpy` now scan bytes 32..63 as a 32B-aligned block relative to `src & -32` (glibc's shape) and finish the first 64B block with two 32B copies: 40–256B dependent read 7.1–7.5 -> 5.7–6.7 ns on Zen 4 (glibc 6.0–7.0), unchanged on Sapphire Rapids (4.7 ns). The fleet copy-then-read workload on Zen 4 still trails glibc by ~5% (`strcpy` 7.9 vs 7.5 ns); that remainder comes from the long-string tail, not this path.
+- A `memmem` needle that ends within 64B of a page end costs ~1–4 ns extra per call (register shift); and the AVX-512 tier is selected on any CPU with the required features. It has been benchmarked on Sapphire Rapids and Zen 4 (EPYC 9B14: `x86-64-v4` fleet 1.41x vs glibc against 1.33x for AVX2), but not on Skylake-SP/Cascade Lake/Ice Lake, which lower clocks for 512-bit code.
 
 ---
 
@@ -40,7 +42,7 @@ We designed, implemented, microarchitecturally tuned, and audited hand-written `
 
 Following the strict acceptance bar — **keep an AVX-512 kernel if and only if it clearly trounces the existing AVX2 implementation across realistic mixed-size fleet traces and fixed-size sweeps (`0..=4096B`)** — we evaluated all 23 routines, **kept 21**, and **pruned 2 (`memrchr`, `strchrnul`)** back to zero-overhead AVX2 dispatch.
 
-### Headline Results (`vs_glibc`, pinned to idle core 2)
+### Headline Results (original submission, pre-revision: 43-workload / 577-case harness, masked-store kernels)
 
 | Build Mode | Wins / Ties / Losses (577 cases) | Fleet Geomean vs glibc (3x stability) | Fixed Geomean vs glibc |
 |---|---:|---:|---:|
@@ -63,7 +65,7 @@ Following the strict acceptance bar — **keep an AVX-512 kernel if and only if 
 - **System libc:** Ubuntu GLIBC 2.39 (`Linux 7.0.0-1021-gcp`, Ubuntu 24.04).
 - **Toolchain:** `rustc 1.100.1` / `cargo 1.100.1`.
 - **Benchmarking Harness:** `benches/vs_glibc.rs` pinned to idle physical core 2 (`taskset -c 2`), interleaved 7-sample medians through `black_box`ed `extern "C"` function pointers, covering:
-  - Empirical mixed-size fleet traces (43 fleet workloads; P50 = 8–16B, P80 = 24–32B, P85 = 64–128B, P90 = 128–256B, 10% tail to 4 KiB) that defeat size-class branch predictors.
+  - Empirical mixed-size fleet traces (43 fleet workloads in the original harness, 50 after the revision added "+ read dst" traces; P50 = 8–16B, P80 = 24–32B, P85 = 64–128B, P90 = 128–256B, 10% tail to 4 KiB) that defeat size-class branch predictors.
   - Fixed-size sweeps `0..=4096B` (aligned & unaligned, hit & miss, equal & mismatch, overlapping & disjoint, short & long needles/charsets).
   - Final fleet metrics verified across **3 consecutive runs** per mode (`v4`, `v3`, `generic`), showing `<= 0.01x` run-to-run variance.
 
@@ -91,7 +93,7 @@ Tuning on real Sapphire Rapids silicon surfaced six high-impact findings that di
    - We A/B-tested **hybrid VEX-short (`ymm0..4`, `vpmovmskb`) + EVEX-wide (`zmm16..23`)** kernels on `strchr`, `strchrnul`, `memrchr`, `strcmp`, and `strncmp`. On Sapphire Rapids, mixing VEX + EVEX + `vzeroupper` inside one function degraded `32B..256B` throughput across all 5 functions (`strchrnul` dropped from `19W/4T/2L` to `6W/13T/6L`; `memrchr` dropped from `24W/1T/0L` to `16W/6T/3L`; overall `v4` fell from `522W/15L` to `486W/19L`). Pure EVEX `zmm16..31` won decisively everywhere it was kept.
 2. **Golden Cove Masked-Store STLF Trap (`memmove`):**
    - Masked `vmovdqu8 [rdi]{k1}, zmm16` cannot store-to-load forward to a subsequent overlapping load, causing a ~24-cycle (`8.10 ns`) replay stall in overlapping `memmove` loops even at `n = 0`.
-   - **Original fix (superseded, see section 0):** Use masked `vmovdqu8` stores exclusively for disjoint writes (`memcpy`, `memset`, `strcpy`, `stpcpy`, `strncpy`, `stpncpy`, `memccpy`). The same stall hits the *caller* whenever it reads `dst` after the call, which back-to-back benchmark loops never do, so the revision removed every masked store. For `memmove`, use non-masked load-all-then-store-all (`GPR` `0..15B`, 2x `xmm16/17` `16..32B`, 2x `ymm16/17` `33..64B`, 2x/4x/8x `zmm16..23` `65..512B`, 256B/iter ZMM loops `> 512B`), eliminating all 7 AVX2 losses (`11W/14T/0L`).
+   - The original kernels used masked stores for all other (disjoint) writes; that was reversed in the revision (section 0), because the same stall hits the caller whenever it reads `dst` after the call. `memmove` keeps non-masked load-all-then-store-all tiers (`GPR` `0..15B`, 2x `xmm16/17` `16..32B`, 2x `ymm16/17` `33..64B`, 2x/4x/8x `zmm16..23` `65..512B`, 256B/iter ZMM loops `> 512B`), which removed all 7 of its AVX2 losses (`11W/14T/0L`).
 3. **512-bit Port 0 vs. Port 5 Balancing:**
    - On Golden Cove, 512-bit `vpminub`, `korq`, `kortestq`, and `kmovq` contend on Port 0, while `vpcmpeqb k` and `vptestmb`/`vptestnmb` execute on Port 5; `vmovdqa64 reg, reg` is 0-cycle renamer-eliminated.
    - Balancing P0/P5 unlocked +30–60% 4 KiB throughput gains:
@@ -182,9 +184,9 @@ Routing both directly to `avx2::{memrchr, strchrnul}` via `dispatch_stub!(@tier2
 
 ---
 
-## 7. Verification & Hardening Matrix
+## 7. Verification & Hardening Matrix (original submission)
 
-All checks passed with zero failures and zero warnings:
+Test counts below are from the original submission; the revision's verification is summarized in section 0. All checks passed with zero failures and zero warnings:
 
 | Check | Scope / Command | Result |
 |---|---|---|

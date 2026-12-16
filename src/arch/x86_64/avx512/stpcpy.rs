@@ -4,7 +4,7 @@ impl_strcpy_kernel!(
     fn_name = stpcpy,
     entry_ret = "",
     tier1_ret = "lea rax, [rdi + rcx]",
-    tier2_ret = "lea rax, [rdi + rcx + 32]",
+    tier2_ret = "lea rax, [rcx + r8 + 31]",
     tail_ret = "lea rax, [rcx + r8 + 63]",
     cold_ret = "mov rax, rdi",
 );

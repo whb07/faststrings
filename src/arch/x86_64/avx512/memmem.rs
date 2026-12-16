@@ -6,14 +6,11 @@
 //! - `nlen == 1` tail-jumps directly to [`super::memchr`].
 //! - `nlen <= 64`: preloads needle into `zmm24` with fault-suppressed `vmovdqu8 zmm24{k7}{z}`
 //!   for 1-instruction `vpcmpnequb k4{k7}` verification (zero size branches, strictly in-bounds!).
-//! - `span <= 64`: 100% fault-suppressed masked ZMM 2-byte prefilter (eliminates scalar loop
-//!   for all tiny `span` `1..=64`!).
-//! - Masked-off lanes that land on another page (untouched, read-only, or unmapped) cost a
-//!   ~120 ns microcode assist even though they cannot fault, so every masked access first checks
-//!   exactly whether its 64B window crosses a 4 KiB boundary (`(p ^ (p + 63)) & 0x1000`). Cold
-//!   fallbacks: a page-edge needle is loaded from its aligned block and shifted into place with
-//!   `vpermw` (register-only, no store-forwarding round trip), the one-shot prefilter uses the
-//!   windows *ending* at `hay + span`, and candidates are verified with a scalar loop.
+//! - `span <= 64`: one-shot fault-suppressed masked ZMM 2-byte prefilter (no scalar loop).
+//! - Every masked access first checks exactly whether its 64B window crosses a 4 KiB boundary
+//!   (see the module docs). Cold fallbacks: a page-edge needle is loaded from its aligned block
+//!   and shifted into place with `vpermw` (register-only), the one-shot prefilter uses the
+//!   windows *ending* at `hay + span`, and page-edge candidates are verified with a scalar loop.
 //! - `span > 64`: 64B/iter ZMM `vpcmpeqb` + masked `vpcmpeqb` prefilter + overlapping final 64B
 //!   vector, with a 64-mismatch anti-quadratic budget into [`crate::twoway::memmem_twoway`].
 

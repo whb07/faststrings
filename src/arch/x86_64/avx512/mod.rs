@@ -4,19 +4,152 @@
 //! All kernels avoid `ymm0..15`/`zmm0..15` entirely (using `xmm16..zmm31` and opmask registers
 //! `k0..k7`, plus 128-bit `xmm1` for `vpcmpistri` in `strspn`/`strcspn`/`strpbrk`, which leaves
 //! upper bits zero), so they require zero `vzeroupper` instructions on exit.
+//!
+//! Memory-access rules shared by every kernel here (measured on Sapphire Rapids and Zen 4):
+//! - No masked stores (`vmovdqu8 [mem]{k}`). A masked store cannot forward to the caller's later
+//!   loads of `dst` (~5 ns per call), and masked-off lanes that touch an unmapped, untouched, or
+//!   read-only page (e.g. copy-on-write after `fork`) take a ~100–160 ns microcode assist.
+//! - Masked loads/compares only inside a window proven to stay on one 4 KiB page
+//!   (`(p ^ (p + w - 1)) & 0x1000`), with an assist-free cold path otherwise; never with `k = 0`
+//!   on a possibly-null pointer.
+//! - Overlapping short stores in `memcpy`/`memset`/the string copies run tail-first /
+//!   head-last, so a caller's later load of `dst[0..8)` forwards from one store that covers it
+//!   from offset 0. `memmove` stores head-first instead (see `copy_33_512!`).
+
+/// `33..=512B` tiers shared by `memcpy` and `memmove`: entered at local label `20` with
+/// `rdx > 32`, continuing at the caller's local label `50` for `rdx > 512`. Every tier loads all
+/// its vectors before storing any (so overlapping `memmove` is safe), then stores head-first.
+/// The argument orders only the two `33..=64B` stores: `head_last` (`memcpy`) stores the tail
+/// first, so a caller's later load of `dst[0..8)` forwards from the one store that covers it
+/// even when the tail store overlaps it (`n < 40`); `head_first` (`memmove`) keeps a following
+/// call's loads of an overlapping `src` behind the earliest store, which measured faster in
+/// tight overlapping loops on Zen 4 (head-last at every size was 1.1–1.35x slower for `64..=512B`).
+macro_rules! copy_33_512 {
+    (head_last) => {
+        copy_33_512!(@
+            "vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm17\n",
+            "vmovdqu64 ymmword ptr [rdi], ymm16\n"
+        )
+    };
+    (head_first) => {
+        copy_33_512!(@
+            "vmovdqu64 ymmword ptr [rdi], ymm16\n",
+            "vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm17\n"
+        )
+    };
+    (@ $ymm_store_1:literal, $ymm_store_2:literal) => {
+        concat!(
+            ".p2align 4\n",
+            "20:\n",
+            "cmp rdx, 64\n",
+            "ja 30f\n",
+            "vmovdqu64 ymm16, ymmword ptr [rsi]\n",
+            "vmovdqu64 ymm17, ymmword ptr [rsi + rdx - 32]\n",
+            $ymm_store_1,
+            $ymm_store_2,
+            "ret\n",
+            ".p2align 4\n",
+            "30:\n",
+            "cmp rdx, 128\n",
+            "ja 40f\n",
+            "vmovdqu64 zmm16, zmmword ptr [rsi]\n",
+            "vmovdqu64 zmm17, zmmword ptr [rsi + rdx - 64]\n",
+            "vmovdqu64 zmmword ptr [rdi], zmm16\n",
+            "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm17\n",
+            "ret\n",
+            ".p2align 4\n",
+            "40:\n",
+            "cmp rdx, 256\n",
+            "ja 45f\n",
+            "vmovdqu64 zmm16, zmmword ptr [rsi]\n",
+            "vmovdqu64 zmm17, zmmword ptr [rsi + 64]\n",
+            "vmovdqu64 zmm18, zmmword ptr [rsi + rdx - 128]\n",
+            "vmovdqu64 zmm19, zmmword ptr [rsi + rdx - 64]\n",
+            "vmovdqu64 zmmword ptr [rdi], zmm16\n",
+            "vmovdqu64 zmmword ptr [rdi + 64], zmm17\n",
+            "vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm18\n",
+            "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm19\n",
+            "ret\n",
+            ".p2align 4\n",
+            "45:\n",
+            "cmp rdx, 512\n",
+            "ja 50f\n",
+            "vmovdqu64 zmm16, zmmword ptr [rsi]\n",
+            "vmovdqu64 zmm17, zmmword ptr [rsi + 64]\n",
+            "vmovdqu64 zmm18, zmmword ptr [rsi + 128]\n",
+            "vmovdqu64 zmm19, zmmword ptr [rsi + 192]\n",
+            "vmovdqu64 zmm20, zmmword ptr [rsi + rdx - 256]\n",
+            "vmovdqu64 zmm21, zmmword ptr [rsi + rdx - 192]\n",
+            "vmovdqu64 zmm22, zmmword ptr [rsi + rdx - 128]\n",
+            "vmovdqu64 zmm23, zmmword ptr [rsi + rdx - 64]\n",
+            "vmovdqu64 zmmword ptr [rdi], zmm16\n",
+            "vmovdqu64 zmmword ptr [rdi + 64], zmm17\n",
+            "vmovdqu64 zmmword ptr [rdi + 128], zmm18\n",
+            "vmovdqu64 zmmword ptr [rdi + 192], zmm19\n",
+            "vmovdqu64 zmmword ptr [rdi + rdx - 256], zmm20\n",
+            "vmovdqu64 zmmword ptr [rdi + rdx - 192], zmm21\n",
+            "vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm22\n",
+            "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm23\n",
+            "ret",
+        )
+    };
+}
+
+/// Exact-length copy of `rcx` bytes (`8..=32` falls through, `1..=7` via local labels `91`/`92`)
+/// from `rsi` to `rdi`, emitted right after the caller's `cmp rcx, 8` (`rax` preserved; clobbers
+/// `rcx`, `rdx`, `rsi`, `r8`..`r11`). `8..=32` is branchless with 4 overlapping qwords, stored
+/// tail-first / head-last so a caller's later load of `dst[0..8)` forwards from one store.
+macro_rules! copy_upto_32 {
+    () => {
+        concat!(
+            "jb 91f\n",
+            "lea r8, [rcx - 1]\n",
+            "shr r8, 1\n",
+            "and r8, 8\n",
+            "lea r9, [rcx - 8]\n",
+            "sub r9, r8\n",
+            "mov rdx, qword ptr [rsi]\n",
+            "mov r10, qword ptr [rsi + r8]\n",
+            "mov r11, qword ptr [rsi + r9]\n",
+            "mov rsi, qword ptr [rsi + rcx - 8]\n",
+            "mov qword ptr [rdi + rcx - 8], rsi\n",
+            "mov qword ptr [rdi + r9], r11\n",
+            "mov qword ptr [rdi + r8], r10\n",
+            "mov qword ptr [rdi], rdx\n",
+            "ret\n",
+            "91:\n",
+            "cmp rcx, 4\n",
+            "jb 92f\n",
+            "mov edx, dword ptr [rsi]\n",
+            "mov r8d, dword ptr [rsi + rcx - 4]\n",
+            "mov dword ptr [rdi + rcx - 4], r8d\n",
+            "mov dword ptr [rdi], edx\n",
+            "ret\n",
+            "92:\n",
+            "mov r8, rcx\n",
+            "shr r8, 1\n",
+            "movzx edx, byte ptr [rsi]\n",
+            "movzx r9d, byte ptr [rsi + r8]\n",
+            "movzx r10d, byte ptr [rsi + rcx - 1]\n",
+            "mov byte ptr [rdi + rcx - 1], r10b\n",
+            "mov byte ptr [rdi + r8], r9b\n",
+            "mov byte ptr [rdi], dl\n",
+            "ret",
+        )
+    };
+}
 
 /// Shared AVX-512 `strcpy` / `stpcpy` kernel generator.
 ///
 /// Uses Tier 1 (`0..31B`) one-shot unaligned 32B EVEX `ymm16` scan + exact-length copy of
-/// `nul + 1` bytes (one size branch: branchless 4x GPR for `8..=32B`), Tier 2 (`32..63B`) a
-/// second 32B scan + 2x overlapping `ymm` stores ending at the NUL, Tier 2.5 (`64..319B`) 4x
+/// `nul + 1` bytes (one size branch: branchless 4x GPR for `8..=32B`), Tier 2 (`32..~63B`) one
+/// 32B-aligned block scan (relative to `src & -32`) + a 32B copy ending at the NUL, Tier 2.5 (`64..319B`) 4x
 /// 64B-aligned scan+copy, Tier 3 (`>= 320B`) 256B/iter P0/P5-balanced fused scan+copy, and a
 /// cold page-cross byte loop that re-enters Tier 1 at the next page boundary.
 ///
-/// No path uses a masked store: a masked `vmovdqu8 [mem]{k}` cannot forward to the caller's
-/// later loads of `dst`, and its masked-off lanes take a microcode assist on untouched,
-/// read-only, or unmapped neighbouring pages. Tiers 2.5/3 instead finish with one plain 64B
-/// copy ending at the NUL, which is in bounds because at least 64 string bytes precede it.
+/// Tiers 2.5/3 finish with a plain copy ending at the NUL: 64B where at least 64 NUL-free string
+/// bytes precede it, and two 32B pieces for Tier 2.5 block 0, which may sit only 33 bytes past
+/// `src`.
 macro_rules! impl_strcpy_kernel {
     (
         fn_name = $fn_name:ident,
@@ -37,7 +170,7 @@ macro_rules! impl_strcpy_kernel {
                 "cmp ecx, 0xfc0",
                 "ja 80f",
                 // Tier 1: bytes 0..31 (~75% of fleet), also re-entered from the cold path at a
-                // 4 KiB boundary (so Tier 2.5/3 always have >= 64 string bytes before any NUL).
+                // 4 KiB boundary, so Tiers 2..3 always start from a proven NUL-free 32B head.
                 // `[rsi..rsi+64)` is proven within one 4 KiB page for Tiers 1 and 2.
                 "5:",
                 "vmovdqu64 ymm16, ymmword ptr [rsi]",
@@ -48,71 +181,47 @@ macro_rules! impl_strcpy_kernel {
                 "tzcnt ecx, edx",
                 $tier1_ret,
                 "inc ecx",
-                // Exact-length copy of `rcx` (`1..=32`) bytes from `rsi` to `rdi` (`rax`
-                // preserved), stores tail-first / head-last.
                 "cmp ecx, 8",
-                "jb 91f",
-                "lea r8, [rcx - 1]",
-                "shr r8, 1",
-                "and r8, 8",
-                "lea r9, [rcx - 8]",
-                "sub r9, r8",
-                "mov rdx, qword ptr [rsi]",
-                "mov r10, qword ptr [rsi + r8]",
-                "mov r11, qword ptr [rsi + r9]",
-                "mov rsi, qword ptr [rsi + rcx - 8]",
-                "mov qword ptr [rdi + rcx - 8], rsi",
-                "mov qword ptr [rdi + r9], r11",
-                "mov qword ptr [rdi + r8], r10",
-                "mov qword ptr [rdi], rdx",
-                "ret",
-                "91:",
-                "cmp rcx, 4",
-                "jb 92f",
-                "mov edx, dword ptr [rsi]",
-                "mov r8d, dword ptr [rsi + rcx - 4]",
-                "mov dword ptr [rdi + rcx - 4], r8d",
-                "mov dword ptr [rdi], edx",
-                "ret",
-                "92:",
-                "mov r8, rcx",
-                "shr r8, 1",
-                "movzx edx, byte ptr [rsi]",
-                "movzx r9d, byte ptr [rsi + r8]",
-                "movzx r10d, byte ptr [rsi + rcx - 1]",
-                "mov byte ptr [rdi + rcx - 1], r10b",
-                "mov byte ptr [rdi + r8], r9b",
-                "mov byte ptr [rdi], dl",
-                "ret",
-                // Tier 2: bytes 32..63. NUL at `32 + ecx`: copy `33 + ecx` bytes as the 32B tail
-                // ending at the NUL (stored first) plus the 32B head already in `ymm16`.
+                copy_upto_32!(),
+                // Tier 2: bytes 32..~63, scanned as the 32B-aligned block `[A+32, A+64)` with
+                // `A = src & -32` (`r9`, kept for the Tier 2.5 block-0 tail) and `r8 = dst - src`.
+                // The tail copies the 32 string bytes ending at the NUL, read relative to `A`
+                // (>= 32 NUL-free bytes always precede it). Reading aligned blocks matters on
+                // Zen 4: unaligned reads of `src` that share page offsets with the previous call's
+                // `dst` stores are held behind those stores (4 KiB aliasing), which glibc's
+                // aligned-block shape avoids. `[A+32, A+64)` is inside the page-safe window.
                 ".p2align 4",
                 "7:",
-                "vmovdqu64 ymm17, ymmword ptr [rsi + 32]",
+                "mov r8, rdi",
+                "sub r8, rsi",
+                "mov r9, rsi",
+                "and r9, -32",
+                "vmovdqa64 ymm17, ymmword ptr [r9 + 32]",
+                "vmovdqu64 ymmword ptr [rdi], ymm16",
                 "vptestnmb k0, ymm17, ymm17",
                 "kmovd edx, k0",
                 "test edx, edx",
-                "je 10f",
-                "tzcnt ecx, edx",
-                "vmovdqu64 ymm18, ymmword ptr [rsi + rcx + 1]",
-                "vmovdqu64 ymmword ptr [rdi + rcx + 1], ymm18",
-                "vmovdqu64 ymmword ptr [rdi], ymm16",
+                "je 8f",
+                "tzcnt edx, edx",
+                "lea rcx, [r9 + rdx + 1]",
+                "vmovdqu64 ymm18, ymmword ptr [rcx]",
+                "vmovdqu64 ymmword ptr [rcx + r8], ymm18",
                 $tier2_ret,
                 "ret",
-                // Tier 2.5: store first 64B, align `rsi` to 64B (`64 | 4096`), 4x sequential 64B scan+copy.
+                // Tier 2.5: no NUL in `[src, A+64)` (>= 33 bytes) and `dst` holds `[src, A+64)`.
+                // Align `rsi` to 64B (`<= A+64`, so no gap; `64 | 4096`), then 4x sequential 64B
+                // scan+copy. Blocks 1..3 (and all of Tier 3) have >= 64 NUL-free bytes before
+                // their NUL; block 0 (`24:`) may have only 33, so it gets its own tail.
                 ".p2align 4",
-                "10:",
-                "vmovdqu64 ymmword ptr [rdi], ymm16",
-                "vmovdqu64 ymmword ptr [rdi + 32], ymm17",
-                "mov r8, rdi",
-                "sub r8, rsi",
+                "8:",
+                "vmovdqu64 ymmword ptr [r9 + r8 + 32], ymm17",
                 "add rsi, 64",
                 "and rsi, -64",
                 "vmovdqa64 zmm16, zmmword ptr [rsi]",
                 "vptestnmb k0, zmm16, zmm16",
                 "kmovq rdx, k0",
                 "test rdx, rdx",
-                "jne 26f",
+                "jne 24f",
                 "vmovdqu64 zmmword ptr [rsi + r8], zmm16",
                 "vmovdqa64 zmm17, zmmword ptr [rsi + 64]",
                 "vptestnmb k0, zmm17, zmm17",
@@ -154,7 +263,8 @@ macro_rules! impl_strcpy_kernel {
                 "vmovdqu64 zmmword ptr [rsi + r8 + 192], zmm19",
                 "add rsi, 256",
                 "jmp 20b",
-                // Resolve NUL in 256B block at `rsi` (store preceding non-NUL chunks + masked tail store).
+                // Resolve NUL in 256B block at `rsi` (store the NUL-free chunks before it, then
+                // the 64 string bytes ending at the NUL).
                 ".p2align 4",
                 "21:",
                 "kmovq rcx, k1",
@@ -205,6 +315,24 @@ macro_rules! impl_strcpy_kernel {
                 "vmovdqu64 zmmword ptr [rcx + r8], zmm20",
                 $tail_ret,
                 "ret",
+                // Tier 2.5 block 0 (`rdx` = its NUL mask), which may sit only 33 bytes past
+                // `src`. Branchless: copy 32B ending at the NUL plus 32B starting at
+                // `max(nul - 63, A + 32)`. Far from `src` that is the 64 bytes ending at the NUL;
+                // close to it (64..95B strings) the second copy re-stores part of the
+                // already-written `[A+32, A+64)`, and both reads stay inside the string.
+                "24:",
+                "tzcnt rdx, rdx",
+                "lea rcx, [rsi + rdx - 31]",
+                "lea r10, [rcx - 32]",
+                "lea r11, [r9 + 32]",
+                "cmp r10, r11",
+                "cmovb r10, r11",
+                "vmovdqu64 ymm20, ymmword ptr [r10]",
+                "vmovdqu64 ymm21, ymmword ptr [rcx]",
+                "vmovdqu64 ymmword ptr [r10 + r8], ymm20",
+                "vmovdqu64 ymmword ptr [rcx + r8], ymm21",
+                $tier2_ret,
+                "ret",
                 // Cold page-cross path: `(src & 0xfff) > 0xfc0`. The next 64B boundary is the
                 // 4 KiB boundary, so re-enter Tier 1 there (its 64B window is page-safe).
                 ".p2align 4",
@@ -235,9 +363,7 @@ macro_rules! impl_strcpy_kernel {
 /// copies use a 256B/iter P0/P5-balanced fused scan+copy loop + 256B/iter zero-pad loop whose
 /// `0..=64B` remainder is also plain size-class stores.
 ///
-/// No path uses a masked store: a masked `vmovdqu8 [mem]{k}` cannot forward to the caller's
-/// later loads of `dst`, and its masked-off lanes take a microcode assist on untouched,
-/// read-only, or unmapped neighbouring pages.
+/// Like every kernel here it uses no masked stores (see the module docs).
 macro_rules! impl_strncpy_kernel {
     (
         fn_name = $fn_name:ident,
@@ -585,6 +711,25 @@ macro_rules! impl_strncpy_kernel {
     };
 }
 
+/// Nibble-LUT `vpshufb` + `vpternlogq(0xF8)` classification of the 64 bytes in `zmm17` into
+/// `$dst` (LUT halves in `zmm20`/`zmm21`/`zmm23`/`zmm24`, low-nibble mask in `zmm22`; clobbers
+/// `zmm18`, `zmm19`, `zmm26`, `zmm27`). Shared by every `impl_spn_body!` LUT loop.
+macro_rules! spn_lut {
+    ($dst:literal) => {
+        concat!(
+            "vpandq zmm18, zmm17, zmm22\n",
+            "vpsrlw zmm19, zmm17, 4\n",
+            "vpandq zmm19, zmm19, zmm22\n",
+            "vpshufb ", $dst, ", zmm20, zmm18\n",
+            "vpshufb zmm26, zmm21, zmm18\n",
+            "vpshufb zmm27, zmm23, zmm19\n",
+            "vpshufb zmm19, zmm24, zmm19\n",
+            "vpandq ", $dst, ", ", $dst, ", zmm27\n",
+            "vpternlogq ", $dst, ", zmm26, zmm19, 0xf8",
+        )
+    };
+}
+
 /// Shared AVX-512 `strspn` / `strcspn` / `strpbrk` engine body.
 ///
 /// Shares the `0..=4` classifier prologue, 2x-unrolled `vpcmpistri` (128-bit `xmm1`, first 256B),
@@ -605,51 +750,6 @@ macro_rules! impl_spn_body {
         combine_128 = $combine_128:literal,
         exit_53_59 = $exit_53_59:expr,
         tier1 = [$($tier1:literal),* $(,)?],
-        extra_syms = [$($extra_syms:tt)*],
-    ) => {
-        impl_spn_body!(@emit
-            fn_name = $fn_name,
-            set_arg = $set_arg,
-            ret_ty = $ret_ty,
-            empty_target = $empty_target,
-            vpcmp_imm = $vpcmp_imm,
-            vpcmp_jz_first = $vpcmp_jz_first,
-            vpcmp_jz_loop = $vpcmp_jz_loop,
-            vpcmp_exits = $vpcmp_exits,
-            lut_nul_init = $lut_nul_init,
-            vptest_op = $vptest_op,
-            combine_128 = $combine_128,
-            exit_53_59 = $exit_53_59,
-            lut25 = concat!(
-                "vpandq zmm18, zmm17, zmm22\n",
-                "vpsrlw zmm19, zmm17, 4\n",
-                "vpandq zmm19, zmm19, zmm22\n",
-                "vpshufb zmm25, zmm20, zmm18\n",
-                "vpshufb zmm26, zmm21, zmm18\n",
-                "vpshufb zmm27, zmm23, zmm19\n",
-                "vpshufb zmm19, zmm24, zmm19\n",
-                "vpandq zmm25, zmm25, zmm27\n",
-                "vpternlogq zmm25, zmm26, zmm19, 0xf8",
-            ),
-            tier1 = [$($tier1),*],
-            extra_syms = [$($extra_syms)*],
-        );
-    };
-    (@emit
-        fn_name = $fn_name:ident,
-        set_arg = $set_arg:ident,
-        ret_ty = $ret_ty:ty,
-        empty_target = $empty_target:literal,
-        vpcmp_imm = $vpcmp_imm:literal,
-        vpcmp_jz_first = $vpcmp_jz_first:literal,
-        vpcmp_jz_loop = $vpcmp_jz_loop:literal,
-        vpcmp_exits = $vpcmp_exits:expr,
-        lut_nul_init = $lut_nul_init:literal,
-        vptest_op = $vptest_op:literal,
-        combine_128 = $combine_128:literal,
-        exit_53_59 = $exit_53_59:expr,
-        lut25 = $lut25:expr,
-        tier1 = [$($tier1:literal),*],
         extra_syms = [$($extra_syms:tt)*],
     ) => {
         #[must_use]
@@ -754,7 +854,7 @@ macro_rules! impl_spn_body {
                 "ja 55f",
                 // Fast unaligned first 64B chunk.
                 "vmovdqu64 zmm17, zmmword ptr [rdi]",
-                $lut25,
+                spn_lut!("zmm25"),
                 concat!($vptest_op, " k0, zmm25, zmm25"),
                 "kmovq rdx, k0",
                 "test rdx, rdx",
@@ -766,7 +866,7 @@ macro_rules! impl_spn_body {
                 "test al, 64",
                 "je 52f",
                 "vmovdqa64 zmm17, zmmword ptr [rax]",
-                $lut25,
+                spn_lut!("zmm25"),
                 concat!($vptest_op, " k0, zmm25, zmm25"),
                 "kmovq rdx, k0",
                 "test rdx, rdx",
@@ -776,17 +876,9 @@ macro_rules! impl_spn_body {
                 ".p2align 5",
                 "52:",
                 "vmovdqa64 zmm17, zmmword ptr [rax]",
-                $lut25,
+                spn_lut!("zmm25"),
                 "vmovdqa64 zmm17, zmmword ptr [rax + 64]",
-                "vpandq zmm18, zmm17, zmm22",
-                "vpsrlw zmm19, zmm17, 4",
-                "vpandq zmm19, zmm19, zmm22",
-                "vpshufb zmm28, zmm20, zmm18",
-                "vpshufb zmm26, zmm21, zmm18",
-                "vpshufb zmm27, zmm23, zmm19",
-                "vpshufb zmm19, zmm24, zmm19",
-                "vpandq zmm28, zmm28, zmm27",
-                "vpternlogq zmm28, zmm26, zmm19, 0xf8",
+                spn_lut!("zmm28"),
                 concat!($combine_128, " zmm29, zmm25, zmm28"),
                 concat!($vptest_op, " k0, zmm29, zmm29"),
                 "kortestq k0, k0",
@@ -811,7 +903,7 @@ macro_rules! impl_spn_body {
                 "mov ecx, edi",
                 "and ecx, 63",
                 "vmovdqa64 zmm17, zmmword ptr [rax]",
-                $lut25,
+                spn_lut!("zmm25"),
                 concat!($vptest_op, " k0, zmm25, zmm25"),
                 "kmovq rdx, k0",
                 "shrx rdx, rdx, rcx",

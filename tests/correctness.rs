@@ -2907,7 +2907,7 @@ fn test_extra_guard_page_edge_cases_no_sigsegv() {
 
     // 5. `strstr` flush-right candidate-match-before-NUL against `PROT_NONE`:
     //    `hay = "...aba\0"` right at page end with needles whose `needle[0]` and `needle[off]`
-    //    both match `"aba"`, exercising scalar fallback (`27:`/`425:`) without crossing `PROT_NONE`.
+    //    both match `"aba"`, exercising the scalar candidate verify without crossing `PROT_NONE`.
     for &prefix in &[0usize, 1, 15, 60, 61, 64, 192, 256] {
         unsafe {
             let total = prefix + 3; // prefix + "aba" + NUL
@@ -2939,7 +2939,7 @@ fn test_extra_guard_page_edge_cases_no_sigsegv() {
     }
 
     // 6. `memmem` `span <= 64 && nlen > 64` flush-right & flush-left against `PROT_NONE`:
-    //    covers both exact hit and full 64-candidate false-positive exhaustion (`25: -> 45: -> 31:`).
+    //    covers both exact hit and full 64-candidate false-positive exhaustion.
     for &nlen in &[65usize, 96, 128, 129] {
         for &span in &[1usize, 2, 16, 63, 64] {
             let hlen = nlen + span - 1;
@@ -2947,7 +2947,7 @@ fn test_extra_guard_page_edge_cases_no_sigsegv() {
                 let h_r = s_end.sub(hlen);
                 let n_r = d_end.sub(nlen);
                 // All `'a'` haystack vs needle `"aaZaaa..."` (`ndl[0] == ndl[1] == ndl[nlen/2] == ndl[nlen-1] == 'a'`,
-                // mismatching byte at offset 2 forces ALL `span` (up to 64) candidates through `25: -> 45: -> 31:`!).
+                // mismatching byte at offset 2 forces ALL `span` (up to 64) candidates through the long-needle verify loop).
                 faststrings::memset(h_r, i32::from(b'a'), hlen);
                 faststrings::memset(n_r, i32::from(b'a'), nlen);
                 *n_r.add(2) = b'Z';
@@ -2986,50 +2986,39 @@ fn test_extra_guard_page_edge_cases_no_sigsegv() {
 fn test_strcpy_cold_page_cross_start_then_vector_tiers() {
     // Strings starting within 64 bytes of a page end that continue onto the next page take the
     // cold byte loop, then re-enter the vector tiers at the page boundary. NULs at every position
-    // through ~320 bytes past the boundary cover each tier transition and tail store (the x86_64
-    // AVX-512 tails copy the 64 bytes ending at the NUL, which needs >= 64 preceding bytes).
+    // through ~320 bytes past the boundary cover each tier transition and tail copy (the x86_64
+    // AVX-512 tails copy up to 64 bytes ending at the NUL, so they must never start before `src`).
     // `dst` ends flush against `PROT_NONE` with a canary before it.
+    type CopyFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
     let src_map = guard_pages::GuardPages::new();
     let dst_map = guard_pages::GuardPages::new();
     let page = src_map.page;
     for back in 1..=64usize {
+        let s = unsafe { src_map.rw_start().add(page - back) };
+        for i in 0..back + 320 {
+            unsafe { *s.add(i) = b'a' + (i % 26) as u8 };
+        }
         for len in 0..=back + 320 {
-            unsafe {
-                let s = src_map.rw_start().add(page - back);
-                for i in 0..len {
-                    *s.add(i) = b'a' + (i % 26) as u8;
-                }
-                *s.add(len) = 0;
-                let d = dst_map.right_guard().sub(len + 1);
-                *d.sub(1) = 0xA5;
-                assert_eq!(
-                    faststrings::strcpy(d, s),
-                    d,
-                    "strcpy ret back={back} len={len}"
-                );
-                for i in 0..=len {
+            let saved = unsafe { *s.add(len) };
+            unsafe { *s.add(len) = 0 };
+            for (name, f, ret_off) in [
+                ("strcpy", faststrings::strcpy as CopyFn, 0),
+                ("stpcpy", faststrings::stpcpy as CopyFn, len),
+            ] {
+                unsafe {
+                    let d = dst_map.right_guard().sub(len + 1);
+                    *d.sub(1) = 0xA5;
+                    faststrings::memset(d, 0x5A, len + 1);
+                    assert_eq!(f(d, s), d.add(ret_off), "{name} ret back={back} len={len}");
                     assert_eq!(
-                        *d.add(i),
-                        *s.add(i),
-                        "strcpy byte {i} back={back} len={len}"
+                        core::slice::from_raw_parts(d, len + 1),
+                        core::slice::from_raw_parts(s, len + 1),
+                        "{name} bytes back={back} len={len}"
                     );
+                    assert_eq!(*d.sub(1), 0xA5, "{name} underflow back={back} len={len}");
                 }
-                assert_eq!(*d.sub(1), 0xA5, "strcpy underflow back={back} len={len}");
-                faststrings::memset(d, 0x5A, len + 1);
-                assert_eq!(
-                    faststrings::stpcpy(d, s),
-                    d.add(len),
-                    "stpcpy ret back={back} len={len}"
-                );
-                for i in 0..=len {
-                    assert_eq!(
-                        *d.add(i),
-                        *s.add(i),
-                        "stpcpy byte {i} back={back} len={len}"
-                    );
-                }
-                assert_eq!(*d.sub(1), 0xA5, "stpcpy underflow back={back} len={len}");
             }
+            unsafe { *s.add(len) = saved };
         }
     }
 }

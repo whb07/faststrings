@@ -6,12 +6,9 @@
 //! - `1..=32B` (~75% of fleet): fault-suppressed 256-bit EVEX `vmovdqu8 ymm16{k1}{z}` +
 //!   `vpcmpnequb k0{k1}` (halves cache-line splits vs 64B ZMM).
 //! - `33..=64B`: fault-suppressed masked 64B `vmovdqu8 zmm16{k1}{z}` + `vpcmpnequb k0{k1}`.
-//! - Masked-off lanes that land on another page (untouched, read-only, or unmapped) cost a
-//!   ~120 ns microcode assist even though they cannot fault, so both short tiers first check
-//!   exactly whether either forward window crosses a 4 KiB boundary
-//!   (`((p ^ (p + w - 1)) | (q ^ (q + w - 1))) & 0x1000`, no false positives) and, if so,
-//!   compare the 64B windows *ending* at `p + n` / `q + n` instead, whose masked-off lanes stay
-//!   on the crossing pointer's own page.
+//! - Both short tiers first check exactly whether either forward window crosses a 4 KiB boundary
+//!   (`((p ^ (p + w - 1)) | (q ^ (q + w - 1))) & 0x1000`, no false positives); if so they
+//!   tail-call the AVX2 kernel, which uses no masks (see the module docs on masked accesses).
 //! - `65..=128B` (P85): early-exit `[0..64)` + tail `[n-64..n)`.
 //! - `129..=256B` (P90): early-exit `[0..64)` + `vporq`-fused `[+64]`, `[n-128]`, `[n-64]`.
 //! - `> 256B`: 256B/iter `vpxorq` + `vporq` + `vpternlogq(0xFE)` + `vptestmq` loop with exact
@@ -294,21 +291,10 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "lea rdi, [r8 - 128]",
         "lea rsi, [r9 - 128]",
         "jmp 40b",
-        // Cold `1..=64B` where a forward window crosses a 4 KiB boundary: compare the 64B windows
-        // ending at `a + n` / `b + n` with only the top `n` lanes live. The masked-off lanes
-        // `[p + n - 64, p)` stay on the crossing pointer's own page (its offset is `> 0xfc0`).
-        ".p2align 4",
+        // Cold `1..=64B` where a forward window crosses a 4 KiB boundary (arguments untouched):
+        // tail-call the AVX2 kernel, which never reads outside `[p, p + n)` and uses no masks.
         "60:",
-        "mov ecx, 64",
-        "sub ecx, edx",
-        "mov r8, -1",
-        "shlx r8, r8, rcx",
-        "kmovq k1, r8",
-        "vmovdqu8 zmm16{{k1}}{{z}}, zmmword ptr [rsi + rdx - 64]",
-        "vpcmpnequb k0{{k1}}, zmm16, zmmword ptr [rdi + rdx - 64]",
-        "kmovq rax, k0",
-        "test rax, rax",
-        "jne 41b",
-        "ret",
+        "jmp {avx2_memcmp}",
+        avx2_memcmp = sym super::super::avx2::memcmp,
     )
 }

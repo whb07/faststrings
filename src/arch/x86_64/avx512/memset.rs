@@ -6,7 +6,7 @@
 //! - `1..=32B` (~75% of fleet): `imul` byte splat + branchless 4x 8-byte GPR stores for
 //!   `8..=32B` (plus `1..=7B` size classes), stored tail-first / head-last.
 //! - `33..=64B`: direct GPR `vpbroadcastb zmm16, esi` + 2x overlapping EVEX `ymm16` stores.
-//! - No masked stores on any path (store-to-load forwarding and page-assist safe, see `memcpy`).
+//! - Plain stores only (see the module docs); short ones tail-first / head-last.
 //! - `65..=128B` (P85): 2x `vmovdqu64 zmm16`.
 //! - `129..=256B` (P90): 4x `vmovdqu64 zmm16`.
 //! - `257..=512B`: 8x `vmovdqu64 zmm16` (zero loop).

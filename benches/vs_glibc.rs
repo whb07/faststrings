@@ -220,7 +220,9 @@ impl Stats {
 #[allow(clippy::cast_precision_loss)]
 fn time_one<const SLOT: u8, F: Copy, R: FnMut(F)>(iters: usize, f: F, run: &mut R) -> f64 {
     let t0 = Instant::now();
-    run(f);
+    // Hide the function pointer so LLVM can never inline or delete a libc builtin call
+    // (`memcpy` / `memset` / `memcmp` with constant sizes) on the `libc` side.
+    run(black_box(f));
     let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
     // Prevent LLVM/LTO from merging `SLOT == 0` and `SLOT == 1` into one shared indirect call site.
     black_box(SLOT);
@@ -262,6 +264,28 @@ fn first_word(d: *const u8, len: usize) -> usize {
     } else {
         0
     }
+}
+
+/// Fleet trace in which each call's destination depends on a value `call` reads back from the
+/// previous call's destination (`carry & zero` adds a data dependency without moving the address),
+/// so a store-to-load forwarding stall after the call shows up as latency instead of hiding behind
+/// back-to-back independent calls.
+fn measure_dep<F: Copy, Op>(
+    sf: F,
+    lc: F,
+    ops: &[Op],
+    mut call: impl FnMut(F, &Op, usize) -> usize,
+) -> (f64, f64) {
+    let zero = black_box(0usize);
+    measure_pair(FLEET_CALLS, sf, lc, |f| {
+        let mut carry = 0usize;
+        for _ in 0..FLEET_PASSES {
+            for op in ops {
+                carry = call(f, op, carry & zero);
+            }
+        }
+        black_box(carry);
+    })
 }
 
 struct AlignedBuf {
@@ -316,17 +340,10 @@ fn bench_memcpy(sweep: bool, stats: &mut Stats) {
         black_box(acc);
     });
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
-    let zero = black_box(0usize);
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut carry = 0usize;
-        for _ in 0..FLEET_PASSES {
-            for &(da, sa, len) in &ops {
-                let d = unsafe { dst_ptr.add(da + (carry & zero)) };
-                unsafe { f(d, src.as_ptr().add(sa), len) };
-                carry = first_word(d, len);
-            }
-        }
-        black_box(carry);
+    let (sf_ns, lc_ns) = measure_dep(sf, lc, &ops, |f, &(da, sa, len), z| {
+        let d = unsafe { dst_ptr.add(da + z) };
+        unsafe { f(d, src.as_ptr().add(sa), len) };
+        first_word(d, len)
     });
     stats.record_fleet("FLEET + read dst (dep)", sf_ns, lc_ns);
 
@@ -388,17 +405,10 @@ fn bench_memset(sweep: bool, stats: &mut Stats) {
         black_box(acc);
     });
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
-    let zero = black_box(0usize);
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut carry = 0usize;
-        for _ in 0..FLEET_PASSES {
-            for &(da, val, len) in &ops {
-                let d = unsafe { dst_ptr.add(da + (carry & zero)) };
-                unsafe { f(d, val, len) };
-                carry = first_word(d, len);
-            }
-        }
-        black_box(carry);
+    let (sf_ns, lc_ns) = measure_dep(sf, lc, &ops, |f, &(da, val, len), z| {
+        let d = unsafe { dst_ptr.add(da + z) };
+        unsafe { f(d, val, len) };
+        first_word(d, len)
     });
     stats.record_fleet("FLEET + read dst (dep)", sf_ns, lc_ns);
 
@@ -746,17 +756,10 @@ fn bench_strcpy_like(
         black_box(acc);
     });
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
-    let zero = black_box(0usize);
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut carry = 0usize;
-        for _ in 0..FLEET_PASSES {
-            for &off in &arena.offsets {
-                let d = unsafe { dst_ptr.add((off & 15) + (carry & zero)) };
-                unsafe { f(d, arena.buf.as_ptr().add(off)) };
-                carry = usize::from(unsafe { *d });
-            }
-        }
-        black_box(carry);
+    let (sf_ns, lc_ns) = measure_dep(sf, lc, &arena.offsets, |f, &off, z| {
+        let d = unsafe { dst_ptr.add((off & 15) + z) };
+        unsafe { f(d, arena.buf.as_ptr().add(off)) };
+        usize::from(unsafe { *d })
     });
     stats.record_fleet("FLEET + read dst[0] (dep)", sf_ns, lc_ns);
 
@@ -1134,21 +1137,12 @@ fn bench_strncpy_like(
         });
         stats.record_fleet(label, sf_ns, lc_ns);
     }
-    {
-        let zero = black_box(0usize);
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut carry = 0usize;
-            for _ in 0..FLEET_PASSES {
-                for &(da, off, n) in &ops_pad {
-                    let d = unsafe { dst_ptr.add(da + (carry & zero)) };
-                    unsafe { f(d, arena.buf.as_ptr().add(off), n) };
-                    carry = usize::from(unsafe { *d });
-                }
-            }
-            black_box(carry);
-        });
-        stats.record_fleet("FLEET (NUL + pad) + read dst[0] (dep)", sf_ns, lc_ns);
-    }
+    let (sf_ns, lc_ns) = measure_dep(sf, lc, &ops_pad, |f, &(da, off, n), z| {
+        let d = unsafe { dst_ptr.add(da + z) };
+        unsafe { f(d, arena.buf.as_ptr().add(off), n) };
+        usize::from(unsafe { *d })
+    });
+    stats.record_fleet("FLEET (NUL + pad) + read dst[0] (dep)", sf_ns, lc_ns);
 
     if sweep {
         let mut src_alloc = AlignedBuf::new(8192, 64, b'a');
@@ -1403,22 +1397,13 @@ fn bench_memccpy(sweep: bool, stats: &mut Stats) {
         });
         stats.record_fleet(label, sf_ns, lc_ns);
     }
-    {
-        let zero = black_box(0usize);
-        let stop = i32::from(b'/');
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut carry = 0usize;
-            for _ in 0..FLEET_PASSES {
-                for &(off, len) in &ops {
-                    let d = unsafe { dst_ptr.add((off & 15) + (carry & zero)) };
-                    unsafe { f(d, arena.buf.as_ptr().add(off), stop, len + 32) };
-                    carry = usize::from(unsafe { *d });
-                }
-            }
-            black_box(carry);
-        });
-        stats.record_fleet("FLEET hit ('/') + read dst[0] (dep)", sf_ns, lc_ns);
-    }
+    let stop = i32::from(b'/');
+    let (sf_ns, lc_ns) = measure_dep(sf, lc, &ops, |f, &(off, len), z| {
+        let d = unsafe { dst_ptr.add((off & 15) + z) };
+        unsafe { f(d, arena.buf.as_ptr().add(off), stop, len + 32) };
+        usize::from(unsafe { *d })
+    });
+    stats.record_fleet("FLEET hit ('/') + read dst[0] (dep)", sf_ns, lc_ns);
 
     if sweep {
         let mut src_alloc = AlignedBuf::new(8192, 64, b'a');
@@ -1647,82 +1632,65 @@ mod guard {
 /// fault) but can take a ~100+ ns microcode assist; fixed-size sweeps never place buffers there.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn bench_page_edge(stats: &mut Stats) {
+    /// Times 5,000 calls of `call(f)` for both implementations and records a fixed case.
+    fn edge_case<F: Copy, R>(
+        stats: &mut Stats,
+        sz: usize,
+        tag: &str,
+        (sf, lc): (F, F),
+        mut call: impl FnMut(F) -> R,
+    ) {
+        const ITERS: usize = 5_000;
+        let (a, b) = measure_pair(ITERS, sf, lc, |f| {
+            for _ in 0..ITERS {
+                black_box(call(f));
+            }
+        });
+        stats.record_fixed(sz, tag, a, b);
+    }
+
     println!("\n=== page edge (flush against PROT_NONE; null with n = 0) ===");
     let (base, guard) = guard::rw_then_guard();
     let rw_len = guard as usize - base as usize;
     for i in 0..rw_len {
         unsafe { *base.add(i) = b'a' + (i % 7) as u8 };
     }
-    let iters = 5_000;
     let scratch = unsafe { base.add(512) };
-    // `black_box` the function pointers: otherwise LLVM sees a direct call to the `memcpy` /
-    // `memset` / `memcmp` builtins with constant sizes and inlines or deletes the libc side.
-    let (cpy_sf, cpy_lc): (MemcpyFn, MemcpyFn) =
-        (black_box(faststrings::memcpy), black_box(libc_memcpy));
-    let (set_sf, set_lc): (MemsetFn, MemsetFn) =
-        (black_box(faststrings::memset), black_box(libc_memset));
-    let (cmp_sf, cmp_lc): (MemcmpFn, MemcmpFn) =
-        (black_box(faststrings::memcmp), black_box(libc_memcmp));
-    let (mem_sf, mem_lc): (MemmemFn, MemmemFn) =
-        (black_box(faststrings::memmem), black_box(libc_memmem));
+    let null = core::ptr::null_mut::<u8>();
+    let cpy: (MemcpyFn, MemcpyFn) = (faststrings::memcpy, libc_memcpy);
+    let set: (MemsetFn, MemsetFn) = (faststrings::memset, libc_memset);
+    let cmp: (MemcmpFn, MemcmpFn) = (faststrings::memcmp, libc_memcmp);
+    let mem: (MemmemFn, MemmemFn) = (faststrings::memmem, libc_memmem);
 
     for &n in &[8usize, 24] {
         let edge = unsafe { guard.sub(n) };
-        let (a, b) = measure_pair(iters, cpy_sf, cpy_lc, |f| {
-            for _ in 0..iters {
-                black_box(unsafe { f(black_box(scratch), black_box(edge), n) });
-            }
+        edge_case(stats, n, "memcpy src@edge", cpy, |f| unsafe {
+            f(black_box(scratch), black_box(edge), n)
         });
-        stats.record_fixed(n, "memcpy src@edge", a, b);
-        let (a, b) = measure_pair(iters, set_sf, set_lc, |f| {
-            for _ in 0..iters {
-                black_box(unsafe { f(black_box(edge), 0x61, n) });
-            }
+        edge_case(stats, n, "memset dst@edge", set, |f| unsafe {
+            f(black_box(edge), 0x61, n)
         });
-        stats.record_fixed(n, "memset dst@edge", a, b);
-        let (a, b) = measure_pair(iters, cmp_sf, cmp_lc, |f| {
-            for _ in 0..iters {
-                black_box(unsafe { f(black_box(edge), black_box(edge), n) });
-            }
+        edge_case(stats, n, "memcmp a,b@edge", cmp, |f| unsafe {
+            f(black_box(edge), black_box(edge), n)
         });
-        stats.record_fixed(n, "memcmp a,b@edge", a, b);
     }
-
     let needle = b"zzzzzzzz";
-    let hay_edge = unsafe { guard.sub(40) };
-    let (a, b) = measure_pair(iters, mem_sf, mem_lc, |f| {
-        for _ in 0..iters {
-            black_box(unsafe { f(black_box(hay_edge), 40, needle.as_ptr(), 8) });
-        }
+    let (hay_edge, needle_edge) = unsafe { (guard.sub(40), guard.sub(8)) };
+    edge_case(stats, 40, "memmem hay@edge", mem, |f| unsafe {
+        f(black_box(hay_edge), 40, needle.as_ptr(), 8)
     });
-    stats.record_fixed(40, "memmem hay@edge", a, b);
-    let needle_edge = unsafe { guard.sub(8) };
-    let (a, b) = measure_pair(iters, mem_sf, mem_lc, |f| {
-        for _ in 0..iters {
-            black_box(unsafe { f(black_box(scratch), 40, black_box(needle_edge), 8) });
-        }
+    edge_case(stats, 40, "memmem needle@edge", mem, |f| unsafe {
+        f(black_box(scratch), 40, black_box(needle_edge), 8)
     });
-    stats.record_fixed(40, "memmem needle@edge", a, b);
-
-    let null = core::ptr::null_mut::<u8>();
-    let (a, b) = measure_pair(iters, cpy_sf, cpy_lc, |f| {
-        for _ in 0..iters {
-            black_box(unsafe { f(black_box(null), black_box(null), 0) });
-        }
+    edge_case(stats, 0, "memcpy null", cpy, |f| unsafe {
+        f(black_box(null), black_box(null), 0)
     });
-    stats.record_fixed(0, "memcpy null", a, b);
-    let (a, b) = measure_pair(iters, set_sf, set_lc, |f| {
-        for _ in 0..iters {
-            black_box(unsafe { f(black_box(null), 0, 0) });
-        }
+    edge_case(stats, 0, "memset null", set, |f| unsafe {
+        f(black_box(null), 0, 0)
     });
-    stats.record_fixed(0, "memset null", a, b);
-    let (a, b) = measure_pair(iters, cmp_sf, cmp_lc, |f| {
-        for _ in 0..iters {
-            black_box(unsafe { f(black_box(null), black_box(null), 0) });
-        }
+    edge_case(stats, 0, "memcmp null", cmp, |f| unsafe {
+        f(black_box(null), black_box(null), 0)
     });
-    stats.record_fixed(0, "memcmp null", a, b);
 }
 
 #[allow(clippy::too_many_lines)]

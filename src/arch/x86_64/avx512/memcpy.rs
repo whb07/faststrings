@@ -5,13 +5,9 @@
 //! - `n == 0` returns immediately without touching either pointer.
 //! - `1..=32B` (~75% of fleet): branchless 4x 8-byte GPR copy for `8..=32B` (plus `1..=7B`
 //!   size classes), stored tail-first / head-last.
-//! - `33..=64B`: 2x overlapping EVEX `vmovdqu64 ymm16/ymm17`.
-//! - No masked stores (`vmovdqu8 [mem]{k}`) on any path: a masked store cannot forward to a
-//!   caller's later load of `dst` (~6 ns stall on Golden Cove), and masked-off lanes that touch
-//!   an untouched, read-only, or unmapped page take a ~120 ns microcode assist.
-//! - `65..=128B` (P85): 2x `vmovdqu64 zmm`.
-//! - `129..=256B` (P90): 4x `vmovdqu64 zmm`.
-//! - `257..=512B`: 8x `vmovdqu64 zmm` (zero loop).
+//! - `33..=512B` (shared with `memmove` via `copy_33_512!`): 2x `ymm` for `33..=64B`, then 2x /
+//!   4x / 8x `zmm` for `65..=128B` (P85) / `129..=256B` (P90) / `257..=512B`, with no loop.
+//! - Plain stores only, short ones tail-first / head-last (see the module docs).
 //! - `> 512B`: 64B-aligned-destination 256B/iter `vmovdqu64`/`vmovdqa64` loop with zero-overlap
 //!   exact 128B+64B remainder for 1024B/4096B.
 
@@ -67,62 +63,7 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "mov byte ptr [rdi], cl",
         "12:",
         "ret",
-        // 33..=64 bytes: 2x overlapping EVEX `ymm16/ymm17` (no `vzeroupper` needed).
-        ".p2align 4",
-        "20:",
-        "cmp rdx, 64",
-        "ja 30f",
-        "vmovdqu64 ymm16, ymmword ptr [rsi]",
-        "vmovdqu64 ymm17, ymmword ptr [rsi + rdx - 32]",
-        "vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm17",
-        "vmovdqu64 ymmword ptr [rdi], ymm16",
-        "ret",
-        // 65..=128 bytes (P85): 2x `vmovdqu64 zmm`.
-        ".p2align 4",
-        "30:",
-        "cmp rdx, 128",
-        "ja 40f",
-        "vmovdqu64 zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [rsi + rdx - 64]",
-        "vmovdqu64 zmmword ptr [rdi], zmm16",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm17",
-        "ret",
-        // 129..=256 bytes (P90): 4x `vmovdqu64 zmm`.
-        ".p2align 4",
-        "40:",
-        "cmp rdx, 256",
-        "ja 45f",
-        "vmovdqu64 zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [rsi + 64]",
-        "vmovdqu64 zmm18, zmmword ptr [rsi + rdx - 128]",
-        "vmovdqu64 zmm19, zmmword ptr [rsi + rdx - 64]",
-        "vmovdqu64 zmmword ptr [rdi], zmm16",
-        "vmovdqu64 zmmword ptr [rdi + 64], zmm17",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm18",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm19",
-        "ret",
-        // 257..=512 bytes: 8x `vmovdqu64 zmm` (zero loop).
-        ".p2align 4",
-        "45:",
-        "cmp rdx, 512",
-        "ja 50f",
-        "vmovdqu64 zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [rsi + 64]",
-        "vmovdqu64 zmm18, zmmword ptr [rsi + 128]",
-        "vmovdqu64 zmm19, zmmword ptr [rsi + 192]",
-        "vmovdqu64 zmm20, zmmword ptr [rsi + rdx - 256]",
-        "vmovdqu64 zmm21, zmmword ptr [rsi + rdx - 192]",
-        "vmovdqu64 zmm22, zmmword ptr [rsi + rdx - 128]",
-        "vmovdqu64 zmm23, zmmword ptr [rsi + rdx - 64]",
-        "vmovdqu64 zmmword ptr [rdi], zmm16",
-        "vmovdqu64 zmmword ptr [rdi + 64], zmm17",
-        "vmovdqu64 zmmword ptr [rdi + 128], zmm18",
-        "vmovdqu64 zmmword ptr [rdi + 192], zmm19",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 256], zmm20",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 192], zmm21",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm22",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm23",
-        "ret",
+        copy_33_512!(head_last),
         // > 512 bytes: align destination to 64B and stream 256B/iter via ZMM.
         ".p2align 4",
         "50:",

@@ -114,7 +114,6 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "rbit x3, x3",
         "clz x3, x3",
         "add x0, x2, x3, lsr #2",
-        // First hit is `c` or NUL: re-read that byte instead of tagging lanes with vector ops.
         "ldrb w6, [x0]",
         "cmp w6, w1, uxtb",
         "csel x0, x0, xzr, eq",
@@ -130,7 +129,6 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "rbit x3, x3",
         "clz x3, x3",
         "add x0, x2, x3, lsr #2",
-        // First hit is `c` or NUL: re-read that byte instead of tagging lanes with vector ops.
         "ldrb w6, [x0]",
         "cmp w6, w1, uxtb",
         "csel x0, x0, xzr, eq",
@@ -150,7 +148,6 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "rbit x3, x3",
         "clz x3, x3",
         "add x0, x0, x3, lsr #2",
-        // First hit is `c` or NUL: re-read that byte instead of tagging lanes with vector ops.
         "ldrb w6, [x0]",
         "cmp w6, w1, uxtb",
         "csel x0, x0, xzr, eq",
@@ -168,7 +165,6 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "rbit x3, x3",
         "clz x3, x3",
         "add x0, x2, x3, lsr #2",
-        // First hit is `c` or NUL: re-read that byte instead of tagging lanes with vector ops.
         "ldrb w6, [x0]",
         "cmp w6, w1, uxtb",
         "csel x0, x0, xzr, eq",

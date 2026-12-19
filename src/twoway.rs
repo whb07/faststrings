@@ -10,11 +10,13 @@
 use core::ptr;
 
 /// Initial slack (bytes) of the anti-quadratic debt pointer in every SIMD `strstr`/`memmem`
-/// kernel: the pointer starts this far behind the haystack start and advances by
-/// [`DEBT_CHARGE`] per prefilter false positive; once it catches up with the scan position the
-/// kernel tail-calls Two-Way. A long verify's mismatch depth is added to the debt *after* that
-/// check, so a single deep near-match never forces the hand-off on its own. Total verify work
-/// stays below `scan + DEBT_SLACK + DEBT_CHARGE + m` at every point, i.e. `O(n + m)`.
+/// kernel. The pointer starts this far behind the haystack start and advances by
+/// [`DEBT_CHARGE`] per prefilter false positive, plus the mismatch depth of a long verify; once
+/// it passes the scan position the kernel tail-calls Two-Way. So that a single deep near-match
+/// never hands off on its own, kernels that know `nlen` (`memmem`, `AArch64` `strstr`) start with
+/// `DEBT_SLACK + nlen` of slack, and the `strstr` kernels that do not (x86, `AArch64` `mte-safe`)
+/// charge `min(depth, deepest so far)` instead of the depth: the excess over the running maximum
+/// sums to at most `nlen`. Either way total verify work stays `O(n + m)`.
 #[allow(
     dead_code,
     reason = "used by the SIMD kernels; unused on portable-only targets"

@@ -11,7 +11,7 @@
 //!   - `rem >= 16`: 32B/iter NEON first+last byte SIMD prefilter (`cmeq` + `and` + `orr` +
 //!     `addp`) with parallel 2x16B / 16B tail, shared inline verification (`2B..=32B`
 //!     branchless, `> 32B` NEON `eor` + `umaxp`), and an amortized anti-quadratic debt pointer
-//!     (`orig_hay - 4096`) that tail-calls [`crate::twoway::memmem_twoway`] for $O(n + m)$
+//!     (`orig_hay - DEBT_SLACK - nlen`) that tail-calls [`crate::twoway::memmem_twoway`] for $O(n + m)$
 //!     worst-case behavior without false fallbacks on multi-MiB benign haystacks.
 
 use core::arch::naked_asm;
@@ -263,19 +263,13 @@ pub unsafe extern "C" fn memmem(
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 39f",
-        // False positive: charge `{charge}` (`DEBT_CHARGE`) per candidate and check, then add the
-        // mismatch depth of a long verify after the check, so one deep near-match never hands off.
+        // False positive: charge `DEBT_CHARGE` (plus the mismatch depth of a long verify).
         "365:",
-        "add x15, x15, #{charge}",
-        "cmp x0, x15",
-        "b.mi 90f",
         "add x15, x15, x8",
-        "b 371f",
         "37:",
         "add x15, x15, #{charge}",
         "cmp x0, x15",
         "b.mi 90f",
-        "371:",
         "cbnz x10, 32b",
         "cbz x11, 38f",
         "mov x10, x11",

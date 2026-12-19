@@ -1815,7 +1815,7 @@ fn test_strstr_and_memmem_exhaustive() {
         }
     }
 
-    // Adversarial periodic workloads exercising the 64-mismatch Two-Way fallback
+    // Adversarial periodic workloads exercising the amortized-debt Two-Way fallback
     // (both periodic and non-periodic critical factorizations, hit-at-end and miss).
     let adv_hlen = if cfg!(miri) { 180 } else { 2048 };
     let mut adv_h = vec![b'a'; adv_hlen + 1];
@@ -2757,7 +2757,7 @@ fn test_extra_guard_page_edge_cases_no_sigsegv() {
     let d_left = dst_map.rw_start();
     let d_end = dst_map.right_guard();
 
-    // 1. Adversarial periodic `strstr` & `memmem` exhausting the 64-mismatch Two-Way fallback
+    // 1. Adversarial periodic `strstr` & `memmem` running the amortized debt into the Two-Way fallback
     //    flush-right AND flush-left against `PROT_NONE` (both haystack and needle flush-right).
     let periodic_needles: &[Vec<u8>] = &[
         [vec![b'a'; 19], vec![b'b'], vec![b'a'; 19]].concat(),

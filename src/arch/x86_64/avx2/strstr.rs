@@ -11,9 +11,12 @@
 //!   proving both `[p..p+32)` and `[p+off..p+off+32)` stay strictly inside the same page).
 //! - At the final 32B chunk of a 4 KiB page (`0xfe0..0x1000`), loads only `[p]` (strictly page-safe),
 //!   never reading across a 4 KiB guard page past the terminating NUL.
-//! - Candidate verification stops strictly at the first NUL or mismatch, with an amortized
-//!   anti-quadratic debt pointer (`orig_hay - 4096`) that tail-calls
-//!   [`crate::twoway::strstr_twoway`] (`O(n + m)`).
+//! - Candidate verification stops strictly at the first NUL or mismatch. In the main loop a
+//!   needle whose first 32 bytes are page-safe and NUL-free has each candidate's first 32 bytes
+//!   compared in one `vpcmpeqb` (decided lazily at the first candidate); otherwise, and in Tier 1,
+//!   a scalar loop verifies. An amortized anti-quadratic debt pointer (`orig_hay - DEBT_SLACK`,
+//!   see [`crate::twoway::DEBT_SLACK`]) tail-calls [`crate::twoway::strstr_twoway`]
+//!   (`O(n + m)`).
 
 use core::arch::naked_asm;
 
@@ -133,13 +136,13 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add rax, rdi",
         "vmovd ecx, xmm10",
         "cmp ecx, 1",
-        "jbe 415f",
+        "je 430f", // vector verify off: scalar loop
+        "jb 415f", // not yet decided (once per call)
         "416:",
-        "mov r10d, eax",
-        "and r10d, 0xfff",
-        "cmp r10d, 0xfe0",
-        "ja 430f",
-        // `[cand..cand+32)` is page-safe and `needle[0..32)` has no NUL: compare it in one op.
+        "test edx, edx",
+        "je 430f", // page-edge chunk (`60:`): a candidate window may cross the page
+        // `edx != 0`: the block sits at `<= 0xfc0`, so `[cand..cand+32)` is page-safe, and
+        // `needle[0..32)` has no NUL: compare the window in one op.
         "vpcmpeqb ymm7, ymm8, ymmword ptr [rax]",
         "vpmovmskb r10d, ymm7",
         "inc r10d",
@@ -154,23 +157,19 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "447:",
         "mov ecx, 32",
         "jmp 43f",
-        // Lazy vector-verify setup (once per call; uses only `ecx`/`r10`, `edx` is live).
+        // Lazy vector-verify decision (once per call; clobbers `ecx`, `ymm8`, `ymm9`, `xmm10`).
         "415:",
-        "je 430f", // `1`: vector verify off
+        "mov ecx, 1",
+        "vmovd xmm10, ecx", // off, unless `needle[0..32)` is page-safe and NUL-free
         "mov ecx, esi",
         "and ecx, 0xfff",
         "cmp ecx, 0xfe0",
-        "mov ecx, 1",
-        "ja 4159f",
+        "ja 430f",
         "vmovdqu ymm8, ymmword ptr [rsi]",
         "vpcmpeqb ymm9, ymm8, ymm0",
         "vptest ymm9, ymm9",
-        "jne 4159f", // NUL in `needle[0..32)`: the scalar loop exits early enough
-        "mov ecx, -1",
-        "4159:",
-        "vmovd xmm10, ecx",
-        "cmp ecx, 1",
-        "je 430f",
+        "jne 430f", // NUL in `needle[0..32)`: the scalar loop exits early enough
+        "vpcmpeqd xmm10, xmm10, xmm10", // on (`-1`)
         "jmp 416b",
         // The ~22-byte scalar verify loops (`43:`, `271:`) sit inside one 32B window so they never
         // straddle a 64B fetch line (Zen 3: a straddling `271:` cost ~1 ns on a 16B haystack hit).
@@ -187,19 +186,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 43b",
         "44:",
-        "add r11, {charge}",
-        "cmp rdi, r11",
-        "js 90f",
-        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm11`: the excess over the
-        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
-        // leaves no debt ahead of the scan.
-        "vmovq rax, xmm11",
-        "cmp rcx, rax",
-        "jbe 448f",
-        "vmovq xmm11, rcx",
-        "mov rcx, rax",
-        "448:",
-        "add r11, rcx",
+        strstr_charge_depth!(deepest = "xmm11", skip = "448"),
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 42b",
@@ -239,10 +226,8 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "dec eax",
         "and r9d, eax",
         "je 29f",
-        // Tier 1 verifies candidates with the scalar loop (short haystacks see few candidates; the
-        // lazy vector verify is set up for the main loop at `20:`). `xmm11` is the deepest
-        // scalar-verify mismatch so far (see `44:`; reset here and at `20:`, which keeps the
-        // `O(n + m)` bound).
+        // Tier 1 verifies with the scalar loop (the vector verify is main-loop only, see `20:`);
+        // `xmm11` is `strstr_charge_depth!`'s deepest mismatch so far (also reset at `20:`).
         "vpxor xmm11, xmm11, xmm11",
         "27:",
         "tzcnt eax, r9d",
@@ -258,19 +243,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 271b",
         "28:",
-        "add r11, {charge}",
-        "cmp rdi, r11",
-        "js 90f",
-        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm11`: the excess over the
-        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
-        // leaves no debt ahead of the scan.
-        "vmovq rax, xmm11",
-        "cmp rcx, rax",
-        "jbe 288f",
-        "vmovq xmm11, rcx",
-        "mov rcx, rax",
-        "288:",
-        "add r11, rcx",
+        strstr_charge_depth!(deepest = "xmm11", skip = "288"),
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 27b",

@@ -10,7 +10,7 @@
 //!   - `16 <= span < 32`: 128-bit `xmm` 2-byte prefilter + overlapping tail (no `vzeroupper`).
 //!   - `span >= 32`: 32B/iter AVX2 `vpcmpeqb` + `vpand` prefilter with overlapping final 32B
 //!     chunk, inline candidate verification, and an amortized anti-quadratic debt pointer
-//!     (`orig_hay - 4096`) that tail-calls [`crate::twoway::memmem_twoway`] (`O(n + m)`).
+//!     (`orig_hay - DEBT_SLACK - nlen`) that tail-calls [`crate::twoway::memmem_twoway`] (`O(n + m)`).
 //! - Strictly in-bounds: never reads a single byte outside `[hay, hay + hlen)` or
 //!   `[needle, needle + nlen)`.
 
@@ -280,16 +280,11 @@ pub unsafe extern "C" fn memmem(
         "ret",
         "47:",
         "add rcx, 32",
-        "add r11, {charge}",
-        "cmp rdi, r11",
-        "js 50f",
-        "add r11, r10", // mismatch depth, charged after the check
-        "jmp 481f",
+        "add r11, r10",
         "48:",
         "add r11, {charge}",
         "cmp rdi, r11",
         "js 50f",
-        "481:",
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 41b",
@@ -341,10 +336,9 @@ pub unsafe extern "C" fn memmem(
         "inc r8",
         "dec rsi",
         "je 39b",
-        "add r11, {charge}",
+        "lea r11, [r11 + r10 + {charge}]",
         "cmp rdi, r11",
         "js 50b",
-        "add r11, r10", // mismatch depth, charged after the check
         "jmp 260b",
         "262:",
         "inc rdi",

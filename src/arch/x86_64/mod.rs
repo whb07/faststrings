@@ -106,6 +106,29 @@ macro_rules! nt_cold_init {
     };
 }
 
+/// Long-verify false-positive charge for the `strstr` kernels, which do not know `nlen`: adds
+/// `DEBT_CHARGE + min(depth, deepest so far)` to the debt pointer `r11` (mismatch depth in `rcx`,
+/// the deepest so far kept in vector register `deepest`; clobbers `rax`/`rcx`) and tail-calls
+/// Two-Way at `90f` once the debt passes the scan position `rdi`. The excess over the running
+/// maximum sums to at most `nlen`, so a deep near-match never hands off on its own and total work
+/// stays `O(n + m)` (see [`crate::twoway::DEBT_SLACK`]). `skip` is a free local label.
+#[cfg(not(faststrings_force_sse2))]
+macro_rules! strstr_charge_depth {
+    (deepest = $reg:literal, skip = $skip:literal $(,)?) => {
+        concat!(
+            "vmovq rax, ", $reg, "\n",
+            "cmp rcx, rax\n",
+            "jbe ", $skip, "f\n",
+            "vmovq ", $reg, ", rcx\n",
+            "mov rcx, rax\n",
+            $skip, ":\n",
+            "lea r11, [r11 + rcx + {charge}]\n",
+            "cmp rdi, r11\n",
+            "js 90f\n",
+        )
+    };
+}
+
 cfg_x86_tier! { mod_avx2 => mod avx2; }
 cfg_x86_tier! { has_avx512 => mod avx512; }
 cfg_x86_tier! { has_sse2 => mod sse2; }

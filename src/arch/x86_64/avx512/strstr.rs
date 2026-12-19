@@ -1,12 +1,14 @@
 //! `x86_64` AVX-512 `strstr` tuned for zero upfront `strlen(haystack)`, 1-op short-needle
 //! verification, and `O(n + m)` worst-case.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16..zmm18`, `zmm24`, and `k0..k4`, `k7` only (zero `vzeroupper` needed):
+//! Uses `#[unsafe(naked)]` with `zmm16..zmm18`, `zmm24`, `xmm25`, and `k0..k4`, `k7` only (zero
+//! `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - Empty needle returns `haystack`; 1-byte needle tail-jumps to [`super::strchr`].
 //! - Multi-byte needle (`nlen >= 2`): preloads `needle[0..nlen]` into `zmm24` with exact
-//!   `k7 = bzhi(-1, nlen)` verify mask when `nlen <= 63` (page-safe), and picks two distinct
-//!   probe bytes `(b0, b1)` at `(0, off)` with `off <= 63`.
+//!   `k7 = bzhi(-1, nlen)` verify mask when `nlen <= 63` (page-safe), or its first 64 bytes with
+//!   `k7` all ones for a longer needle, and picks two distinct probe bytes `(b0, b1)` at
+//!   `(0, off)` with `off <= 63`.
 //! - Runs a page-budgeted 64B/iter ZMM loop checking `NUL || (b0 && b1)` with `vpcmpeqb` +
 //!   `vptestnmb` + `kortestq` across `(p & 0xfff) <= 0xf80` (proving `[p..p+64)`, `[p+off..p+off+64)`,
 //!   and `[cand..cand+nlen)` all stay strictly inside the same 4 KiB page!).
@@ -14,11 +16,11 @@
 //!   probe from the block's own `b1` mask shifted down by `off` (top `off` lanes, whose `b1` byte
 //!   lies in the next block, count as candidates), so a run of `needle[0]` at a page edge no
 //!   no longer charges a false positive per lane, and no load ever touches the next page.
-//! - Candidate verification for `nlen <= 63` executes a single fault-suppressed `vpcmpnequb k3{k7}`
-//!   when the candidate's whole 64B window stays on its page (else a scalar loop, so masked-off
-//!   lanes never touch a neighbouring page), with an amortized anti-quadratic debt pointer
-//!   (`orig_hay - DEBT_SLACK`, charged `DEBT_CHARGE` per false positive, plus the mismatch
-//!   depth after the check) into
+//! - Candidate verification executes a single fault-suppressed `vpcmpnequb k3{k7}` (for a
+//!   needle longer than 63 bytes, of its first 64 bytes, then a scalar loop for the rest) when
+//!   the candidate's whole 64B window stays on its page (else a scalar loop, so masked-off lanes
+//!   never touch a neighbouring page), with an amortized anti-quadratic debt pointer
+//!   (`orig_hay - DEBT_SLACK`, see [`crate::twoway::DEBT_SLACK`]) into
 //!   [`crate::twoway::strstr_twoway`] for strict `O(n + m)` worst-case without false fallbacks on
 //!   multi-MiB benign haystacks.
 
@@ -142,11 +144,11 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add rax, rdi",
         "test r10d, r10d",
         "je 430f",
-        "cmp r10d, 64",
-        "je 427f", // needle longer than 63 bytes (`427:`); shorter ones match in one compare
         "test edx, edx",
         "je 425f",
-        "422:",
+        "422:", // `[cand, cand + 64)` is page-safe here
+        "cmp r10d, 64",
+        "je 427f", // needle longer than 63 bytes (`427:`); shorter ones match in one compare
         "vpcmpnequb k3{{k7}}, zmm24, zmmword ptr [rax]",
         "kortestq k3, k3",
         "je 49f",
@@ -189,28 +191,11 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "jmp 43b",
         "439:",
         "kmovq r9, k4",
-        "add r11, {charge}",
-        "cmp rdi, r11",
-        "js 90f",
-        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm25`: the excess over the
-        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
-        // leaves no debt ahead of the scan.
-        "vmovq rax, xmm25",
-        "cmp rcx, rax",
-        "jbe 438f",
-        "vmovq xmm25, rcx",
-        "mov rcx, rax",
-        "438:",
-        "add r11, rcx",
+        strstr_charge_depth!(deepest = "xmm25", skip = "438"),
         "jmp 441b",
-        // Needle longer than 63 bytes: compare its first 64 bytes (all lanes of `k7`) if the
-        // candidate window stays on its page, then verify the rest from byte 64.
+        // Needle longer than 63 bytes: compare its first 64 bytes (all lanes of `k7`; the window
+        // is page-safe, see `422:`), then verify the rest from byte 64.
         "427:",
-        "mov ecx, eax",
-        "and ecx, 0xfff",
-        "add ecx, 64",
-        "cmp ecx, 4096",
-        "ja 430b",
         "vpcmpnequb k3{{k7}}, zmm24, zmmword ptr [rax]",
         "kortestq k3, k3",
         "jne 44b",
@@ -283,19 +268,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "jmp 271b",
         "279:",
         "kmovq r9, k4",
-        "add r11, {charge}",
-        "cmp rdi, r11",
-        "js 90f",
-        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm25`: the excess over the
-        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
-        // leaves no debt ahead of the scan.
-        "vmovq rax, xmm25",
-        "cmp rcx, rax",
-        "jbe 278f",
-        "vmovq xmm25, rcx",
-        "mov rcx, rax",
-        "278:",
-        "add r11, rcx",
+        strstr_charge_depth!(deepest = "xmm25", skip = "278"),
         "jmp 281b",
         // Long needle (no NUL in `needle[0..64)`): verify each candidate's first 64 bytes with
         // `zmm24` (all lanes), then the rest in the scalar loop.

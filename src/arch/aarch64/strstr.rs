@@ -11,7 +11,8 @@
 //!   - 32B-aligned 32B/iter fused candidate (`cmeq` + `and` + `addp`) + NUL (`umin` + `uminv`)
 //!     NEON loop (`32 | 4096`) with branchless `(x - 1) & ~x` NUL masking.
 //!   - Inline verification (`2B..=32B` branchless, `> 32B` NEON `eor` + `umaxp`) and an
-//!     amortized anti-quadratic debt pointer (`orig_hay - 4096`) into
+//!     amortized anti-quadratic debt pointer (`orig_hay - DEBT_SLACK - nlen`, see
+//!     [`crate::twoway::DEBT_SLACK`]) into
 //!     [`crate::twoway::strstr_twoway`] for $O(n + m)$ worst-case without false fallbacks on
 //!     multi-MiB benign haystacks.
 //! - `mte-safe` feature: restricts every scan load on `haystack` to strictly 16B-aligned
@@ -275,19 +276,13 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 59f",
-        // False positive: charge `{charge}` (`DEBT_CHARGE`) per candidate and check, then add the
-        // mismatch depth of a long verify after the check, so one deep near-match never hands off.
+        // False positive: charge `DEBT_CHARGE` (plus the mismatch depth of a long verify).
         "565:",
-        "add x15, x15, #{charge}",
-        "cmp x0, x15",
-        "b.mi 90f",
         "add x15, x15, x9",
-        "b 571f",
         "57:",
         "add x15, x15, #{charge}",
         "cmp x0, x15",
         "b.mi 90f",
-        "571:",
         "cbnz x10, 52b",
         "cbz x11, 58f",
         "mov x10, x11",
@@ -393,8 +388,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "b 84b",
         "86:",
         // Byte-verify candidate at `x0` (at most 31 times before entering `40:`), charging
-        // amortized debt `x15` on mismatch so huge periodic needles hand off to Two-Way on the
-        // first mismatch instead of repeating up to 31 full scalar scans.
+        // amortized debt `x15` on mismatch so huge periodic needles hand off to Two-Way within two
+        // deep mismatches (the `+ nlen` slack absorbs one) instead of repeating up to 31 full
+        // scalar scans.
         "mov x9, #1",
         "87:",
         "cmp x9, x4",
@@ -406,10 +402,10 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add x9, x9, #1",
         "b 87b",
         "875:",
+        "add x15, x15, x9",
         "add x15, x15, #{charge}",
         "cmp x0, x15",
         "b.mi 90f",
-        "add x15, x15, x9",
         "b 85b",
         // Anti-quadratic debt caught up with the scan: tail-call Two-Way from `x0`.
         ".p2align 4",
@@ -442,7 +438,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "mov x2, x1",
         "dup v16.16b, w6",
         "sub x15, x0, #{slack}",
-        "mov x14, #0", // deepest byte-verify mismatch so far (see `24:`)
+        "mov x3, #0", // deepest byte-verify mismatch so far (see `24:`; `x3`/`w3` is otherwise unused here)
         "and x8, x0, #-16",
         "lsl x9, x0, #2",
         "ldr q0, [x8]",
@@ -497,22 +493,17 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "b.ne 24f",
         "add x4, x4, #1",
         "b 22b",
+        // `nlen` is unknown here: charge `min(depth, deepest so far)` and keep the deepest in `x3`
+        // (see `crate::twoway::DEBT_SLACK`).
         "24:",
-        "add x15, x15, #{charge}",
-        "cmp x17, x15",
-        "b.mi 90f",
-        // `nlen` is unknown here: charge `min(depth, deepest so far)` and keep the deepest in
-        // `x14` (the excess over the running maximum sums to at most `nlen`: still `O(n + m)`).
-        "cmp x4, x14",
-        "csel x5, x4, x14, ls",
-        "csel x14, x14, x4, ls",
+        "cmp x4, x3",
+        "csel x5, x4, x3, ls",
+        "csel x3, x3, x4, ls",
         "add x15, x15, x5",
-        "b 251f",
         "25:",
         "add x15, x15, #{charge}",
         "cmp x17, x15",
         "b.mi 90f",
-        "251:",
         "cbnz x10, 21b",
         "29:",
         "cbz x11, 10b",

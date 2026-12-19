@@ -13,7 +13,8 @@
 //!   and `p2` independently (forward when safe, backward `[p + span - 64]` when `[p..p+span)`
 //!   ends within 63B of a page end), and page-edge candidates are verified with a scalar loop.
 //! - `span > 64`: 64B/iter ZMM `vpcmpeqb` + masked `vpcmpeqb` prefilter + overlapping final 64B
-//!   vector, with an amortized anti-quadratic debt pointer (`orig_hay - 4096`) into
+//!   vector, with an amortized anti-quadratic debt pointer (`orig_hay - DEBT_SLACK`, `- nlen`
+//!   for a needle longer than 64 bytes) into
 //!   [`crate::twoway::memmem_twoway`].
 
 use core::arch::naked_asm;
@@ -201,10 +202,9 @@ pub unsafe extern "C" fn memmem(
         "ret",
         "47:",
         "add rcx, 64",
-        "add r11, {charge}",
+        "lea r11, [r11 + r10 + {charge}]",
         "cmp rdi, r11",
         "js 50f",
-        "add r11, r10", // mismatch depth, charged after the check
         "blsr r9, r9",
         "jne 45b",
         "cmp rsi, 64",

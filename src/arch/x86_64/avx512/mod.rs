@@ -453,6 +453,7 @@ macro_rules! impl_strcpy_kernel {
                 "82:",
                 $cold_ret,
                 "ret",
+                kernel_section_align!(),
             )
         }
     };
@@ -798,25 +799,18 @@ macro_rules! impl_strncpy_kernel {
                 "70:",
                 "test rcx, rcx",
                 "je 79f",
-                "78:",
                 "mov rdi, r8",
                 "mov rdx, r9",
                 "vpxorq xmm16, xmm16, xmm16",
                 nt_fill_zmm!(),
-                // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+                // Cold one-time NT threshold init (`nt_cold_init!`), then retry the threshold check.
                 ".p2align 4",
                 "79:",
-                "push rax",
-                "push r8",
-                "push r9",
-                "call {init_nt}",
-                "pop r9",
-                "pop r8",
-                "pop rax",
-                "vpxorq xmm22, xmm22, xmm22",
-                "cmp r9, qword ptr [rip + {nt_thresh}]",
-                "jb 54b",
-                "jmp 78b",
+                nt_cold_init!(
+                    save = ["rax", "r8", "r9"],
+                    reload = "vpxorq xmm22, xmm22, xmm22\n",
+                    retry = "58b",
+                ),
                 // Cold page-cross path: `(src & 0xfff) > 0xfc0` (`rdx >= 1`).
                 ".p2align 4",
                 "80:",
@@ -838,6 +832,7 @@ macro_rules! impl_strncpy_kernel {
                 "mov r8, rdi",
                 "lea r9, [rdx - 1]",
                 "jmp 55b",
+                kernel_section_align!(),
                 nt_thresh = sym super::super::cache::NT_MEMSET_THRESHOLD,
                 init_nt = sym super::super::cache::init_nt_thresholds,
             )
@@ -1046,6 +1041,7 @@ macro_rules! impl_spn_body {
                 "add rax, 64",
                 "jmp 515b",
                 $($tier1,)*
+                kernel_section_align!(),
                 luts = sym super::super::avx2::SPN_LUTS,
                 $($extra_syms)*
             )

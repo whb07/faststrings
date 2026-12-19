@@ -77,7 +77,12 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "csel x0, x0, x1, lo",
         "ret",
         // Tier 3: >= 64 bytes — 64B-aligned 64B/iter NEON `ldr q` + `umin`/`uminv` loop.
-        ".p2align 4",
+        // Loop placement (`apple_else!`): Apple keeps the 16B-aligned loop start; elsewhere `20:` is
+        // 32B-aligned (padding after a `ret`, never executed) so the 6-instruction preheader puts
+        // `21:` at 24 mod 32 with no executed padding. That splits the loop's `cbz` and `b.hi` into
+        // different 32B fetch windows: on Neoverse N3 a start at 0 mod 32 (both branches in one
+        // window) measured 75.8 ns vs 66.3 ns for 4096B.
+        apple_else!(".p2align 4", ".p2align 5"),
         "20:",
         "cmp x1, #64",
         "b.ls 19f",
@@ -85,8 +90,13 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "add x2, x2, #64", // strictly inside `[x0 + 1 .. x0 + 64]`
         "add x8, x0, x1",
         "sub x9, x8, x2", // remaining budget `>= 1` (exact mod 2^64 even for `usize::MAX`)
-        ".p2align 4",
+        apple_else!(".p2align 4", ""),
         "21:",
+        // Assemble-time guard for the placement above: the preheader must stay 24 bytes.
+        apple_else!(
+            "",
+            ".if (21b - 20b) != 24\n.error \"strnlen: 20:..21: preheader must stay 24 bytes\"\n.endif",
+        ),
         "ldr q0, [x2]",
         "ldr q1, [x2, #16]",
         "ldr q2, [x2, #32]",
@@ -169,6 +179,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "fmov x3, d0",
         "sub x0, x2, x0",
         "b 24b",
+        kernel_section_align!(),
     )
 }
 
@@ -221,5 +232,6 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "cmp x0, x1",
         "csel x0, x0, x1, lo",
         "ret",
+        kernel_section_align!(),
     )
 }

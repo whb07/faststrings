@@ -153,7 +153,9 @@ macro_rules! impl_strcpy_kernel {
                 "uminv b6, v6.16b",
                 "fmov w5, s6",
                 "cbz w5, 35f",
-                ".p2align 4",
+                // The 16-instruction (64B) loop below fits one 64B fetch line only when 64B-aligned
+                // (the at most 15 padding `nop`s run once per long string, never per iteration).
+                ".p2align 6",
                 "31:",
                 "str q0, [x3]",
                 "ldr q0, [x2, #64]",
@@ -227,6 +229,7 @@ macro_rules! impl_strcpy_kernel {
                 "89:",
                 $ret_cold,
                 "ret",
+                kernel_section_align!(),
             )
         }
 
@@ -350,21 +353,56 @@ macro_rules! impl_strcpy_kernel {
                 "str q4, [x0, x7]",
                 $mte_ret_tail,
                 "ret",
+                kernel_section_align!(),
             )
         }
+    };
+}
+
+/// Compile-time microarchitecture selector for asm template pieces: `apple_else!(apple, other)`
+/// expands to `apple` when `target_vendor = "apple"` (macOS / iOS, which only run on Apple cores)
+/// and to `other` everywhere else (Linux / Android / Windows, i.e. Neoverse, Cortex, Ampere, ...).
+/// Use it only where the two core families measurably disagree, and keep both arms benchmarked.
+#[cfg(target_vendor = "apple")]
+macro_rules! apple_else {
+    ($apple:expr, $other:expr $(,)?) => {
+        $apple
+    };
+}
+#[cfg(not(target_vendor = "apple"))]
+macro_rules! apple_else {
+    ($apple:expr, $other:expr $(,)?) => {
+        $other
     };
 }
 
 /// Runtime-checked 64B `dc zva` 256B/iter zero-fill (`[$dst, $end)`), shared by `memset` and
 /// both `impl_strncpy_body!` variants (default and `mte-safe`).
 ///
-/// Preconditions: `$end - $dst > 256`, `v0` is all zeros, `x0` holds the return value. Verifies
-/// `DCZID_EL0 & 0x1f == 4` (`DZP == 0` and 64B ZVA block), else branches to `$fallback`.
+/// Preconditions: `$end - $dst > 256`, `v0` is all zeros, `x0` holds the return value. Branches
+/// to `$fallback` (the caller's `stp q0, q0` loop) unless `DCZID_EL0 & 0x1f == 4` (`DZP == 0` and
+/// 64B ZVA block) and, on Apple targets only, `$end - $dst >= 16 KiB`:
+/// - Apple cores (M5): `dc zva` of a cache-resident buffer is 20-40% slower than `stp q` below
+///   ~8 KiB and, when the same lines are zeroed repeatedly, intermittently costs ~90-210 ns per
+///   call regardless of size; from ~16 KiB up it is up to 2x faster (Apple's own `memset` also
+///   switches at ~16 KiB).
+/// - Neoverse (N3): `dc zva` is a steady 25-31% faster than `stp q` from 512B up, so the
+///   whole `> 256B` range uses it (zero `memset` 512B-8 KiB measured 1.7-1.9x faster than
+///   `stp q`, with no intermittent stalls).
+///
 /// Uses local labels `901..=906`; clobbers `$cur` and `x5..x8`. Every access lies strictly within
 /// `[$dst, $end)` (MTE-safe).
 macro_rules! dc_zva_256 {
     (dst = $dst:literal, end = $end:literal, cur = $cur:literal, fallback = $fallback:literal) => {
         concat!(
+            apple_else!(
+                concat!(
+                    "sub x5, ", $end, ", ", $dst, "\n",
+                    "cmp x5, #4, lsl #12\n",
+                    "b.lo ", $fallback, "\n",
+                ),
+                "",
+            ),
             "mrs x5, dczid_el0\n",
             "and x5, x5, #0x1f\n",
             "cmp x5, #4\n",
@@ -806,6 +844,7 @@ macro_rules! impl_strncpy_body {
                 "84:",
                 $ret_end,
                 "ret",
+                kernel_section_align!(),
                 zmask = sym super::ZERO_MASK,
             )
         }
@@ -1028,6 +1067,7 @@ macro_rules! impl_strncpy_body {
                 ".p2align 4",
                 "580:",
                 dc_zva_256!(dst = "x13", end = "x14", cur = "x15", fallback = "575b"),
+                kernel_section_align!(),
             )
         }
     };
@@ -1294,6 +1334,7 @@ macro_rules! impl_spn_body {
                 "orr x11, x11, x5",
                 "orr x12, x12, x6",
                 "b 506b",
+                kernel_section_align!(),
                 $($sym_name = sym $sym_path,)*
             )
         }
@@ -1376,6 +1417,7 @@ macro_rules! impl_spn_body {
                 $ret_at_off,
                 "98:",
                 $empty_set,
+                kernel_section_align!(),
                 $($sym_name = sym $sym_path,)*
             )
         }

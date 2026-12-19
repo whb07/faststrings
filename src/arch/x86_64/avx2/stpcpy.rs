@@ -193,5 +193,6 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "82:",
         "mov rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }

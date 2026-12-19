@@ -201,5 +201,6 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "sub r9, 32",
         "ja 81b",
         "jmp 19b",
+        kernel_section_align!(),
     )
 }

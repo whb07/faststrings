@@ -191,5 +191,6 @@ pub unsafe extern "C" fn strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "jmp 4b",
         "82:",
         "ret",
+        kernel_section_align!(),
     )
 }

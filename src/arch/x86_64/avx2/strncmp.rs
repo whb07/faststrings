@@ -290,5 +290,6 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "sub eax, r8d",
         "vzeroupper",
         "ret",
+        kernel_section_align!(),
     )
 }

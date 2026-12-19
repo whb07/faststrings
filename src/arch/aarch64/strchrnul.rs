@@ -152,6 +152,7 @@ pub unsafe extern "C" fn strchrnul(_s: *const u8, _c: i32) -> *const u8 {
         "clz x3, x3",
         "add x0, x2, x3, lsr #2",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -190,5 +191,6 @@ pub unsafe extern "C" fn strchrnul(_s: *const u8, _c: i32) -> *const u8 {
         "clz x3, x3",
         "add x0, x2, x3, lsr #2",
         "ret",
+        kernel_section_align!(),
     )
 }

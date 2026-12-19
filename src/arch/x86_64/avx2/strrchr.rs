@@ -438,5 +438,6 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "and eax, r11d",
         "je 55b",
         "jmp 46b",
+        kernel_section_align!(),
     )
 }

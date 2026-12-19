@@ -82,7 +82,7 @@ pub unsafe extern "C" fn memmem(
         "jne 17f",
         "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rdx]",
         "16:",
-        "lea r11, [rdi - 4096]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "lea r11, [rdi - {slack}]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         "cmp rsi, 64",
         "ja 30f",
         // `1 <= span <= 64`: one-shot fault-suppressed masked ZMM 2-byte prefilter (cold `18:` if
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn memmem(
         "kortestq k4, k4",
         "je 48f",
         "411:",
-        "add r11, 64",
+        "add r11, {charge}",
         "cmp rdi, r11",
         "js 50f",
         "blsr r9, r9",
@@ -201,7 +201,7 @@ pub unsafe extern "C" fn memmem(
         "ret",
         "47:",
         "add rcx, 64",
-        "lea r11, [r11 + r10 + 64]",
+        "lea r11, [r11 + r10 + {charge}]",
         "cmp rdi, r11",
         "js 50f",
         "blsr r9, r9",
@@ -346,8 +346,11 @@ pub unsafe extern "C" fn memmem(
         "421:",
         "kmovq r9, k5",
         "jmp 411b",
+        kernel_section_align!(),
         memchr_fn = sym super::memchr,
         twoway_fn = sym crate::twoway::memmem_twoway,
+        slack = const crate::twoway::DEBT_SLACK,
+        charge = const crate::twoway::DEBT_CHARGE,
         iota = sym WORD_IOTA,
     )
 }

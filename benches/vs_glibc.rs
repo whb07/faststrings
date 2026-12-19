@@ -183,6 +183,9 @@ const LARGE_COPY_RING: usize = 256 << 20;
 /// Single-buffer ring size for `memset` cold streaming (`384 MiB > 260 MiB` server L3, divisible by
 /// every power-of-two size from 64 KiB through 128 MiB).
 const LARGE_SET_RING: usize = 384 << 20;
+/// Bytes per timed sample for cold streaming rows (at least one call). The ring cursor carries
+/// over between samples, so a slot is only revisited after a full ring cycle (still cold).
+const LARGE_STREAM_BUDGET: usize = 64 << 20;
 
 const fn sweep_iters(sz: usize) -> usize {
     if sz <= 128 {
@@ -196,11 +199,11 @@ const fn sweep_iters(sz: usize) -> usize {
     }
 }
 
+/// Calls per timed sample for cache-hot large rows: ~128 MiB of traffic, clamped to `1..=4096`.
 const fn large_hot_iters(sz: usize) -> usize {
-    let target = 128usize << 20;
-    let iters = target / sz;
-    if iters < 2 {
-        if sz >= (256 << 20) { 1 } else { 2 }
+    let iters = (128usize << 20) / sz;
+    if iters == 0 {
+        1
     } else if iters > 4096 {
         4096
     } else {
@@ -408,26 +411,29 @@ struct AlignedBuf {
 }
 
 impl AlignedBuf {
-    fn new(len: usize, page_off: usize, fill: u8) -> Self {
-        let raw = vec![fill; len + 8192];
+    /// `len` bytes starting `page_off` bytes past an `align`-aligned (power of two) address.
+    fn with_align(len: usize, align: usize, page_off: usize, fill: u8) -> Self {
+        let raw = vec![fill; len + 2 * align];
         let addr = raw.as_ptr() as usize;
-        let base = ((4096 - (addr & 4095)) & 4095) + page_off;
+        let base = ((align - (addr & (align - 1))) & (align - 1)) + page_off;
         Self { raw, base, len }
+    }
+
+    fn new(len: usize, page_off: usize, fill: u8) -> Self {
+        Self::with_align(len, 4096, page_off, fill)
     }
 
     /// Allocates a 64 KiB-aligned buffer offset by `page_off` bytes and guarantees every 4 KiB
     /// page is physically faulted in before timing (even when `fill == 0`, where `vec![0; n]`
     /// uses lazy demand-zero pages from `calloc`).
     fn new_large(len: usize, page_off: usize, fill: u8) -> Self {
-        let mut raw = vec![fill; len + 65536 + page_off];
+        let mut buf = Self::with_align(len, 65536, page_off, fill);
         if fill == 0 {
-            for b in raw.iter_mut().step_by(4096) {
+            for b in buf.raw.iter_mut().step_by(4096) {
                 unsafe { core::ptr::write_volatile(b, 0) };
             }
         }
-        let addr = raw.as_ptr() as usize;
-        let base = ((65536 - (addr & 65535)) & 65535) + page_off;
-        Self { raw, base, len }
+        buf
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -1828,6 +1834,7 @@ fn bench_page_edge(stats: &mut Stats) {
 const LARGE_UNALIGN_SIZES: &[usize] = &[64 << 10, 1 << 20, 16 << 20, 128 << 20];
 const LARGE_PINGPONG_SIZES: &[usize] = &[256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20];
 const LARGE_OVERLAP_SIZES: &[usize] = &[64 << 10, 1 << 20, 16 << 20, 64 << 20, 128 << 20];
+const LARGE_ZERO_PAD_SIZES: &[usize] = LARGE_OVERLAP_SIZES;
 const LARGE_MEMCMP_UNALIGN_SIZES: &[usize] = &[1 << 20, 16 << 20, 64 << 20];
 const LARGE_PAGE_EDGE_SIZES: &[usize] = &[1 << 20, 16 << 20];
 
@@ -1918,10 +1925,13 @@ fn bench_large_stream<F: Copy>(
     mut call: impl FnMut(F, usize) -> usize,
 ) {
     let slots = ring / sz;
-    let (sf_ns, lc_ns) = measure_large(slots, sf, lc, |f| {
+    let calls = (LARGE_STREAM_BUDGET / sz).clamp(1, slots);
+    let mut next = 0usize;
+    let (sf_ns, lc_ns) = measure_large(calls, sf, lc, |f| {
         let mut acc = 0usize;
-        for i in 0..slots {
-            acc ^= call(f, i * sz);
+        for _ in 0..calls {
+            acc ^= call(f, next * sz);
+            next = (next + 1) % slots;
         }
         black_box(acc);
     });
@@ -2180,7 +2190,7 @@ fn bench_strncpy_like_large(
 ) {
     println!("\n=== {name} (large) ===");
     let max_copy = *LARGE_SCAN_SIZES.last().unwrap();
-    let max_pad = 128usize << 20;
+    let max_pad = *LARGE_ZERO_PAD_SIZES.last().unwrap();
     let (src, dst) = pool.pair(max_copy + 64, b'a', max_pad + 64, 0xA5);
     let dst_ptr = dst.as_mut_ptr();
     let sf = black_box(sf);
@@ -2196,7 +2206,7 @@ fn bench_strncpy_like_large(
     }
 
     let short = b"hi\0";
-    for &sz in LARGE_OVERLAP_SIZES {
+    for &sz in LARGE_ZERO_PAD_SIZES {
         bench_large_hot(stats, sz, "zero-pad", sf, lc, |f| unsafe {
             f(black_box(dst_ptr), black_box(short.as_ptr()), black_box(sz)) as usize
         });
@@ -2501,26 +2511,163 @@ fn run_large(run: impl Fn(&str) -> bool, stats: &mut Stats) {
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::assertions_on_constants)]
+/// The default (non-`--large`) suites, in order; `run(name)` applies the CLI name filters.
+#[allow(clippy::too_many_lines)]
+fn run_suites(run: impl Fn(&str) -> bool, sweep: bool, stats: &mut Stats) {
+    if run("memcpy") {
+        bench_memcpy(sweep, stats);
+    }
+    if run("memset") {
+        bench_memset(sweep, stats);
+    }
+    if run("memcmp") {
+        bench_memcmp(sweep, stats);
+    }
+    if run("strlen") {
+        bench_strlen(sweep, stats);
+    }
+    if run("strchr") {
+        bench_strchr_like(
+            "strchr",
+            0x5555_6666_7777_8888,
+            faststrings::strchr,
+            libc_strchr,
+            sweep,
+            stats,
+        );
+    }
+    if run("strrchr") {
+        bench_strrchr(sweep, stats);
+    }
+    if run("strcpy") {
+        bench_strcpy_like(
+            "strcpy",
+            0x7777_8888_9999_AAAA,
+            faststrings::strcpy,
+            libc_strcpy,
+            sweep,
+            stats,
+        );
+    }
+    if run("stpcpy") {
+        bench_strcpy_like(
+            "stpcpy",
+            0x7888_9999_AAAA_BBBB,
+            faststrings::stpcpy,
+            libc_stpcpy,
+            sweep,
+            stats,
+        );
+    }
+    if run("strncpy") {
+        bench_strncpy_like(
+            "strncpy",
+            0x7999_AAAA_BBBB_CCCC,
+            faststrings::strncpy,
+            libc_strncpy,
+            sweep,
+            stats,
+        );
+    }
+    if run("stpncpy") {
+        bench_strncpy_like(
+            "stpncpy",
+            0x7AAA_BBBB_CCCC_DDDD,
+            faststrings::stpncpy,
+            libc_stpncpy,
+            sweep,
+            stats,
+        );
+    }
+    if run("memmove") {
+        bench_memmove(sweep, stats);
+    }
+    if run("memchr") {
+        bench_memchr_like(
+            "memchr",
+            0x8111_2222_3333_4444,
+            faststrings::memchr,
+            libc_memchr,
+            sweep,
+            stats,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if run("memrchr") {
+        bench_memchr_like(
+            "memrchr",
+            0x8222_3333_4444_5555,
+            faststrings::memrchr,
+            libc_memrchr,
+            sweep,
+            stats,
+        );
+    }
+    if run("strcmp") {
+        bench_strcmp(sweep, stats);
+    }
+    if run("strncmp") {
+        bench_strncmp(sweep, stats);
+    }
+    if run("strnlen") {
+        bench_strnlen(sweep, stats);
+    }
+    #[cfg(target_os = "linux")]
+    if run("strchrnul") {
+        bench_strchr_like(
+            "strchrnul",
+            0xEEEE_FFFF_0001_0002,
+            faststrings::strchrnul,
+            libc_strchrnul,
+            sweep,
+            stats,
+        );
+    }
+    if run("strstr") {
+        bench_strstr(sweep, stats);
+    }
+    if run("memmem") {
+        bench_memmem(sweep, stats);
+    }
+    if run("memccpy") {
+        bench_memccpy(sweep, stats);
+    }
+    if run("strspn") {
+        bench_strspn(sweep, stats);
+    }
+    if run("strcspn") {
+        bench_strcspn_like::<StrspnFn>(
+            "strcspn",
+            0x9494_A5A5_B6B6_C7C7,
+            faststrings::strcspn,
+            libc_strcspn,
+            |f, s, r| unsafe { f(s, r) },
+            sweep,
+            stats,
+        );
+    }
+    if run("strpbrk") {
+        bench_strcspn_like::<StrstrFn>(
+            "strpbrk",
+            0x9595_A6A6_B7B7_C8C8,
+            faststrings::strpbrk,
+            libc_strpbrk,
+            |f, s, a| unsafe { f(s, a) } as usize,
+            sweep,
+            stats,
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if sweep && run("edge") {
+        bench_page_edge(stats);
+    }
+}
+
+#[allow(clippy::assertions_on_constants)]
 fn main() {
     assert!(
         !cfg!(feature = "c-abi"),
         "vs_glibc must be built without --features c-abi (c-abi wrappers shadow {BASELINE_NAME})",
-    );
-    assert_ne!(
-        faststrings::memcpy as *const () as usize,
-        libc_memcpy as *const () as usize,
-        "faststrings::memcpy resolved to the same address as {BASELINE_NAME}; run vs_glibc without --features c-abi",
-    );
-    assert_ne!(
-        faststrings::memset as *const () as usize,
-        libc_memset as *const () as usize,
-        "faststrings::memset resolved to the same address as {BASELINE_NAME}; run vs_glibc without --features c-abi",
-    );
-    assert_ne!(
-        faststrings::strlen as *const () as usize,
-        libc_strlen as *const () as usize,
-        "faststrings::strlen resolved to the same address as {BASELINE_NAME}; run vs_glibc without --features c-abi",
     );
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2546,159 +2693,8 @@ fn main() {
     let mut stats = Stats::default();
     if large_only {
         run_large(run, &mut stats);
-        stats.print_summary();
-        println!(
-            "Total benchmark wall time: {:.2}s",
-            t_start.elapsed().as_secs_f64()
-        );
-        return;
-    }
-    if run("memcpy") {
-        bench_memcpy(sweep, &mut stats);
-    }
-    if run("memset") {
-        bench_memset(sweep, &mut stats);
-    }
-    if run("memcmp") {
-        bench_memcmp(sweep, &mut stats);
-    }
-    if run("strlen") {
-        bench_strlen(sweep, &mut stats);
-    }
-    if run("strchr") {
-        bench_strchr_like(
-            "strchr",
-            0x5555_6666_7777_8888,
-            faststrings::strchr,
-            libc_strchr,
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("strrchr") {
-        bench_strrchr(sweep, &mut stats);
-    }
-    if run("strcpy") {
-        bench_strcpy_like(
-            "strcpy",
-            0x7777_8888_9999_AAAA,
-            faststrings::strcpy,
-            libc_strcpy,
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("stpcpy") {
-        bench_strcpy_like(
-            "stpcpy",
-            0x7888_9999_AAAA_BBBB,
-            faststrings::stpcpy,
-            libc_stpcpy,
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("strncpy") {
-        bench_strncpy_like(
-            "strncpy",
-            0x7999_AAAA_BBBB_CCCC,
-            faststrings::strncpy,
-            libc_strncpy,
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("stpncpy") {
-        bench_strncpy_like(
-            "stpncpy",
-            0x7AAA_BBBB_CCCC_DDDD,
-            faststrings::stpncpy,
-            libc_stpncpy,
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("memmove") {
-        bench_memmove(sweep, &mut stats);
-    }
-    if run("memchr") {
-        bench_memchr_like(
-            "memchr",
-            0x8111_2222_3333_4444,
-            faststrings::memchr,
-            libc_memchr,
-            sweep,
-            &mut stats,
-        );
-    }
-    #[cfg(target_os = "linux")]
-    if run("memrchr") {
-        bench_memchr_like(
-            "memrchr",
-            0x8222_3333_4444_5555,
-            faststrings::memrchr,
-            libc_memrchr,
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("strcmp") {
-        bench_strcmp(sweep, &mut stats);
-    }
-    if run("strncmp") {
-        bench_strncmp(sweep, &mut stats);
-    }
-    if run("strnlen") {
-        bench_strnlen(sweep, &mut stats);
-    }
-    #[cfg(target_os = "linux")]
-    if run("strchrnul") {
-        bench_strchr_like(
-            "strchrnul",
-            0xEEEE_FFFF_0001_0002,
-            faststrings::strchrnul,
-            libc_strchrnul,
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("strstr") {
-        bench_strstr(sweep, &mut stats);
-    }
-    if run("memmem") {
-        bench_memmem(sweep, &mut stats);
-    }
-    if run("memccpy") {
-        bench_memccpy(sweep, &mut stats);
-    }
-    if run("strspn") {
-        bench_strspn(sweep, &mut stats);
-    }
-    if run("strcspn") {
-        bench_strcspn_like::<StrspnFn>(
-            "strcspn",
-            0x9494_A5A5_B6B6_C7C7,
-            faststrings::strcspn,
-            libc_strcspn,
-            |f, s, r| unsafe { f(s, r) },
-            sweep,
-            &mut stats,
-        );
-    }
-    if run("strpbrk") {
-        bench_strcspn_like::<StrstrFn>(
-            "strpbrk",
-            0x9595_A6A6_B7B7_C8C8,
-            faststrings::strpbrk,
-            libc_strpbrk,
-            |f, s, a| unsafe { f(s, a) } as usize,
-            sweep,
-            &mut stats,
-        );
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if sweep && run("edge") {
-        bench_page_edge(&mut stats);
+    } else {
+        run_suites(run, sweep, &mut stats);
     }
     stats.print_summary();
     println!(

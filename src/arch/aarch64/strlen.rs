@@ -142,6 +142,7 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "clz x3, x3",
         "add x0, x0, x3, lsr #2",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -178,5 +179,6 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "clz x3, x3",
         "add x0, x0, x3, lsr #2",
         "ret",
+        kernel_section_align!(),
     )
 }

@@ -142,5 +142,6 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         // Since `(s & 0xfff) > 0xfc0`, `r8 & 0xfff == 0xfc0` so `r8 + 64` is 4 KiB-aligned (`256 | 4096`).
         "lea rcx, [r8 + 64]",
         "jmp 20b",
+        kernel_section_align!(),
     )
 }

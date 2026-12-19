@@ -48,6 +48,10 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "mov dword ptr [rdi], ecx",
         "mov dword ptr [rdi + rdx - 4], r8d",
         "ret",
+        // 0..=3 bytes start a fresh 64B line (padding after a `ret`, never executed): from the
+        // 64B-aligned entry this block would otherwise straddle `+0x80` (Emerald Rapids: 0..=3B
+        // measured 2.35-2.65 ns straddling vs 1.8-2.35 ns line-contained).
+        ".p2align 6",
         "12:",
         "test rdx, rdx",
         "je 13f",
@@ -112,31 +116,20 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "70:",
         "test rcx, rcx",
         "je 79f",
-        "78:",
         // Reject forward overlap (`0 < src - dst < n`) back to overlap-safe temporal loop.
         "mov r11, r10",
         "neg r11",
         "cmp r11, rdx",
         "jb 55b",
         nt_copy_zmm!(),
-        // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+        // Cold one-time NT threshold init (`nt_cold_init!`), then retry the threshold check.
         ".p2align 4",
         "79:",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "call {init_nt}",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "mov rax, rdi",
-        "lea r8, [rdi + rdx]",
-        "lea r9, [rsi + rdx]",
-        "mov r10, rdi",
-        "sub r10, rsi",
-        "cmp rdx, qword ptr [rip + {nt_thresh}]",
-        "jb 55b",
-        "jmp 78b",
+        nt_cold_init!(
+            save = ["rdi", "rsi", "rdx"],
+            reload = "mov rax, rdi\n",
+            retry = "50b",
+        ),
         // Backward aligned 256B/iter loop (`src <= dst < src + n`).
         ".p2align 4",
         "60:",
@@ -153,7 +146,8 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "sub rsi, r10",
         "lea rcx, [rdi - 256]",
         "sub rcx, rax",
-        ".p2align 5",
+        // 64B-aligned: the loop's placement must not depend on the size of the code before it.
+        ".p2align 6",
         "61:",
         "vmovdqu64 zmm16, zmmword ptr [rsi - 256]",
         "vmovdqu64 zmm17, zmmword ptr [rsi - 192]",
@@ -174,6 +168,7 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "vmovdqu64 zmmword ptr [rax + 192], zmm23",
         "63:",
         "ret",
+        kernel_section_align!(),
         nt_thresh = sym super::super::cache::NT_MEMCPY_THRESHOLD,
         init_nt = sym super::super::cache::init_nt_thresholds,
     )

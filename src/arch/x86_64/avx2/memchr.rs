@@ -207,5 +207,6 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "sub r10, 32",
         "ja 81b",
         "jmp 19b",
+        kernel_section_align!(),
     )
 }

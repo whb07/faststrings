@@ -103,6 +103,7 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "movdqu xmmword ptr [r8 - 32], xmm2",
         "movdqu xmmword ptr [r8 - 16], xmm3",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -180,6 +181,7 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "movdqu xmmword ptr [r8 - 32], xmm0",
         "movdqu xmmword ptr [r8 - 16], xmm0",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -278,6 +280,7 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "jne 13b",
         "14:",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -312,6 +315,7 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "2:",
         "bsf eax, eax",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -363,6 +367,7 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "3:",
         "xor eax, eax",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -420,6 +425,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "4:",
         "mov rax, r9",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -513,6 +519,7 @@ pub unsafe extern "C" fn strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "jmp 83b",
         "82:",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -660,6 +667,7 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "movdqu xmmword ptr [rax + 48], xmm7",
         "43:",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -708,6 +716,7 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "jae 4b",
         "add rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -762,6 +771,7 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "12:",
         "mov rax, rcx",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -806,6 +816,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "4:",
         "sub eax, ecx",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -861,6 +872,7 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "4:",
         "sub eax, ecx",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -912,6 +924,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "cmp rax, rsi",
         "cmova rax, rsi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -956,6 +969,7 @@ pub unsafe extern "C" fn strchrnul(_s: *const u8, _c: i32) -> *const u8 {
         "bsf eax, eax",
         "add rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -988,6 +1002,7 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "3:",
         "mov rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -999,6 +1014,7 @@ pub unsafe extern "C" fn strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "call {stpncpy}",
         "pop rax",
         "ret",
+        kernel_section_align!(),
         stpncpy = sym stpncpy,
     )
 }
@@ -1077,6 +1093,7 @@ pub unsafe extern "C" fn stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "8:",
         "mov rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -1086,6 +1103,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
     naked_asm!(
         "endbr64",
         "jmp {twoway_fn}",
+        kernel_section_align!(),
         twoway_fn = sym crate::twoway::strstr_twoway,
     )
 }
@@ -1101,6 +1119,7 @@ pub unsafe extern "C" fn memmem(
     naked_asm!(
         "endbr64",
         "jmp {twoway_fn}",
+        kernel_section_align!(),
         twoway_fn = sym crate::twoway::memmem_twoway,
     )
 }
@@ -1165,6 +1184,7 @@ pub unsafe extern "C" fn memccpy(
         "5:",
         "mov rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -1198,6 +1218,7 @@ pub unsafe extern "C" fn strspn(_s: *const u8, _accept: *const u8) -> usize {
         "mov rax, rcx",
         "sub rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -1232,6 +1253,7 @@ pub unsafe extern "C" fn strcspn(_s: *const u8, _reject: *const u8) -> usize {
         "mov rax, rcx",
         "sub rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -1248,6 +1270,7 @@ pub unsafe extern "C" fn strpbrk(_s: *const u8, _accept: *const u8) -> *const u8
         "cmp byte ptr [rax], 0",
         "cmove rax, rcx",
         "ret",
+        kernel_section_align!(),
         strcspn = sym strcspn,
     )
 }

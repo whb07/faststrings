@@ -171,5 +171,6 @@ pub unsafe extern "C" fn strchrnul(_s: *const u8, _c: i32) -> *const u8 {
         "test eax, eax",
         "je 81b",
         "jmp 26b",
+        kernel_section_align!(),
     )
 }

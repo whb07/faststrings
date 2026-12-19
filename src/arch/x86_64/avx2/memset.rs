@@ -69,7 +69,7 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "vzeroupper",
         "ret",
         // 65..=128 bytes (P85).
-        ".p2align 4",
+        ".p2align 6", // keeps the whole P85 block (incl. `vzeroupper; ret`) in one 64B line
         "30:",
         "cmp rdx, 128",
         "ja 40f",
@@ -145,25 +145,17 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "70:",
         "test rcx, rcx",
         "je 79f",
-        "78:",
         nt_fill_ymm!(),
-        // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+        // Cold one-time NT threshold init (`nt_cold_init!`), then retry the threshold check.
         ".p2align 4",
         "79:",
         "vzeroupper",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "call {init_nt}",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "mov rax, rdi",
-        "vmovd xmm0, esi",
-        "vpbroadcastb ymm0, xmm0",
-        "cmp rdx, qword ptr [rip + {nt_thresh}]",
-        "jb 55b",
-        "jmp 78b",
+        nt_cold_init!(
+            save = ["rdi", "rsi", "rdx"],
+            reload = concat!("mov rax, rdi\n", "vmovd xmm0, esi\n", "vpbroadcastb ymm0, xmm0\n"),
+            retry = "50b",
+        ),
+        kernel_section_align!(),
         nt_thresh = sym super::super::cache::NT_MEMSET_THRESHOLD,
         init_nt = sym super::super::cache::init_nt_thresholds,
     )

@@ -344,5 +344,6 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "bsr rax, rax",
         "add rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }

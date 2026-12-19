@@ -60,7 +60,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "vpbroadcastb ymm1, xmm1",
         "vmovd xmm2, ecx",
         "vpbroadcastb ymm2, xmm2",
-        "lea r11, [rdi - 4096]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "lea r11, [rdi - {slack}]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         "mov eax, edi",
         "and eax, 0xfff",
         "cmp eax, 0xfd0",
@@ -134,7 +134,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 43b",
         "44:",
-        "lea r11, [r11 + rcx + 64]",
+        "lea r11, [r11 + rcx + {charge}]",
         "cmp rdi, r11",
         "js 90f",
         "lea eax, [r9 - 1]",
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 271b",
         "28:",
-        "lea r11, [r11 + rcx + 64]",
+        "lea r11, [r11 + rcx + {charge}]",
         "cmp rdi, r11",
         "js 90f",
         "lea eax, [r9 - 1]",
@@ -233,7 +233,10 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "90:",
         "vzeroupper",
         "jmp {twoway_fn}",
+        kernel_section_align!(),
         strchr_fn = sym super::strchr,
         twoway_fn = sym crate::twoway::strstr_twoway,
+        slack = const crate::twoway::DEBT_SLACK,
+        charge = const crate::twoway::DEBT_CHARGE,
     )
 }

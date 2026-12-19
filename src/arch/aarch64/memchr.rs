@@ -173,6 +173,7 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "fmov x3, d1",
         "sub x6, x7, x0",
         "b 24b",
+        kernel_section_align!(),
     )
 }
 
@@ -228,5 +229,6 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "add x0, x0, x6",
         "csel x0, x0, xzr, lo",
         "ret",
+        kernel_section_align!(),
     )
 }

@@ -80,6 +80,32 @@ macro_rules! cfg_x86_tier {
     };
 }
 
+/// Cold one-time non-temporal threshold initialization shared by every AVX2 / AVX-512 kernel
+/// with an NT path (its label `79:`, reached when the cached threshold still reads `0`).
+///
+/// Saves the three live registers `save` (three pushes also re-align the stack to 16B for the
+/// call), calls `{init_nt}` (the kernel supplies `init_nt = sym cache::init_nt_thresholds`),
+/// restores them, re-materializes what the Rust call may have clobbered (`reload`: the return
+/// value in `rax`, broadcast vectors), then jumps back to the kernel's own threshold check at
+/// `retry`, which now reads a non-zero threshold and takes the temporal or NT path exactly as a
+/// warm call would. Clobbers `rcx` and every caller-saved vector register.
+#[cfg(not(faststrings_force_sse2))]
+macro_rules! nt_cold_init {
+    (save = [$a:literal, $b:literal, $c:literal], reload = $reload:expr, retry = $retry:literal $(,)?) => {
+        concat!(
+            "push ", $a, "\n",
+            "push ", $b, "\n",
+            "push ", $c, "\n",
+            "call {init_nt}\n",
+            "pop ", $c, "\n",
+            "pop ", $b, "\n",
+            "pop ", $a, "\n",
+            $reload,
+            "jmp ", $retry, "\n",
+        )
+    };
+}
+
 cfg_x86_tier! { mod_avx2 => mod avx2; }
 cfg_x86_tier! { has_avx512 => mod avx512; }
 cfg_x86_tier! { has_sse2 => mod sse2; }
@@ -439,6 +465,11 @@ mod tests {
     /// `NT_*_THRESHOLD` atomics) against all parallel backend/dispatch sweeps (read locks).
     static NT_THRESH_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+    /// A failing NT test must not cascade into `PoisonError`s in every other sweep.
+    fn nt_lock_read() -> std::sync::RwLockReadGuard<'static, ()> {
+        NT_THRESH_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     const CANARY: u8 = 0xA5;
     const BUF: usize = 1024;
     const GUARD: usize = 16;
@@ -504,6 +535,32 @@ mod tests {
                 strpbrk: super::$($seg)::+::strpbrk,
             }
         };
+    }
+
+    /// One `memmove` of `src` from `got[src_off..]` to `got[src_off + shift..]` (overlapping
+    /// forward/backward or disjoint) inside an all-`CANARY` buffer, checked byte-for-byte over
+    /// the whole buffer against `portable::memmove` on a copy (`exp`).
+    fn check_memmove_shift(
+        memmove: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8,
+        got: &mut [u8],
+        exp: &mut [u8],
+        src: &[u8],
+        src_off: usize,
+        shift: isize,
+        label: core::fmt::Arguments<'_>,
+    ) {
+        let len = src.len();
+        let dst_off = src_off.wrapping_add_signed(shift);
+        got.fill(CANARY);
+        got[src_off..src_off + len].copy_from_slice(src);
+        exp.copy_from_slice(got);
+        let (g, e) = (got.as_mut_ptr(), exp.as_mut_ptr());
+        unsafe {
+            let dg = g.add(dst_off);
+            assert_eq!(memmove(dg, g.add(src_off), len), dg, "{label} ret");
+            portable::memmove(e.add(dst_off), e.add(src_off), len);
+        }
+        assert_eq!(got, exp, "{label}");
     }
 
     fn check_write_into(
@@ -577,24 +634,15 @@ mod tests {
 
                 // memmove: forward overlap, backward overlap, and disjoint.
                 for shift in [-17isize, -1, 0, 1, 17] {
-                    let mut got = [CANARY; BUF];
-                    let mut exp = [CANARY; BUF];
-                    let src_off = 32 + al;
-                    let dst_off = src_off.wrapping_add_signed(shift);
-                    got[src_off..src_off + len].copy_from_slice(&src[al..al + len]);
-                    exp[src_off..src_off + len].copy_from_slice(&src[al..al + len]);
-                    let g_base = got.as_mut_ptr();
-                    let e_base = exp.as_mut_ptr();
-                    let dg = unsafe { g_base.add(dst_off) };
-                    let de = unsafe { e_base.add(dst_off) };
-                    assert_eq!(
-                        unsafe { (b.memmove)(dg, g_base.add(src_off), len) },
-                        dg,
-                        "{} memmove ret",
-                        b.name
+                    check_memmove_shift(
+                        b.memmove,
+                        &mut [CANARY; BUF],
+                        &mut [CANARY; BUF],
+                        &src[al..al + len],
+                        32 + al,
+                        shift,
+                        format_args!("{} memmove len={len} shift={shift}", b.name),
                     );
-                    unsafe { portable::memmove(de, e_base.add(src_off), len) };
-                    assert_eq!(got, exp, "{} memmove len={len} shift={shift}", b.name);
                 }
 
                 // memcmp: equal + leftmost/high-bit diff.
@@ -821,7 +869,7 @@ mod tests {
     }
 
     fn verify_backend(b: &Backend) {
-        let _guard = NT_THRESH_LOCK.read().unwrap();
+        let _guard = nt_lock_read();
         sweep_memory(b);
         sweep_strings(b);
         sweep_search_and_span(b);
@@ -946,6 +994,7 @@ mod tests {
         use core::sync::atomic::{AtomicUsize, Ordering};
         use super::cache::{MIN_THRESHOLD, NT_MEMCPY_THRESHOLD, NT_MEMSET_THRESHOLD};
 
+        type Run<'a> = &'a dyn Fn(*mut u8) -> *mut u8;
         const NT_BUF: usize = 5120;
         const NT_LENS: &[usize] = &[
             257, 384, 511, 512, 513, 575, 576, 577, 639, 640, 641, 704, 767, 768, 769, 832, 960,
@@ -957,8 +1006,8 @@ mod tests {
             got: &mut [u8],
             exp: &mut [u8],
             label: core::fmt::Arguments<'_>,
-            mut run_got: impl FnMut(*mut u8) -> *mut u8,
-            run_ref: impl FnMut(*mut u8) -> *mut u8,
+            run_got: &dyn Fn(*mut u8) -> *mut u8,
+            run_ref: &dyn Fn(*mut u8) -> *mut u8,
         ) {
             // Reset `thresh` to 0 *after* `check_write_into` fills the canary buffers so
             // `--release --features c-abi` cannot pre-initialize it via `slice::fill -> memset`.
@@ -971,9 +1020,10 @@ mod tests {
                 |d| {
                     thresh.store(0, Ordering::Relaxed);
                     let ret = run_got(d);
+                    let probed = thresh.load(Ordering::Relaxed);
                     assert!(
-                        thresh.load(Ordering::Relaxed) >= MIN_THRESHOLD,
-                        "cold init did not populate NT threshold"
+                        probed >= MIN_THRESHOLD,
+                        "cold init did not populate NT threshold ({probed})"
                     );
                     ret
                 },
@@ -996,47 +1046,50 @@ mod tests {
         let saved17 = src[17];
         src[17] = 0;
 
-        // 1. Cold-init path (`79:`) for every NT-capable routine on a 1024B call.
-        check_cold(
-            &NT_MEMSET_THRESHOLD,
-            &mut got,
-            &mut exp,
-            format_args!("{} cold memset", b.name),
-            |d| unsafe { (b.memset)(d, 0x25B, 1024) },
-            |d| unsafe { portable::memset(d, 0x25B, 1024) },
-        );
-        check_cold(
-            &NT_MEMCPY_THRESHOLD,
-            &mut got,
-            &mut exp,
-            format_args!("{} cold memcpy", b.name),
-            |d| unsafe { (b.memcpy)(d, src.as_ptr().add(3), 1024) },
-            |d| unsafe { portable::memcpy(d, src.as_ptr().add(3), 1024) },
-        );
-        check_cold(
-            &NT_MEMCPY_THRESHOLD,
-            &mut got,
-            &mut exp,
-            format_args!("{} cold memmove", b.name),
-            |d| unsafe { (b.memmove)(d, src.as_ptr().add(3), 1024) },
-            |d| unsafe { portable::memmove(d, src.as_ptr().add(3), 1024) },
-        );
-        check_cold(
-            &NT_MEMSET_THRESHOLD,
-            &mut got,
-            &mut exp,
-            format_args!("{} cold strncpy", b.name),
-            |d| unsafe { (b.strncpy)(d, src.as_ptr(), 1024) },
-            |d| unsafe { portable::strncpy(d, src.as_ptr(), 1024) },
-        );
-        check_cold(
-            &NT_MEMSET_THRESHOLD,
-            &mut got,
-            &mut exp,
-            format_args!("{} cold stpncpy", b.name),
-            |d| unsafe { (b.stpncpy)(d, src.as_ptr(), 1024) },
-            |d| unsafe { portable::stpncpy(d, src.as_ptr(), 1024) },
-        );
+        // 1. Cold-init path (`79:` -> `nt_cold_init!` -> retry the threshold check) for every
+        //    NT-capable routine on a 1024B call, which then continues on the temporal path.
+        let cold: [(&str, &AtomicUsize, Run<'_>, Run<'_>); 5] = [
+            (
+                "memset",
+                &NT_MEMSET_THRESHOLD,
+                &|d| unsafe { (b.memset)(d, 0x25B, 1024) },
+                &|d| unsafe { portable::memset(d, 0x25B, 1024) },
+            ),
+            (
+                "memcpy",
+                &NT_MEMCPY_THRESHOLD,
+                &|d| unsafe { (b.memcpy)(d, src.as_ptr().add(3), 1024) },
+                &|d| unsafe { portable::memcpy(d, src.as_ptr().add(3), 1024) },
+            ),
+            (
+                "memmove",
+                &NT_MEMCPY_THRESHOLD,
+                &|d| unsafe { (b.memmove)(d, src.as_ptr().add(3), 1024) },
+                &|d| unsafe { portable::memmove(d, src.as_ptr().add(3), 1024) },
+            ),
+            (
+                "strncpy",
+                &NT_MEMSET_THRESHOLD,
+                &|d| unsafe { (b.strncpy)(d, src.as_ptr(), 1024) },
+                &|d| unsafe { portable::strncpy(d, src.as_ptr(), 1024) },
+            ),
+            (
+                "stpncpy",
+                &NT_MEMSET_THRESHOLD,
+                &|d| unsafe { (b.stpncpy)(d, src.as_ptr(), 1024) },
+                &|d| unsafe { portable::stpncpy(d, src.as_ptr(), 1024) },
+            ),
+        ];
+        for (name, thresh, run_got, run_ref) in cold {
+            check_cold(
+                thresh,
+                &mut got,
+                &mut exp,
+                format_args!("{} cold {name}", b.name),
+                run_got,
+                run_ref,
+            );
+        }
 
         // 2. Force NT thresholds to 512B to exhaustively exercise every NT head/loop/drain/tail
         //    combination and verify strict in-bounds canary preservation.
@@ -1085,26 +1138,14 @@ mod tests {
 
             // `memmove` overlapping (both forward and backward) must NOT corrupt via NT.
             for &shift in &[-65isize, -64, -17, -1, 0, 1, 17, 64, 65] {
-                let src_off = 128 + (len & 63);
-                let dst_off = src_off.wrapping_add_signed(shift);
-                let end = src_off.max(dst_off) + len + GUARD;
-                got[..end].fill(CANARY);
-                got[src_off..src_off + len].copy_from_slice(&src[..len]);
-                exp[..end].copy_from_slice(&got[..end]);
-                let g_base = got.as_mut_ptr();
-                let e_base = exp.as_mut_ptr();
-                let dg = unsafe { g_base.add(dst_off) };
-                let de = unsafe { e_base.add(dst_off) };
-                assert_eq!(
-                    unsafe { (b.memmove)(dg, g_base.add(src_off), len) },
-                    dg
-                );
-                unsafe { portable::memmove(de, e_base.add(src_off), len) };
-                assert_eq!(
-                    got[..end],
-                    exp[..end],
-                    "{} NT memmove overlap len={len} shift={shift}",
-                    b.name
+                check_memmove_shift(
+                    b.memmove,
+                    &mut got,
+                    &mut exp,
+                    &src[..len],
+                    128 + (len & 63),
+                    shift,
+                    format_args!("{} NT memmove overlap len={len} shift={shift}", b.name),
                 );
             }
         }
@@ -1173,7 +1214,9 @@ mod tests {
             fn maybe_verify_avx512() {}
         }
 
-        let _guard = NT_THRESH_LOCK.write().unwrap();
+        let _guard = NT_THRESH_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // First verify direct CPUID probing yields sane bounds.
         init_nt_thresholds();

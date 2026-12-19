@@ -383,6 +383,7 @@ pub unsafe extern "C" fn strpbrk(_s: *const u8, _accept: *const u8) -> *const u8
         "jne 59b",
         "add rax, 32",
         "jmp 32b",
+        kernel_section_align!(),
         luts = sym SPN_LUTS,
         strchr_fn = sym strchr,
     )

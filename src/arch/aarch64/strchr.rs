@@ -175,6 +175,7 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "add x0, x2, x3, lsr #2",
         "csel x0, x0, xzr, eq",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -220,5 +221,6 @@ pub unsafe extern "C" fn strchr(_s: *const u8, _c: i32) -> *const u8 {
         "add x0, x2, x3, lsr #2",
         "csel x0, x0, xzr, eq",
         "ret",
+        kernel_section_align!(),
     )
 }

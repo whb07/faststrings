@@ -13,7 +13,7 @@
 //! - The page-edge chunk (`(p & 0xfff) == 0xfc0`) and the cold page-cross entry apply the second
 //!   probe from the block's own `b1` mask shifted down by `off` (top `off` lanes, whose `b1` byte
 //!   lies in the next block, count as candidates), so a run of `needle[0]` at a page edge no
-//!   longer spends the whole false-positive budget, and no load ever touches the next page.
+//!   no longer charges a false positive per lane, and no load ever touches the next page.
 //! - Candidate verification for `nlen <= 63` executes a single fault-suppressed `vpcmpnequb k3{k7}`
 //!   when the candidate's whole 64B window stays on its page (else a scalar loop, so masked-off
 //!   lanes never touch a neighbouring page), with an amortized anti-quadratic debt pointer
@@ -68,7 +68,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "15:",
         "vpbroadcastb zmm16, eax",
         "vpbroadcastb zmm17, ecx",
-        "lea r11, [rdi - 4096]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "lea r11, [rdi - {slack}]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         "mov eax, edi",
         "and eax, 0xfff",
         "cmp eax, 0xf80",
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kortestq k3, k3",
         "je 49f",
         "44:",
-        "add r11, 64",
+        "add r11, {charge}",
         "cmp rdi, r11",
         "js 90f",
         "blsr r9, r9",
@@ -217,7 +217,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kortestq k3, k3",
         "je 49b",
         "28:",
-        "add r11, 64",
+        "add r11, {charge}",
         "cmp rdi, r11",
         "js 90f",
         "blsr r9, r9",
@@ -291,7 +291,10 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         ".p2align 4",
         "90:",
         "jmp {twoway_fn}",
+        kernel_section_align!(),
         strchr_fn = sym super::strchr,
         twoway_fn = sym crate::twoway::strstr_twoway,
+        slack = const crate::twoway::DEBT_SLACK,
+        charge = const crate::twoway::DEBT_CHARGE,
     )
 }

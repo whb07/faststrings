@@ -376,6 +376,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "mov w3, #0xff",
         "mov v24.b[0], w3",
         "b 30b",
+        kernel_section_align!(),
     )
 }
 
@@ -433,5 +434,6 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "5:",
         "mov x0, x12",
         "ret",
+        kernel_section_align!(),
     )
 }

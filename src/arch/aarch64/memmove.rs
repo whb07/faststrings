@@ -6,10 +6,13 @@
 //! - `0..=256B` (~90% of fleet calls): loads ALL source bytes into caller-saved registers
 //!   (`x9..x11`, `v0..v7`, `v16..v23`) BEFORE issuing any store — 100% overlap-safe with
 //!   ZERO direction/overlap branch!
-//! - `> 256B`: unsigned `(dst - src) < n` overlap check selects either a 16B-source-aligned
-//!   128B/iter forward loop or a 16B-source-aligned 128B/iter backward loop, pre-loading the
-//!   opposite 64B end (`v24..v27`) and optional unaligned 16B edge (`v20`) before
-//!   writing any byte, plus an optional 64B tail/head step for exact 0-waste aligned copies.
+//! - `> 256B`: unsigned `(dst - src) < n` overlap check selects either an aligned 128B/iter
+//!   forward loop or an aligned 128B/iter backward loop, pre-loading the opposite 64B end
+//!   (`v24..v27`) and optional unaligned edge (`v20..v21`) before writing any byte, plus an
+//!   optional 64B tail/head step for exact 0-waste aligned copies. Per `apple_else!` (same
+//!   measurements as `memcpy`), the loops align the destination to 32B on Apple cores (32B edge
+//!   `v20..v21`) and the source to 16B elsewhere (16B edge `v20`; Neoverse N3: destination
+//!   alignment measured 11-25% slower on 0.5-4 KiB overlapping moves).
 //! - All loads and stores lie strictly within `[src, src + n)` and `[dst, dst + n)`,
 //!   so this kernel is inherently MTE-safe.
 
@@ -132,20 +135,22 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "sub x6, x0, x1",
         "cmp x6, x2",
         "b.lo 60f",
-        // Forward copy (`dst < src` or disjoint): pre-load 64B tail (`q24..q27`) and, if `src` is
-        // not 16B-aligned, 16B head (`q20`) before any store so overlapping `dst < src` never
-        // clobbers unread bytes while keeping every loop load 16B-aligned.
+        // Forward copy (`dst < src` or disjoint): pre-load 64B tail (`q24..q27`) and, if `dst`
+        // (Apple) / `src` (elsewhere) is not aligned, the 32B (`q20..q21`) / 16B (`q20`) head before
+        // any store so overlapping `dst < src` never clobbers unread bytes.
         "ldur q24, [x4, #-64]",
         "ldur q25, [x4, #-48]",
         "ldur q26, [x4, #-32]",
         "ldur q27, [x4, #-16]",
-        "neg x10, x1",
-        "and x10, x10, #15", // adv = (16 - (src & 15)) & 15 in 0..=15
-        "add x8, x0, x10", // d_cur = dst + adv
-        "add x7, x1, x10", // s_cur (16B aligned)
-        "sub x9, x2, x10", // rem = n - adv >= 242 > 128
+        // adv = (32 - (dst & 31)) & 31 in 0..=31 (Apple) or (16 - (src & 15)) & 15 in 0..=15.
+        apple_else!("neg x10, x0", "neg x10, x1"),
+        apple_else!("and x10, x10, #31", "and x10, x10, #15"),
+        "add x8, x0, x10", // d_cur = dst + adv (32B aligned on Apple)
+        "add x7, x1, x10", // s_cur = src + adv (16B aligned elsewhere)
+        "sub x9, x2, x10", // rem = n - adv >= 226 > 128
         "cbz x10, 51f",
         "ldr q20, [x1]",
+        apple_else!("ldr q21, [x1, #16]", ""),
         "51:",
         "sub x9, x9, #128",
         ".p2align 4",
@@ -178,12 +183,12 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "stp q24, q25, [x5, #-64]",
         "stp q26, q27, [x5, #-32]",
         "cbz x10, 59f",
-        "str q20, [x0]",
+        apple_else!("stp q20, q21, [x0]", "str q20, [x0]"),
         "59:",
         "ret",
         // Backward copy (`src <= dst < src + n`, `n > 256`): pre-load 64B head (`q24..q27`) and,
-        // if `src + n` is not 16B-aligned, 16B tail (`q20`) before any store, then stream
-        // 128B/iter backward with 16B-aligned source loads.
+        // if `dst + n` (Apple) / `src + n` (elsewhere) is not aligned, the 32B (`q20..q21`) / 16B
+        // (`q20`) tail before any store, then stream 128B/iter backward.
         ".p2align 4",
         "60:",
         "cbz x6, 69f", // dst == src: no-op
@@ -191,12 +196,14 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "ldr q25, [x1, #16]",
         "ldr q26, [x1, #32]",
         "ldr q27, [x1, #48]",
-        "and x10, x4, #15", // tail_adv = (src + n) & 15 in 0..=15
-        "sub x8, x5, x10", // d_cur = dst + n - tail_adv
-        "sub x7, x4, x10", // s_cur = (src + n) & -16 (16B aligned, < d_cur)
-        "sub x9, x2, x10", // rem = n - tail_adv >= 242 > 128
+        // tail_adv = (dst + n) & 31 in 0..=31 (Apple) or (src + n) & 15 in 0..=15.
+        apple_else!("and x10, x5, #31", "and x10, x4, #15"),
+        "sub x8, x5, x10", // d_cur = dst + n - tail_adv (32B aligned on Apple)
+        "sub x7, x4, x10", // s_cur = src + n - tail_adv (16B aligned elsewhere)
+        "sub x9, x2, x10", // rem = n - tail_adv >= 226 > 128
         "cbz x10, 61f",
-        "ldur q20, [x4, #-16]",
+        apple_else!("ldur q20, [x4, #-32]", "ldur q20, [x4, #-16]"),
+        apple_else!("ldur q21, [x4, #-16]", ""),
         "61:",
         "sub x9, x9, #128",
         ".p2align 4",
@@ -229,8 +236,9 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "stp q24, q25, [x0]",
         "stp q26, q27, [x0, #32]",
         "cbz x10, 69f",
-        "stur q20, [x5, #-16]",
+        apple_else!("stp q20, q21, [x5, #-32]", "stur q20, [x5, #-16]"),
         "69:",
         "ret",
+        kernel_section_align!(),
     )
 }

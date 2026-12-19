@@ -186,5 +186,6 @@ pub unsafe extern "C" fn memccpy(
         "82:",
         "mov rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }

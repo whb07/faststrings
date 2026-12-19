@@ -212,6 +212,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "86:",
         "sub w0, w2, w3",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -273,5 +274,6 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "b.ne 90b",
         "sub w0, w2, w3",
         "ret",
+        kernel_section_align!(),
     )
 }

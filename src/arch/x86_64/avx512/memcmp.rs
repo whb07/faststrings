@@ -295,6 +295,7 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         // tail-call the AVX2 kernel, which never reads outside `[p, p + n)` and uses no masks.
         "60:",
         "jmp {avx2_memcmp}",
+        kernel_section_align!(),
         avx2_memcmp = sym super::super::avx2::memcmp,
     )
 }

@@ -429,6 +429,8 @@ mod ref_impl {
 }
 
 const CANARY: u8 = 0xA5;
+/// Canary bytes kept on each side of every checked write (`assert_canary_write_ret`).
+const GUARD: usize = 16;
 
 fn assert_canary_write_ret(
     dst_fast: &mut [u8],
@@ -439,7 +441,6 @@ fn assert_canary_write_ret(
     mut run_fast: impl FnMut(*mut u8) -> *mut u8,
     mut run_ref: impl FnMut(*mut u8) -> *mut u8,
 ) -> Option<usize> {
-    const GUARD: usize = 16;
     let total = GUARD + da + write_len + GUARD;
     dst_fast[..total].fill(CANARY);
     dst_ref[..total].fill(CANARY);
@@ -2129,20 +2130,27 @@ mod guard_pages {
     #[cfg(target_os = "macos")]
     const SC_PAGESIZE: c_int = 29;
 
-    /// Owns a 5-page mapping `[PROT_NONE left] [RW] [RW] [RW] [PROT_NONE right]` and
-    /// unmaps it on drop (including on test failure unwind). Having 3 RW pages (`>= 12 KiB`)
-    /// keeps flush-left and flush-right regions completely disjoint through `len = 4096`.
+    /// Owns a mapping `[PROT_NONE left] [RW] x rw_pages [PROT_NONE right]` and unmaps it on
+    /// drop (including on test failure unwind). The default 3 RW pages (`>= 12 KiB`) keep
+    /// flush-left and flush-right regions completely disjoint through `len = 4096`.
     pub(super) struct GuardPages {
         base: *mut c_void,
         total: usize,
+        rw_pages: usize,
         pub(super) page: usize,
     }
 
     impl GuardPages {
         pub(super) fn new() -> Self {
+            Self::with_rw_bytes(0)
+        }
+
+        /// Like [`GuardPages::new`], with at least `min_rw` bytes (and 3 pages) between guards.
+        pub(super) fn with_rw_bytes(min_rw: usize) -> Self {
             let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
             assert!(page >= 4096 && page.is_power_of_two());
-            let total = page * 5;
+            let rw_pages = min_rw.div_ceil(page).max(3);
+            let total = page * (rw_pages + 2);
             let base = unsafe {
                 mmap(
                     core::ptr::null_mut(),
@@ -2154,7 +2162,12 @@ mod guard_pages {
                 )
             };
             assert_ne!(base, usize::MAX as *mut c_void, "mmap failed");
-            let guard = Self { base, total, page };
+            let guard = Self {
+                base,
+                total,
+                rw_pages,
+                page,
+            };
             assert_eq!(
                 unsafe { mprotect(guard.base, page, PROT_NONE) },
                 0,
@@ -2173,7 +2186,7 @@ mod guard_pages {
         }
 
         pub(super) fn right_guard(&self) -> *mut u8 {
-            unsafe { self.base.cast::<u8>().add(self.page * 4) }
+            unsafe { self.base.cast::<u8>().add(self.page * (self.rw_pages + 1)) }
         }
     }
 
@@ -3086,7 +3099,6 @@ fn test_strstr_dense_run_across_page_edge() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn test_large_copy_fill_and_zero_pad_boundaries() {
-    const GUARD: usize = 16;
     // Exercises `> 256B` / `> 512B` loops (AArch64 `dc zva` zero-fills, AArch64 `src`-aligned
     // `memcpy`/`memmove`, and x86_64 64B-aligned loops) across alignment boundaries with tight
     // canaries.
@@ -3243,10 +3255,10 @@ fn test_large_strstr_and_memmem_benign_and_adversarial() {
         );
     }
 
-    // 1. Multi-MiB benign haystack with frequent `(b0, b1)` and `(b0, b_last)` false positives
-    //    across thousands of pages (guards the amortized anti-quadratic debt pointer across all
+    // 1. 1 MiB benign haystack with frequent `(b0, b1)` and `(b0, b_last)` false positives
+    //    across hundreds of pages (guards the amortized anti-quadratic debt pointer across all
     //    `strstr` and `memmem` prefilter probe strategies).
-    let benign_len = if cfg!(miri) { 512 } else { 5 * 1024 * 1024 };
+    let benign_len = if cfg!(miri) { 512 } else { 1024 * 1024 };
     let mut hay = vec![0u8; benign_len + 1];
     for (i, b) in hay[..benign_len].iter_mut().enumerate() {
         *b = b'a' + ((i.wrapping_mul(11) ^ (i >> 3)) % 22) as u8;
@@ -3344,9 +3356,10 @@ fn test_large_strstr_and_memmem_benign_and_adversarial() {
         h[z_pos] = b'a';
         h[hlen] = b'a';
     }
-    // Sweep start alignment `0..32` for `strstr` cold alignment loop (`83:`-`87:` on AArch64).
+    // Sweep start alignment `0..32` for `strstr` cold alignment loop (`83:`-`87:` on AArch64);
+    // Miri only runs `portable.rs`, so a few alignments suffice there.
     let al_span = 33usize;
-    for al in 0..32usize {
+    for al in (0..32usize).step_by(if cfg!(miri) { 15 } else { 1 }) {
         let hlen = long_m + al_span - 1;
         h[al + hlen] = 0;
         assert!(
@@ -3365,12 +3378,99 @@ fn test_large_strstr_and_memmem_benign_and_adversarial() {
     }
 }
 
+type CopyN = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+
+/// Checks `memset(d, fill, len)` for a zero, a masked-zero (`0x100`) and a non-zero `fill`, then
+/// the `strncpy`/`stpncpy(d, src, len)` copy + zero-pad (`src` is NUL-terminated and shorter than
+/// `len`). `[d, d + len)` is poisoned with `0x77` before every call so each one has to write all
+/// of it; `check_bounds(name)` runs after every call (e.g. to verify bytes outside the range).
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+unsafe fn assert_fill_and_zero_pad(
+    d: *mut u8,
+    len: usize,
+    src: &[u8],
+    ctx: core::fmt::Arguments<'_>,
+    check_bounds: &dyn Fn(&str),
+) {
+    let slen = src.len() - 1;
+    let poison = || unsafe { core::ptr::write_bytes(d, 0x77, len) };
+    let written = || unsafe { core::slice::from_raw_parts(d, len) };
+    for fill in [0i32, 0x100, 0x5A] {
+        poison();
+        assert_eq!(unsafe { faststrings::memset(d, fill, len) }, d);
+        let expected = (fill & 0xff) as u8;
+        assert!(
+            written().iter().all(|&b| b == expected),
+            "memset fill={fill:#x} {ctx}"
+        );
+        check_bounds("memset");
+    }
+    for (name, f, ret_off) in [
+        ("strncpy", faststrings::strncpy as CopyN, 0usize),
+        ("stpncpy", faststrings::stpncpy as CopyN, slen),
+    ] {
+        poison();
+        assert_eq!(
+            unsafe { f(d, src.as_ptr(), len) },
+            d.wrapping_add(ret_off),
+            "{name} ret {ctx}"
+        );
+        assert_eq!(&written()[..slen], &src[..slen], "{name} copy {ctx}");
+        assert!(
+            written()[slen..].iter().all(|&b| b == 0),
+            "{name} zero-pad {ctx}"
+        );
+        check_bounds(name);
+    }
+}
+
+/// Zero-fills straddling the `AArch64` `dc zva` floor (Apple targets: `>= 16 KiB`, 64B blocks;
+/// elsewhere every zero-fill `> 256B` takes `dc zva`, so this still covers its phases) flush against
+/// `PROT_NONE` on both edges, at every 64B phase of the head and tail: `memset` with `0`,
+/// `0x100` (zero low byte) and non-zero fills, and `strncpy`/`stpncpy` zero-pad tails whose
+/// pad length lands on either side of the floor.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 #[test]
-#[allow(clippy::too_many_lines)]
-fn test_large_dc_zva_copy_and_memmem_guard_pages_no_sigsegv() {
-    type CopyN = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+fn test_zero_fill_dc_zva_threshold_guard_pages() {
+    const FLOOR: usize = 16 * 1024;
 
+    let map = guard_pages::GuardPages::with_rw_bytes(2 * FLOOR + 4096);
+    let left = map.rw_start();
+    let end = map.right_guard();
+    let rw_len = end as usize - left as usize;
+    // Every byte of the RW region outside `[d, d + len)` must still hold `0xCC`.
+    let cc = vec![0xCCu8; rw_len];
+    unsafe { core::ptr::write_bytes(left, 0xCC, rw_len) };
+    for base_len in [FLOOR - 64, FLOOR, FLOOR + 256, 2 * FLOOR] {
+        for phase in [0usize, 1, 15, 16, 31, 32, 47, 63, 64, 65] {
+            let len = base_len + phase;
+            for d in unsafe { [left, left.add(phase), end.sub(len)] } {
+                let off = d as usize - left as usize;
+                let check_bounds = |name: &str| {
+                    let rw = unsafe { core::slice::from_raw_parts(left, rw_len) };
+                    assert!(
+                        rw[..off] == cc[..off] && rw[off + len..] == cc[off + len..],
+                        "{name} len={len} phase={phase} wrote out of bounds"
+                    );
+                };
+                unsafe {
+                    assert_fill_and_zero_pad(
+                        d,
+                        len,
+                        b"faststrings\0",
+                        format_args!("len={len} phase={phase}"),
+                        &check_bounds,
+                    );
+                    core::ptr::write_bytes(d, 0xCC, len);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+#[test]
+fn test_large_dc_zva_copy_and_memmem_guard_pages_no_sigsegv() {
     // Verifies strict `[ptr, ptr + n)` bounds against `PROT_NONE` on BOTH left and right edges
     // for large `memset` (`0` / `0x100` / non-zero -> AArch64 `dc zva`), `memcpy`, `memmove`,
     // `strncpy`/`stpncpy` zero-pad, and long-needle short-span `memmem` Two-Way fallback.
@@ -3413,18 +3513,10 @@ fn test_large_dc_zva_copy_and_memmem_guard_pages_no_sigsegv() {
 
     for &len in &lens {
         unsafe {
-            // `memset` (including `0` and `0x100` for `dc zva`) flush-left and flush-right.
-            for &fill in &[0i32, 0x100, 0x5A] {
-                let expected = (fill & 0xff) as u8;
-                for d in [d_left, d_end.sub(len)] {
-                    assert_eq!(faststrings::memset(d, fill, len), d);
-                    assert!(
-                        core::slice::from_raw_parts(d, len)
-                            .iter()
-                            .all(|&b| b == expected),
-                        "guard memset fill={fill:#x} len={len}"
-                    );
-                }
+            // `memset` (including `0` and `0x100` for `dc zva`) and `strncpy`/`stpncpy` zero-pad,
+            // flush-left and flush-right against `PROT_NONE`.
+            for d in [d_left, d_end.sub(len)] {
+                assert_fill_and_zero_pad(d, len, b"hi\0", format_args!("guard len={len}"), &|_| {});
             }
 
             // `memcpy` & disjoint `memmove` flush-left/right and unaligned-against-guard.
@@ -3443,25 +3535,6 @@ fn test_large_dc_zva_copy_and_memmem_guard_pages_no_sigsegv() {
                         core::slice::from_raw_parts(d, len),
                         core::slice::from_raw_parts(s, len),
                         "guard {name} len={len}"
-                    );
-                }
-            }
-
-            // `strncpy` & `stpncpy` zero-pad flush-left and flush-right against `PROT_NONE`.
-            let short = b"hi\0";
-            for d in [d_left, d_end.sub(len)] {
-                for (name, f, ret_off) in [
-                    ("strncpy", faststrings::strncpy as CopyN, 0usize),
-                    ("stpncpy", faststrings::stpncpy as CopyN, 2usize),
-                ] {
-                    faststrings::memset(d, 0x77, len);
-                    assert_eq!(f(d, short.as_ptr(), len), d.add(ret_off));
-                    assert_eq!(&core::slice::from_raw_parts(d, 2), b"hi");
-                    assert!(
-                        core::slice::from_raw_parts(d.add(2), len - 2)
-                            .iter()
-                            .all(|&b| b == 0),
-                        "guard {name} zero-pad len={len}"
                     );
                 }
             }

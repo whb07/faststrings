@@ -53,6 +53,11 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "cmp x7, x0",
         "csel x0, x7, xzr, hs",
         "ret",
+        // Start the shared miss return (`n == 0` and the `<= 32B` miss) on a fresh 16B block: with
+        // the 64B-aligned entry it would otherwise sit in the last 4 bytes of the second 64B line
+        // (measured on Neoverse N3: 0B 1.18 -> 0.88 ns, 1..=32B misses 2.0 -> 1.8 ns). The padding
+        // follows a `ret`, so no path executes it.
+        ".p2align 4",
         "18:",
         "mov x0, #0",
         "ret",
@@ -216,6 +221,7 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "b.hi 82b",
         "mov x0, #0",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -265,5 +271,6 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "3:",
         "mov x0, #0",
         "ret",
+        kernel_section_align!(),
     )
 }

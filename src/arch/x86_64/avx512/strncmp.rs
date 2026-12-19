@@ -254,5 +254,6 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "86:",
         "sub eax, r8d",
         "ret",
+        kernel_section_align!(),
     )
 }

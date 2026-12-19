@@ -4,6 +4,21 @@
 //! detected by `build.rs` as `cfg(faststrings_sanitizer)`) to [`crate::portable`] so Miri
 //! and `ASan` work cleanly out of the box on both stable and nightly Rust.
 
+/// Final template piece of every naked kernel: raises the alignment of the kernel's own
+/// function section (`.text.<symbol>`) to 64 bytes, so its entry instruction (`endbr64` /
+/// `bti c`, always at `+0`) starts a cache line wherever the linker places it.
+///
+/// rustc emits only `.p2align 2` before a naked function's symbol, so without this the entry
+/// alignment follows the largest internal `.p2align` (16 or 32 bytes) and moves between builds,
+/// shifting every short-call timing by a cycle or two (glibc pins its string kernels to 64B
+/// for the same reason). The padding this emits lies after the final instruction and is never
+/// executed; nothing may follow it except operands.
+macro_rules! kernel_section_align {
+    () => {
+        ".p2align 6"
+    };
+}
+
 macro_rules! arch_backend {
     (
         $( #[cfg($meta:meta)] mod $name:ident; )+

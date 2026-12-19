@@ -88,6 +88,8 @@ pub unsafe extern "C" fn memmem(
         "add rax, rdi",
         "ret",
         // Tiny `span` (`1..=15`): scalar 2-byte prefilter, zero `ymm` / zero `vzeroupper`.
+        // 64B-aligned so the per-position `16:` / `18:` miss loop sits in one 64B window.
+        ".p2align 6",
         "16:",
         "cmp byte ptr [rdi], al",
         "jne 18f",
@@ -174,7 +176,7 @@ pub unsafe extern "C" fn memmem(
         "vpbroadcastb ymm0, xmm0",
         "vmovd xmm1, r9d",
         "vpbroadcastb ymm1, xmm1",
-        "lea r11, [rdi - 4096]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "lea r11, [rdi - {slack}]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         ".p2align 5",
         "30:",
         "vpcmpeqb ymm2, ymm0, ymmword ptr [rdi]",
@@ -279,7 +281,7 @@ pub unsafe extern "C" fn memmem(
         "add rcx, 32",
         "add r11, r10",
         "48:",
-        "add r11, 64",
+        "add r11, {charge}",
         "cmp rdi, r11",
         "js 50f",
         "lea eax, [r9 - 1]",
@@ -301,7 +303,7 @@ pub unsafe extern "C" fn memmem(
         // verify + amortized debt into Two-Way (`50:`), avoiding `O(32 * m)` scalar cliffs.
         ".p2align 4",
         "26:",
-        "lea r11, [rdi - 4096]",
+        "lea r11, [rdi - {slack}]",
         "260:",
         "cmp byte ptr [rdi], al",
         "jne 262f",
@@ -332,7 +334,7 @@ pub unsafe extern "C" fn memmem(
         "inc r8",
         "dec rsi",
         "je 39b",
-        "lea r11, [r11 + r10 + 64]",
+        "lea r11, [r11 + r10 + {charge}]",
         "cmp rdi, r11",
         "js 50b",
         "jmp 260b",
@@ -342,7 +344,10 @@ pub unsafe extern "C" fn memmem(
         "dec rsi",
         "jne 260b",
         "jmp 39b",
+        kernel_section_align!(),
         memchr_fn = sym super::memchr,
         twoway_fn = sym crate::twoway::memmem_twoway,
+        slack = const crate::twoway::DEBT_SLACK,
+        charge = const crate::twoway::DEBT_CHARGE,
     )
 }

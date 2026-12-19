@@ -7,8 +7,11 @@
 //!   1 taken branch on `<= 15B`.
 //! - `33..=128B` (P85): 1 taken branch (`33..=64B`: 4x `ldr q` + 2x `stp q`; `65..=128B`: 3x/4x).
 //! - `129..=256B` (P90): straight-line 128B head + 64B/128B tail (zero loop overhead).
-//! - `> 256B`: aligns source to 16B (avoiding load cache-line splits) and streams 128B/iter via
-//!   8x single `ldr q` + 4x `stp q`.
+//! - `> 256B`: streams 128B/iter via 8x single `ldr q` + 4x `stp q` after aligning, per
+//!   `apple_else!`, the destination to 32B on Apple cores (line-crossing `stp q` stores cost more
+//!   than line-crossing loads there: source alignment measured 10-30% slower at 1-8 KiB on M5) or
+//!   the source to 16B elsewhere (Neoverse N3: destination alignment measured 10-20% slower on
+//!   misaligned 1-4 KiB copies).
 //! - All loads and stores lie strictly within `[src, src + n)` and `[dst, dst + n)`,
 //!   so this kernel is inherently MTE-safe.
 
@@ -31,7 +34,9 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "str q0, [x0]",
         "str q1, [x0, x4]",
         "ret",
-        ".p2align 4",
+        // 32B-aligned so the P50 `8..=15B` block below never straddles a 64B fetch line (the
+        // entry is 64B-aligned, so this lands it at the start of the second line).
+        ".p2align 5",
         "10:",
         "tbz w2, #3, 11f",
         // 8..=15 bytes (P50 heart): 2x `ldr x` + 2x `str x`.
@@ -125,21 +130,24 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "stp q4, q5, [x5, #-64]",
         "stp q6, q7, [x5, #-32]",
         "ret",
-        // > 256 bytes: align source to 16B (avoiding load cache-line splits) and stream
-        // 128B/iter via 8x single `ldr q` (zero `ldp q`) + 4x `stp q`.
+        // > 256 bytes: align the destination to 32B (Apple) or the source to 16B (elsewhere), then
+        // stream 128B/iter via 8x single `ldr q` + 4x `stp q`.
         ".p2align 4",
         "50:",
-        "neg x6, x1",
-        "and x6, x6, #15", // adv = (16 - (s & 15)) & 15 in 0..=15
+        // adv = (32 - (d & 31)) & 31 in 0..=31 (Apple) or (16 - (s & 15)) & 15 in 0..=15.
+        apple_else!("neg x6, x0", "neg x6, x1"),
+        apple_else!("and x6, x6, #31", "and x6, x6, #15"),
         "mov x7, x1",
         "mov x8, x0",
         "mov x9, x2",
         "cbz x6, 51f",
         "ldr q4, [x1]",
-        "add x7, x1, x6", // s_cur = s + adv (16B aligned!)
-        "add x8, x0, x6", // d_cur = d + adv
-        "sub x9, x2, x6", // rem = n - adv (>= 242)
+        apple_else!("ldr q5, [x1, #16]", ""),
+        "add x7, x1, x6", // s_cur = s + adv (16B aligned elsewhere)
+        "add x8, x0, x6", // d_cur = d + adv (32B aligned on Apple)
+        "sub x9, x2, x6", // rem = n - adv (>= 226)
         "str q4, [x0]",
+        apple_else!("str q5, [x0, #16]", ""),
         "51:",
         "sub x9, x9, #128",
         ".p2align 4",
@@ -176,5 +184,6 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "stp q0, q1, [x5, #-64]",
         "stp q2, q3, [x5, #-32]",
         "ret",
+        kernel_section_align!(),
     )
 }

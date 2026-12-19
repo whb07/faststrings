@@ -1,13 +1,29 @@
 //! `#![no_std]`, zero-allocation Crochemore–Perrin Two-Way substring search (`O(n + m)` worst-case).
 //!
 //! Used both by [`crate::portable`] and as the cold anti-quadratic fallback invoked from
-//! SIMD `memmem` / `strstr` kernels when adversarial/periodic inputs exhaust the SIMD
-//! false-positive budget.
+//! SIMD `memmem` / `strstr` kernels once adversarial/periodic inputs let the anti-quadratic
+//! debt pointer ([`DEBT_SLACK`]) catch up with the scan.
 //!
 //! All byte reads use `ptr::read_volatile` so LLVM cannot lower equality loops into
 //! implicit `memcmp`/`bcmp` calls to libc (preserving `scripts/check_no_libc.sh`).
 
 use core::ptr;
+
+/// Initial slack (bytes) of the anti-quadratic debt pointer in every SIMD `strstr`/`memmem`
+/// kernel: the pointer starts this far behind the haystack start, advances by [`DEBT_CHARGE`]
+/// (plus the mismatch offset of long verifies) per false positive, and once it catches up with
+/// the scan position the kernel tail-calls Two-Way, bounding total work at `O(n + m)`.
+#[allow(
+    dead_code,
+    reason = "used by the SIMD kernels; unused on portable-only targets"
+)]
+pub(crate) const DEBT_SLACK: usize = 4096;
+/// Debt charged per prefilter false positive (see [`DEBT_SLACK`]).
+#[allow(
+    dead_code,
+    reason = "used by the SIMD kernels; unused on portable-only targets"
+)]
+pub(crate) const DEBT_CHARGE: usize = 64;
 
 /// Computes the maximal suffix `(pos, period)` of `needle[0..len]` under `<` (`reverse == false`)
 /// or `>` (`reverse == true`).

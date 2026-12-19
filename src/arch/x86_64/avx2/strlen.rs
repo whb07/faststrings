@@ -140,5 +140,6 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "tzcnt eax, eax",
         "vzeroupper",
         "ret",
+        kernel_section_align!(),
     )
 }

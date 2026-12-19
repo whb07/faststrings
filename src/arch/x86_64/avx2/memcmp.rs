@@ -465,5 +465,6 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "sub eax, ecx",
         "vzeroupper",
         "ret",
+        kernel_section_align!(),
     )
 }

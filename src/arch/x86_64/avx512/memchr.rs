@@ -172,5 +172,6 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "jae 19b",
         "add rax, rdi",
         "ret",
+        kernel_section_align!(),
     )
 }

@@ -427,6 +427,7 @@ pub unsafe extern "C" fn strcspn(_s: *const u8, _reject: *const u8) -> usize {
         "jne 59b",
         "add rax, 32",
         "jmp 32b",
+        kernel_section_align!(),
         luts = sym SPN_LUTS,
         strlen_fn = sym strlen,
     )

@@ -43,7 +43,7 @@ pub unsafe extern "C" fn memmem(
         "sub x5, x1, x4",     // rem = hlen - nlen + 1 (>= 1)
         "ldrb w6, [x2]",      // first = needle[0]
         "ldrb w7, [x2, x4]",  // last = needle[span]
-        "sub x15, x0, #4096", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "sub x15, x0, #{slack}", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         "add x14, x0, x5",    // cand_end = haystack + rem (`cand_end + span == haystack + hlen`)
         "cmp x5, #16",
         "b.cs 15f",
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn memmem(
         "365:",
         "add x15, x15, x8",
         "37:",
-        "add x15, x15, #64",
+        "add x15, x15, #{charge}",
         "cmp x0, x15",
         "b.mi 90f",
         "cbnz x10, 32b",
@@ -284,13 +284,16 @@ pub unsafe extern "C" fn memmem(
         "39:",
         "mov x0, x17",
         "ret",
-        // Budget exhausted (adversarial periodic haystack): tail-call Two-Way from `x0`.
+        // Debt caught up with the scan (adversarial periodic haystack): tail-call Two-Way from `x0`.
         ".p2align 4",
         "90:",
         "add x1, x14, x4", // orig_h + orig_hlen
         "sub x1, x1, x0",  // remaining hlen from `x0`
         "b {twoway}",
+        kernel_section_align!(),
         memchr = sym super::memchr,
         twoway = sym crate::twoway::memmem_twoway,
+        slack = const crate::twoway::DEBT_SLACK,
+        charge = const crate::twoway::DEBT_CHARGE,
     )
 }

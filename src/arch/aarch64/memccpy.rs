@@ -293,6 +293,7 @@ pub unsafe extern "C" fn memccpy(
         "89:",
         "mov x0, x9",
         "ret",
+        kernel_section_align!(),
     )
 }
 
@@ -439,5 +440,6 @@ pub unsafe extern "C" fn memccpy(
         "b.cs 1b",
         "add x5, x5, #1",
         "b 30b",
+        kernel_section_align!(),
     )
 }

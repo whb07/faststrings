@@ -356,5 +356,6 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "cset w0, ne",
         "cneg w0, w0, cc",
         "ret",
+        kernel_section_align!(),
     )
 }

@@ -81,7 +81,9 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         // 32B-aligned (padding after a `ret`, never executed) so the 6-instruction preheader puts
         // `21:` at 24 mod 32 with no executed padding. That splits the loop's `cbz` and `b.hi` into
         // different 32B fetch windows: on Neoverse N3 a start at 0 mod 32 (both branches in one
-        // window) measured 75.8 ns vs 66.3 ns for 4096B.
+        // window) measured 75.8 ns vs 66.3 ns for 4096B. `tests::loop_placement` checks the
+        // assembled offset (an assemble-time `.if` on `21b - 20b` is not portable: it fails with
+        // `codegen-units > 1` and LTO builds).
         apple_else!(".p2align 4", ".p2align 5"),
         "20:",
         "cmp x1, #64",
@@ -92,11 +94,6 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "sub x9, x8, x2", // remaining budget `>= 1` (exact mod 2^64 even for `usize::MAX`)
         apple_else!(".p2align 4", ""),
         "21:",
-        // Assemble-time guard for the placement above: the preheader must stay 24 bytes.
-        apple_else!(
-            "",
-            ".if (21b - 20b) != 24\n.error \"strnlen: 20:..21: preheader must stay 24 bytes\"\n.endif",
-        ),
         "ldr q0, [x2]",
         "ldr q1, [x2, #16]",
         "ldr q2, [x2, #32]",
@@ -234,4 +231,21 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "ret",
         kernel_section_align!(),
     )
+}
+
+#[cfg(all(test, not(feature = "mte-safe"), not(target_vendor = "apple")))]
+mod tests {
+    /// The non-Apple Tier 3 loop must start at 24 mod 32 (see the `20:` comment above); its first
+    /// instruction, `ldr q0, [x2]`, is the first such word after the entry.
+    #[test]
+    fn loop_placement() {
+        const LDR_Q0_X2: u32 = 0x3dc0_0040;
+        let entry = super::strnlen as unsafe extern "C" fn(*const u8, usize) -> usize as usize;
+        let at = (0..0x200)
+            .step_by(4)
+            .map(|off| entry + off)
+            .find(|&a| unsafe { core::ptr::read_volatile(a as *const u32) } == LDR_Q0_X2)
+            .expect("strnlen Tier 3 loop (`ldr q0, [x2]`) not found");
+        assert_eq!(at % 32, 24, "strnlen Tier 3 loop at {:#x} (entry {entry:#x})", at - entry);
+    }
 }

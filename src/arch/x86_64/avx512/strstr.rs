@@ -16,8 +16,10 @@
 //!   longer spends the whole false-positive budget, and no load ever touches the next page.
 //! - Candidate verification for `nlen <= 63` executes a single fault-suppressed `vpcmpnequb k3{k7}`
 //!   when the candidate's whole 64B window stays on its page (else a scalar loop, so masked-off
-//!   lanes never touch a neighbouring page), with a 64-mismatch anti-quadratic budget into
-//!   [`crate::twoway::strstr_twoway`].
+//!   lanes never touch a neighbouring page), with an amortized anti-quadratic debt pointer
+//!   (`orig_hay - 4096`, charged `64` or `mismatch_off + 64` per false positive) into
+//!   [`crate::twoway::strstr_twoway`] for strict `O(n + m)` worst-case without false fallbacks on
+//!   multi-MiB benign haystacks.
 
 use core::arch::naked_asm;
 
@@ -66,7 +68,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "15:",
         "vpbroadcastb zmm16, eax",
         "vpbroadcastb zmm17, ecx",
-        "mov r11d, 64", // anti-quadratic false-positive budget
+        "lea r11, [rdi - 4096]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         "mov eax, edi",
         "and eax, 0xfff",
         "cmp eax, 0xf80",
@@ -143,8 +145,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kortestq k3, k3",
         "je 49f",
         "44:",
-        "dec r11",
-        "je 90f",
+        "add r11, 64",
+        "cmp rdi, r11",
+        "js 90f",
         "blsr r9, r9",
         "jne 42b",
         "45:",
@@ -177,6 +180,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 43b",
         "439:",
+        "add r11, rcx",
         "kmovq r9, k4",
         "jmp 44b",
         "49:",
@@ -213,8 +217,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kortestq k3, k3",
         "je 49b",
         "28:",
-        "dec r11",
-        "je 90f",
+        "add r11, 64",
+        "cmp rdi, r11",
+        "js 90f",
         "blsr r9, r9",
         "jne 27b",
         "29:",
@@ -233,6 +238,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 271b",
         "279:",
+        "add r11, rcx",
         "kmovq r9, k4",
         "jmp 28b",
         // Cold page-edge needle (`(needle & 0xfff) > 0xfc0`): align down to 64B (strictly page-safe!).

@@ -7,7 +7,9 @@
 //!   - `<= 32B`: 100% pure GPR (zero YMM, zero `vzeroupper`).
 //!   - `33..=256B`: 2x / 4x / 8x `vmovdqu ymm`.
 //! - `> 256B`: unsigned `(dst - src) < n` overlap check selects aligned 128B/iter forward or
-//!   backward `vmovdqu`/`vmovdqa` loop with pre-saved head and tail vectors.
+//!   backward `vmovdqu`/`vmovdqa` loop with pre-saved head and tail vectors; strictly disjoint
+//!   moves with `n >= NT_MEMCPY_THRESHOLD` switch to a 64B-aligned 128B/iter `vmovntdq` + `sfence`
+//!   streaming loop.
 
 use core::arch::naked_asm;
 
@@ -116,7 +118,11 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "sub r10, rsi",
         "cmp r10, rdx",
         "jb 60f",
+        "mov rcx, qword ptr [rip + {nt_thresh}]",
+        "cmp rdx, rcx",
+        "jae 70f",
         // Forward aligned 128B/iter loop: pre-save head (32B) and tail (128B) before any write.
+        "55:",
         "vmovdqu ymm4, ymmword ptr [rsi]",
         "vmovdqu ymm5, ymmword ptr [r9 - 128]",
         "vmovdqu ymm6, ymmword ptr [r9 - 96]",
@@ -150,6 +156,36 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "vmovdqu ymmword ptr [r8 - 32], ymm8",
         "vzeroupper",
         "ret",
+        // Non-temporal path (`rdx >= NT_MEMCPY_THRESHOLD`, strictly disjoint only, or `rcx == 0`).
+        ".p2align 4",
+        "70:",
+        "test rcx, rcx",
+        "je 79f",
+        "78:",
+        // Reject forward overlap (`0 < src - dst < n`) back to overlap-safe temporal loop.
+        "mov r11, r10",
+        "neg r11",
+        "cmp r11, rdx",
+        "jb 55b",
+        nt_copy_ymm!(),
+        // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment; no YMM touched).
+        ".p2align 4",
+        "79:",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "call {init_nt}",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "mov rax, rdi",
+        "lea r8, [rdi + rdx]",
+        "lea r9, [rsi + rdx]",
+        "mov r10, rdi",
+        "sub r10, rsi",
+        "cmp rdx, qword ptr [rip + {nt_thresh}]",
+        "jb 55b",
+        "jmp 78b",
         // Backward aligned 128B/iter loop (`src <= dst < src + n`).
         ".p2align 4",
         "60:",
@@ -189,5 +225,7 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "vzeroupper",
         "62:",
         "ret",
+        nt_thresh = sym super::super::cache::NT_MEMCPY_THRESHOLD,
+        init_nt = sym super::super::cache::init_nt_thresholds,
     )
 }

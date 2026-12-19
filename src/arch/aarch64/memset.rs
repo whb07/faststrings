@@ -6,8 +6,11 @@
 //! - `65..=128B` (P85): 1 taken branch, 4x `stp q0, q0`.
 //! - `33..=64B`: 2 taken branches, 4x `str q0`.
 //! - `129..=192B` (P90): 3 taken branches, 6x `stp q0, q0`; `193..=256B`: 4 taken branches, 8x `stp q0, q0`.
-//! - `> 256B`: exact 32B-aligned 128B/iter `stp q0, q0` loop with aligned 64B remainder + 64B tail.
-//! - All stores lie strictly within `[dst, dst + n)`, so this kernel is inherently MTE-safe.
+//! - `> 256B`: runtime-checked 64B `dc zva` 256B/iter loop for zero-fills (`DCZID_EL0 == 4`),
+//!   falling back to an exact 32B-aligned 128B/iter `stp q0, q0` loop for non-zero fills or
+//!   non-64B ZVA hardware.
+//! - All stores and `dc zva` blocks lie strictly within `[dst, dst + n)`, so this kernel is
+//!   inherently MTE-safe.
 
 use core::arch::naked_asm;
 
@@ -97,9 +100,13 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "stp q0, q0, [x4, #-64]",
         "stp q0, q0, [x4, #-32]",
         "ret",
-        // > 256 bytes: align `x3` to 32B and stream 128B/iter via 4x `stp q0, q0`.
+        // > 256 bytes: use 64B `dc zva` for zero-fills when permitted (`DCZID_EL0 == 4`),
+        // else 32B-aligned 128B/iter `stp q0, q0`.
         ".p2align 4",
         "50:",
+        "tst w1, #0xff",
+        "b.eq 60f",
+        "55:",
         "stp q0, q0, [x0]",
         "add x3, x0, #31",
         "and x3, x3, #-32",
@@ -122,5 +129,9 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "stp q0, q0, [x4, #-64]",
         "stp q0, q0, [x4, #-32]",
         "ret",
+        // Zero-fill `> 256B`: verify `DZP == 0 && BS == 4` (64B ZVA block) at runtime.
+        ".p2align 4",
+        "60:",
+        dc_zva_256!(dst = "x0", end = "x4", cur = "x3", fallback = "55b"),
     )
 }

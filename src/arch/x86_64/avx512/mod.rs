@@ -16,6 +16,110 @@
 //!   head-last, so a caller's later load of `dst[0..8)` forwards from one store that covers it
 //!   from offset 0. `memmove` stores head-first instead (see `copy_33_512!`).
 
+/// 64B cache-line-aligned 256B/iter AVX-512 non-temporal fill (`zmm16` -> `[rdi, rdi + rdx)`),
+/// shared by `memset` and `impl_strncpy_kernel!` (`strncpy`/`stpncpy` zero-pad).
+///
+/// Preconditions: `rdx > 256`, `zmm16` holds the replicated fill byte, `rax` holds the return
+/// value. Uses local labels `71..=76`; clobbers `rdi`, `rcx`, `r8` (no `ymm0..15` touched).
+macro_rules! nt_fill_zmm {
+    () => {
+        concat!(
+            "lea r8, [rdi + rdx]\n",
+            "test edi, 63\n",
+            "je 71f\n",
+            "vmovdqu64 zmmword ptr [rdi], zmm16\n",
+            "add rdi, 64\n",
+            "and rdi, -64\n",
+            "71:\n",
+            "lea rcx, [r8 - 256]\n",
+            "cmp rdi, rcx\n",
+            "ja 73f\n",
+            ".p2align 5\n",
+            "72:\n",
+            "vmovntdq zmmword ptr [rdi], zmm16\n",
+            "vmovntdq zmmword ptr [rdi + 64], zmm16\n",
+            "vmovntdq zmmword ptr [rdi + 128], zmm16\n",
+            "vmovntdq zmmword ptr [rdi + 192], zmm16\n",
+            "add rdi, 256\n",
+            "cmp rdi, rcx\n",
+            "jbe 72b\n",
+            "73:\n",
+            "lea rcx, [r8 - 64]\n",
+            "cmp rdi, rcx\n",
+            "ja 75f\n",
+            "74:\n",
+            "vmovntdq zmmword ptr [rdi], zmm16\n",
+            "add rdi, 64\n",
+            "cmp rdi, rcx\n",
+            "jbe 74b\n",
+            "75:\n",
+            "sfence\n",
+            "cmp rdi, r8\n",
+            "je 76f\n",
+            "vmovdqu64 zmmword ptr [r8 - 64], zmm16\n",
+            "76:\n",
+            "ret",
+        )
+    };
+}
+
+/// 64B cache-line-aligned 256B/iter AVX-512 non-temporal copy (`[rsi, r9)` -> `[rdi, r8)`),
+/// shared by `memcpy` and disjoint `memmove`.
+///
+/// Preconditions: buffers are strictly disjoint, `r8 = rdi + n`, `r9 = rsi + n`, `n > 512`,
+/// `rax = orig_dst`. Uses local labels `71..=76`; clobbers `rdi`, `rsi`, `rcx`, `zmm16..19`.
+macro_rules! nt_copy_zmm {
+    () => {
+        concat!(
+            "test edi, 63\n",
+            "je 71f\n",
+            "vmovdqu64 zmm16, zmmword ptr [rsi]\n",
+            "vmovdqu64 zmmword ptr [rdi], zmm16\n",
+            "sub rsi, rdi\n",
+            "add rdi, 64\n",
+            "and rdi, -64\n",
+            "add rsi, rdi\n",
+            "71:\n",
+            "lea rcx, [r8 - 256]\n",
+            "cmp rdi, rcx\n",
+            "ja 73f\n",
+            ".p2align 5\n",
+            "72:\n",
+            "vmovdqu64 zmm16, zmmword ptr [rsi]\n",
+            "vmovdqu64 zmm17, zmmword ptr [rsi + 64]\n",
+            "vmovdqu64 zmm18, zmmword ptr [rsi + 128]\n",
+            "vmovdqu64 zmm19, zmmword ptr [rsi + 192]\n",
+            "vmovntdq zmmword ptr [rdi], zmm16\n",
+            "vmovntdq zmmword ptr [rdi + 64], zmm17\n",
+            "vmovntdq zmmword ptr [rdi + 128], zmm18\n",
+            "vmovntdq zmmword ptr [rdi + 192], zmm19\n",
+            "add rsi, 256\n",
+            "add rdi, 256\n",
+            "cmp rdi, rcx\n",
+            "jbe 72b\n",
+            "73:\n",
+            "lea rcx, [r8 - 64]\n",
+            "cmp rdi, rcx\n",
+            "ja 75f\n",
+            "74:\n",
+            "vmovdqu64 zmm16, zmmword ptr [rsi]\n",
+            "vmovntdq zmmword ptr [rdi], zmm16\n",
+            "add rsi, 64\n",
+            "add rdi, 64\n",
+            "cmp rdi, rcx\n",
+            "jbe 74b\n",
+            "75:\n",
+            "sfence\n",
+            "cmp rdi, r8\n",
+            "je 76f\n",
+            "vmovdqu64 zmm16, zmmword ptr [r9 - 64]\n",
+            "vmovdqu64 zmmword ptr [r8 - 64], zmm16\n",
+            "76:\n",
+            "ret",
+        )
+    };
+}
+
 /// `33..=512B` tiers shared by `memcpy` and `memmove`: entered at local label `20` with
 /// `rdx > 32`, continuing at the caller's local label `50` for `rdx > 512`. Every tier loads all
 /// its vectors before storing any (so overlapping `memmove` is safe), then stores head-first.
@@ -663,6 +767,10 @@ macro_rules! impl_strncpy_kernel {
                 "vmovdqu64 zmmword ptr [r8 + r9 - 64], zmm22",
                 "ret",
                 "58:",
+                "mov rcx, qword ptr [rip + {nt_thresh}]",
+                "cmp r9, rcx",
+                "jae 70f",
+                "54:",
                 "vmovdqu64 zmmword ptr [r8], zmm22",
                 "lea r10, [r8 + r9]",
                 "add r8, 64",
@@ -685,6 +793,30 @@ macro_rules! impl_strncpy_kernel {
                 "vmovdqu64 zmmword ptr [r10 - 128], zmm22",
                 "vmovdqu64 zmmword ptr [r10 - 64], zmm22",
                 "ret",
+                // Non-temporal zero-pad (`r9 >= NT_MEMSET_THRESHOLD`, or `rcx == 0` cold init).
+                ".p2align 4",
+                "70:",
+                "test rcx, rcx",
+                "je 79f",
+                "78:",
+                "mov rdi, r8",
+                "mov rdx, r9",
+                "vpxorq xmm16, xmm16, xmm16",
+                nt_fill_zmm!(),
+                // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+                ".p2align 4",
+                "79:",
+                "push rax",
+                "push r8",
+                "push r9",
+                "call {init_nt}",
+                "pop r9",
+                "pop r8",
+                "pop rax",
+                "vpxorq xmm22, xmm22, xmm22",
+                "cmp r9, qword ptr [rip + {nt_thresh}]",
+                "jb 54b",
+                "jmp 78b",
                 // Cold page-cross path: `(src & 0xfff) > 0xfc0` (`rdx >= 1`).
                 ".p2align 4",
                 "80:",
@@ -706,6 +838,8 @@ macro_rules! impl_strncpy_kernel {
                 "mov r8, rdi",
                 "lea r9, [rdx - 1]",
                 "jmp 55b",
+                nt_thresh = sym super::super::cache::NT_MEMSET_THRESHOLD,
+                init_nt = sym super::super::cache::init_nt_thresholds,
             )
         }
     };

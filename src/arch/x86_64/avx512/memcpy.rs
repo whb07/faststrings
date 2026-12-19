@@ -9,7 +9,8 @@
 //!   4x / 8x `zmm` for `65..=128B` (P85) / `129..=256B` (P90) / `257..=512B`, with no loop.
 //! - Plain stores only, short ones tail-first / head-last (see the module docs).
 //! - `> 512B`: 64B-aligned-destination 256B/iter `vmovdqu64`/`vmovdqa64` loop with zero-overlap
-//!   exact 128B+64B remainder for 1024B/4096B.
+//!   exact 128B+64B remainder for 1024B/4096B; for `n >= NT_MEMCPY_THRESHOLD` (derived once from
+//!   CPUID LLC size), switches to a 64B-aligned 256B/iter `vmovntdq` + `sfence` streaming loop.
 
 use core::arch::naked_asm;
 
@@ -64,9 +65,13 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "12:",
         "ret",
         copy_33_512!(head_last),
-        // > 512 bytes: align destination to 64B and stream 256B/iter via ZMM.
+        // > 512 bytes: check non-temporal threshold first (0 traps into lazy init at 70:).
         ".p2align 4",
         "50:",
+        "mov rcx, qword ptr [rip + {nt_thresh}]",
+        "cmp rdx, rcx",
+        "jae 70f",
+        "55:",
         "lea r8, [rdi + rdx]",
         "lea r9, [rsi + rdx]",
         "vmovdqu64 zmm16, zmmword ptr [rsi]",
@@ -107,5 +112,30 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "vmovdqu64 zmm17, zmmword ptr [r9 - 64]",
         "vmovdqu64 zmmword ptr [r8 - 64], zmm17",
         "ret",
+        // Non-temporal path (`rdx >= NT_MEMCPY_THRESHOLD`, or `rcx == 0` cold init).
+        ".p2align 4",
+        "70:",
+        "test rcx, rcx",
+        "je 79f",
+        "78:",
+        "lea r8, [rdi + rdx]",
+        "lea r9, [rsi + rdx]",
+        nt_copy_zmm!(),
+        // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+        ".p2align 4",
+        "79:",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "call {init_nt}",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "mov rax, rdi",
+        "cmp rdx, qword ptr [rip + {nt_thresh}]",
+        "jb 55b",
+        "jmp 78b",
+        nt_thresh = sym super::super::cache::NT_MEMCPY_THRESHOLD,
+        init_nt = sym super::super::cache::init_nt_thresholds,
     )
 }

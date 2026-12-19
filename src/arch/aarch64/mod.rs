@@ -355,6 +355,63 @@ macro_rules! impl_strcpy_kernel {
     };
 }
 
+/// Runtime-checked 64B `dc zva` 256B/iter zero-fill (`[$dst, $end)`), shared by `memset` and
+/// both `impl_strncpy_body!` variants (default and `mte-safe`).
+///
+/// Preconditions: `$end - $dst > 256`, `v0` is all zeros, `x0` holds the return value. Verifies
+/// `DCZID_EL0 & 0x1f == 4` (`DZP == 0` and 64B ZVA block), else branches to `$fallback`.
+/// Uses local labels `901..=906`; clobbers `$cur` and `x5..x8`. Every access lies strictly within
+/// `[$dst, $end)` (MTE-safe).
+macro_rules! dc_zva_256 {
+    (dst = $dst:literal, end = $end:literal, cur = $cur:literal, fallback = $fallback:literal) => {
+        concat!(
+            "mrs x5, dczid_el0\n",
+            "and x5, x5, #0x1f\n",
+            "cmp x5, #4\n",
+            "b.ne ", $fallback, "\n",
+            "mov ", $cur, ", ", $dst, "\n",
+            "tst ", $dst, ", #63\n",
+            "b.eq 901f\n",
+            "stp q0, q0, [", $dst, "]\n",
+            "stp q0, q0, [", $dst, ", #32]\n",
+            "add ", $cur, ", ", $dst, ", #64\n",
+            "and ", $cur, ", ", $cur, ", #-64\n",
+            "901:\n",
+            "sub x5, ", $end, ", #256\n",
+            "cmp ", $cur, ", x5\n",
+            "b.hi 903f\n",
+            ".p2align 4\n",
+            "902:\n",
+            "dc zva, ", $cur, "\n",
+            "add x6, ", $cur, ", #64\n",
+            "dc zva, x6\n",
+            "add x7, ", $cur, ", #128\n",
+            "dc zva, x7\n",
+            "add x8, ", $cur, ", #192\n",
+            "dc zva, x8\n",
+            "add ", $cur, ", ", $cur, ", #256\n",
+            "cmp ", $cur, ", x5\n",
+            "b.ls 902b\n",
+            "903:\n",
+            "sub x5, ", $end, ", #64\n",
+            "cmp ", $cur, ", x5\n",
+            "b.hi 905f\n",
+            "904:\n",
+            "dc zva, ", $cur, "\n",
+            "add ", $cur, ", ", $cur, ", #64\n",
+            "cmp ", $cur, ", x5\n",
+            "b.ls 904b\n",
+            "905:\n",
+            "cmp ", $cur, ", ", $end, "\n",
+            "b.eq 906f\n",
+            "stp q0, q0, [", $end, ", #-64]\n",
+            "stp q0, q0, [", $end, ", #-32]\n",
+            "906:\n",
+            "ret",
+        )
+    };
+}
+
 /// Shared `AArch64` NEON `strncpy` / `stpncpy` kernel generator (default + `mte-safe`).
 macro_rules! impl_strncpy_body {
     (
@@ -704,7 +761,10 @@ macro_rules! impl_strncpy_body {
                 "stp q0, q0, [x13, #96]",
                 "stp q0, q0, [x14, #-128]",
                 "ret",
+                ".p2align 4",
                 "580:",
+                dc_zva_256!(dst = "x13", end = "x14", cur = "x15", fallback = "585f"),
+                "585:",
                 "stp q0, q0, [x13]",
                 "add x15, x13, #31",
                 "and x15, x15, #-32",
@@ -945,6 +1005,9 @@ macro_rules! impl_strncpy_body {
                 "stp q0, q0, [x14, #-32]",
                 "ret",
                 "57:",
+                "cmp x2, #256",
+                "b.hi 580f",
+                "575:",
                 "stp q0, q0, [x13]",
                 "add x15, x13, #31",
                 "and x15, x15, #-32",
@@ -962,6 +1025,9 @@ macro_rules! impl_strncpy_body {
                 "stp q0, q0, [x14, #-64]",
                 "stp q0, q0, [x14, #-32]",
                 "ret",
+                ".p2align 4",
+                "580:",
+                dc_zva_256!(dst = "x13", end = "x14", cur = "x15", fallback = "575b"),
             )
         }
     };

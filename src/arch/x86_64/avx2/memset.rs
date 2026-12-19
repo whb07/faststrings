@@ -9,7 +9,9 @@
 //! - `65..=128B` (P85): 4x `vmovdqu ymm`.
 //! - `129..=192B`: 6x `vmovdqu ymm`.
 //! - `193..=256B` (P90): 8x `vmovdqu ymm`.
-//! - `> 256B`: 32B-aligned 128B/iter `vmovdqa ymm` loop with 64B rem + 64B tail.
+//! - `> 256B`: 64B-aligned 128B/iter `vmovdqa ymm` loop with 64B rem + 64B tail; for
+//!   `n >= NT_MEMSET_THRESHOLD` (derived once from CPUID LLC size), switches to a 64B-aligned
+//!   128B/iter `vmovntdq` + `sfence` streaming loop.
 
 use core::arch::naked_asm;
 
@@ -105,13 +107,18 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "vmovdqu ymmword ptr [rdi + rdx - 32], ymm0",
         "vzeroupper",
         "ret",
-        // > 256 bytes: 32B-aligned 128B/iter `vmovdqa` loop.
+        // > 256 bytes: check non-temporal threshold first (0 traps into lazy init at 70:).
         ".p2align 4",
         "50:",
+        "mov rcx, qword ptr [rip + {nt_thresh}]",
+        "cmp rdx, rcx",
+        "jae 70f",
+        "55:",
         "lea r8, [rdi + rdx]",
         "vmovdqu ymmword ptr [rdi], ymm0",
-        "add rdi, 32",
-        "and rdi, -32",
+        "vmovdqu ymmword ptr [rdi + 32], ymm0",
+        "add rdi, 64",
+        "and rdi, -64",
         "mov rcx, r8",
         "sub rcx, rdi",
         "sub rcx, 128",
@@ -133,5 +140,31 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "vmovdqu ymmword ptr [r8 - 32], ymm0",
         "vzeroupper",
         "ret",
+        // Non-temporal path (`rdx >= NT_MEMSET_THRESHOLD`, or `rcx == 0` cold init).
+        ".p2align 4",
+        "70:",
+        "test rcx, rcx",
+        "je 79f",
+        "78:",
+        nt_fill_ymm!(),
+        // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+        ".p2align 4",
+        "79:",
+        "vzeroupper",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "call {init_nt}",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "mov rax, rdi",
+        "vmovd xmm0, esi",
+        "vpbroadcastb ymm0, xmm0",
+        "cmp rdx, qword ptr [rip + {nt_thresh}]",
+        "jb 55b",
+        "jmp 78b",
+        nt_thresh = sym super::super::cache::NT_MEMSET_THRESHOLD,
+        init_nt = sym super::super::cache::init_nt_thresholds,
     )
 }

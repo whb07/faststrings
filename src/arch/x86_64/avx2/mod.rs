@@ -1,5 +1,115 @@
 //! `x86_64` AVX2 straight-assembly (`#[unsafe(naked)]`) kernels.
 
+/// 64B cache-line-aligned 128B/iter AVX2 non-temporal fill (`ymm0` -> `[rdi, rdi + rdx)`),
+/// shared by `memset` and `impl_strncpy_kernel!` (`strncpy`/`stpncpy` zero-pad).
+///
+/// Preconditions: `rdx > 128`, `ymm0` holds the replicated fill byte, `rax` holds the return
+/// value. Uses local labels `71..=76`; clobbers `rdi`, `rcx`, `r8`; executes `vzeroupper; ret`.
+macro_rules! nt_fill_ymm {
+    () => {
+        concat!(
+            "lea r8, [rdi + rdx]\n",
+            "test edi, 63\n",
+            "je 71f\n",
+            "vmovdqu ymmword ptr [rdi], ymm0\n",
+            "vmovdqu ymmword ptr [rdi + 32], ymm0\n",
+            "add rdi, 64\n",
+            "and rdi, -64\n",
+            "71:\n",
+            "lea rcx, [r8 - 128]\n",
+            "cmp rdi, rcx\n",
+            "ja 73f\n",
+            ".p2align 5\n",
+            "72:\n",
+            "vmovntdq ymmword ptr [rdi], ymm0\n",
+            "vmovntdq ymmword ptr [rdi + 32], ymm0\n",
+            "vmovntdq ymmword ptr [rdi + 64], ymm0\n",
+            "vmovntdq ymmword ptr [rdi + 96], ymm0\n",
+            "add rdi, 128\n",
+            "cmp rdi, rcx\n",
+            "jbe 72b\n",
+            "73:\n",
+            "lea rcx, [r8 - 64]\n",
+            "cmp rdi, rcx\n",
+            "ja 75f\n",
+            "vmovntdq ymmword ptr [rdi], ymm0\n",
+            "vmovntdq ymmword ptr [rdi + 32], ymm0\n",
+            "add rdi, 64\n",
+            "75:\n",
+            "sfence\n",
+            "cmp rdi, r8\n",
+            "je 76f\n",
+            "vmovdqu ymmword ptr [r8 - 64], ymm0\n",
+            "vmovdqu ymmword ptr [r8 - 32], ymm0\n",
+            "76:\n",
+            "vzeroupper\n",
+            "ret",
+        )
+    };
+}
+
+/// 64B cache-line-aligned 128B/iter AVX2 non-temporal copy (`[rsi, r9)` -> `[rdi, r8)`),
+/// shared by `memcpy` and disjoint `memmove`.
+///
+/// Preconditions: buffers are strictly disjoint, `r8 = rdi + n`, `r9 = rsi + n`, `n > 256`,
+/// `rax = orig_dst`. Uses local labels `71..=76`; clobbers `rdi`, `rsi`, `rcx`, `ymm0..3`;
+/// executes `vzeroupper; ret`.
+macro_rules! nt_copy_ymm {
+    () => {
+        concat!(
+            "test edi, 63\n",
+            "je 71f\n",
+            "vmovdqu ymm0, ymmword ptr [rsi]\n",
+            "vmovdqu ymm1, ymmword ptr [rsi + 32]\n",
+            "vmovdqu ymmword ptr [rdi], ymm0\n",
+            "vmovdqu ymmword ptr [rdi + 32], ymm1\n",
+            "sub rsi, rdi\n",
+            "add rdi, 64\n",
+            "and rdi, -64\n",
+            "add rsi, rdi\n",
+            "71:\n",
+            "lea rcx, [r8 - 128]\n",
+            "cmp rdi, rcx\n",
+            "ja 73f\n",
+            ".p2align 5\n",
+            "72:\n",
+            "vmovdqu ymm0, ymmword ptr [rsi]\n",
+            "vmovdqu ymm1, ymmword ptr [rsi + 32]\n",
+            "vmovdqu ymm2, ymmword ptr [rsi + 64]\n",
+            "vmovdqu ymm3, ymmword ptr [rsi + 96]\n",
+            "vmovntdq ymmword ptr [rdi], ymm0\n",
+            "vmovntdq ymmword ptr [rdi + 32], ymm1\n",
+            "vmovntdq ymmword ptr [rdi + 64], ymm2\n",
+            "vmovntdq ymmword ptr [rdi + 96], ymm3\n",
+            "add rsi, 128\n",
+            "add rdi, 128\n",
+            "cmp rdi, rcx\n",
+            "jbe 72b\n",
+            "73:\n",
+            "lea rcx, [r8 - 64]\n",
+            "cmp rdi, rcx\n",
+            "ja 75f\n",
+            "vmovdqu ymm0, ymmword ptr [rsi]\n",
+            "vmovdqu ymm1, ymmword ptr [rsi + 32]\n",
+            "vmovntdq ymmword ptr [rdi], ymm0\n",
+            "vmovntdq ymmword ptr [rdi + 32], ymm1\n",
+            "add rsi, 64\n",
+            "add rdi, 64\n",
+            "75:\n",
+            "sfence\n",
+            "cmp rdi, r8\n",
+            "je 76f\n",
+            "vmovdqu ymm0, ymmword ptr [r9 - 64]\n",
+            "vmovdqu ymm1, ymmword ptr [r9 - 32]\n",
+            "vmovdqu ymmword ptr [r8 - 64], ymm0\n",
+            "vmovdqu ymmword ptr [r8 - 32], ymm1\n",
+            "76:\n",
+            "vzeroupper\n",
+            "ret",
+        )
+    };
+}
+
 /// Shared AVX2 `strncpy` / `stpncpy` kernel generator.
 ///
 /// Both routines execute the exact same hybrid truncated / `ZERO_MASK` + 64B/128B `vpminub`
@@ -340,6 +450,10 @@ macro_rules! impl_strncpy_kernel {
                 "vzeroupper",
                 "ret",
                 "57:",
+                "mov rcx, qword ptr [rip + {nt_thresh}]",
+                "cmp r9, rcx",
+                "jae 70f",
+                "54:",
                 "vmovdqu ymmword ptr [r8], ymm0",
                 "lea r10, [r8 + r9]",
                 "add r8, 32",
@@ -363,6 +477,30 @@ macro_rules! impl_strncpy_kernel {
                 "vmovdqu ymmword ptr [r10 - 32], ymm0",
                 "vzeroupper",
                 "ret",
+                // Non-temporal zero-pad (`r9 >= NT_MEMSET_THRESHOLD`, or `rcx == 0` cold init).
+                ".p2align 4",
+                "70:",
+                "test rcx, rcx",
+                "je 79f",
+                "78:",
+                "mov rdi, r8",
+                "mov rdx, r9",
+                nt_fill_ymm!(),
+                // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+                ".p2align 4",
+                "79:",
+                "vzeroupper",
+                "push rax",
+                "push r8",
+                "push r9",
+                "call {init_nt}",
+                "pop r9",
+                "pop r8",
+                "pop rax",
+                "vpxor xmm0, xmm0, xmm0",
+                "cmp r9, qword ptr [rip + {nt_thresh}]",
+                "jb 54b",
+                "jmp 78b",
                 // Cold page-cross path: `(src & 0xfff) > 0xfc0` (`rdx >= 1`, no `ymm` touched yet).
                 // Byte-copy strictly in-bounds until NUL, `rdx == 0`, or 64B alignment on next page.
                 ".p2align 4",
@@ -398,6 +536,8 @@ macro_rules! impl_strncpy_kernel {
                 "87:",
                 "ret",
                 zmask = sym super::ZERO_MASK,
+                nt_thresh = sym super::super::cache::NT_MEMSET_THRESHOLD,
+                init_nt = sym super::super::cache::init_nt_thresholds,
             )
         }
     };

@@ -1,10 +1,12 @@
 //! Ultra-fast (~0.5s full suite, ~0.1s `--fleet`) apples-to-apples benchmark
-//! comparing `faststrings` against system libc across:
+//! comparing `faststrings` against system libc (`glibc` on Linux, `libSystem` on macOS) across:
 //! 1. Realistic mixed-size fleet traces sampled from the empirical P50/P80/P85/P90/tail curve
 //!    (stresses branch predictor & icache with varied sizes and alignments).
 //! 2. Fixed-size sweeps across `0..=4096` bytes (aligned & unaligned).
+//! 3. Opt-in `--large` sweeps across `16 KiB..=256 MiB` (hot-reused, ping-pong, cold-streaming
+//!    outside LLC, unaligned, and overlapping) with throughput in GB/s.
 //!
-//! Both `faststrings` and `libc` are invoked through `extern "C"` function pointers
+//! Both `faststrings` and system libc are invoked through `extern "C"` function pointers
 //! passed via `core::hint::black_box` so call overhead is identical on both sides.
 //!
 //! Usage:
@@ -12,6 +14,8 @@
 //! cargo bench --bench vs_glibc               # run all 23 functions (21 on non-Linux) (fleet + sweep)
 //! cargo bench --bench vs_glibc -- memcpy     # filter to specific function(s)
 //! cargo bench --bench vs_glibc -- --fleet    # fleet distribution summary only
+//! cargo bench --bench vs_glibc -- --large    # large buffers (16 KiB..=256 MiB) with GB/s
+//! cargo bench --bench vs_glibc -- --large memcpy memset memmove
 //! cargo bench --bench vs_glibc -- edge       # page-edge / null cases only (Linux, macOS)
 //! ```
 //!
@@ -132,10 +136,53 @@ const TRACE_LEN: usize = 2048;
 const FLEET_PASSES: usize = 100;
 const FLEET_CALLS: usize = TRACE_LEN * FLEET_PASSES;
 const SAMPLES: usize = 7;
+const LARGE_SAMPLES: usize = 5;
+const BASELINE_NAME: &str = if cfg!(target_os = "macos") {
+    "libSystem"
+} else {
+    "libc"
+};
 const SWEEP_SIZES: &[usize] = &[
     0, 1, 3, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 4096,
 ];
 const COARSE_SWEEP_SIZES: &[usize] = &[16, 32, 64, 128, 256, 512, 1024, 4096];
+const LARGE_BULK_SIZES: &[usize] = &[
+    16 << 10,
+    64 << 10,
+    256 << 10,
+    1 << 20,
+    4 << 20,
+    16 << 20,
+    64 << 20,
+    128 << 20,
+];
+const LARGE_MEMSET_SIZES: &[usize] = &[
+    16 << 10,
+    64 << 10,
+    256 << 10,
+    1 << 20,
+    4 << 20,
+    16 << 20,
+    64 << 20,
+    128 << 20,
+    256 << 20,
+];
+const LARGE_SCAN_SIZES: &[usize] = &[
+    16 << 10,
+    64 << 10,
+    256 << 10,
+    1 << 20,
+    4 << 20,
+    16 << 20,
+    64 << 20,
+];
+const LARGE_SUBSTR_SIZES: &[usize] = &[16 << 10, 256 << 10, 4 << 20, 16 << 20];
+/// Per-buffer size for two-buffer cold streaming (`2 * 256 MiB = 512 MiB` total, exceeding even
+/// 112–260 MiB server L3 caches so every pass streams from DRAM).
+const LARGE_COPY_RING: usize = 256 << 20;
+/// Single-buffer ring size for `memset` cold streaming (`384 MiB > 260 MiB` server L3, divisible by
+/// every power-of-two size from 64 KiB through 128 MiB).
+const LARGE_SET_RING: usize = 384 << 20;
 
 const fn sweep_iters(sz: usize) -> usize {
     if sz <= 128 {
@@ -146,6 +193,38 @@ const fn sweep_iters(sz: usize) -> usize {
         25_000
     } else {
         10_000
+    }
+}
+
+const fn large_hot_iters(sz: usize) -> usize {
+    let target = 128usize << 20;
+    let iters = target / sz;
+    if iters < 2 {
+        if sz >= (256 << 20) { 1 } else { 2 }
+    } else if iters > 4096 {
+        4096
+    } else {
+        iters
+    }
+}
+
+fn fmt_size(sz: usize) -> String {
+    if sz >= (1 << 20) && (sz & ((1 << 20) - 1)) == 0 {
+        format!("{:3}M", sz >> 20)
+    } else if sz >= (1 << 10) && (sz & ((1 << 10) - 1)) == 0 {
+        format!("{:3}K", sz >> 10)
+    } else {
+        format!("{sz:4}B")
+    }
+}
+
+fn fmt_time(ns: f64) -> String {
+    if ns >= 1_000_000.0 {
+        format!("{:6.2} ms", ns / 1_000_000.0)
+    } else if ns >= 1_000.0 {
+        format!("{:6.2} us", ns / 1_000.0)
+    } else {
+        format!("{ns:6.2} ns")
     }
 }
 
@@ -172,7 +251,7 @@ impl Stats {
         self.record(&label, false, fs_ns, libc_ns);
     }
 
-    fn record(&mut self, label: &str, is_fleet: bool, fs_ns: f64, libc_ns: f64) {
+    fn tally(&mut self, is_fleet: bool, fs_ns: f64, libc_ns: f64) -> (f64, f64, &'static str) {
         let speedup = libc_ns / fs_ns;
         let pct = (speedup - 1.0) * 100.0;
         let mark = if speedup >= 1.05 {
@@ -190,8 +269,26 @@ impl Stats {
         } else {
             self.fixed_speedups.push(speedup);
         }
+        (speedup, pct, mark)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn record_large(&mut self, sz: usize, tag: &str, fs_ns: f64, libc_ns: f64) {
+        let (speedup, pct, mark) = self.tally(false, fs_ns, libc_ns);
+        let label = format!("large {} ({tag})", fmt_size(sz));
+        let fs_gbps = sz as f64 / fs_ns;
+        let lc_gbps = sz as f64 / libc_ns;
+        let fs_t = fmt_time(fs_ns);
+        let lc_t = fmt_time(libc_ns);
         println!(
-            "  {label:<28} | faststrings: {fs_ns:6.2} ns | libc: {libc_ns:6.2} ns | {speedup:5.2}x ({pct:+6.1}%) [{mark}]"
+            "  {label:<28} | faststrings: {fs_t} ({fs_gbps:6.2} GB/s) | {BASELINE_NAME}: {lc_t} ({lc_gbps:6.2} GB/s) | {speedup:5.2}x ({pct:+6.1}%) [{mark}]"
+        );
+    }
+
+    fn record(&mut self, label: &str, is_fleet: bool, fs_ns: f64, libc_ns: f64) {
+        let (speedup, pct, mark) = self.tally(is_fleet, fs_ns, libc_ns);
+        println!(
+            "  {label:<28} | faststrings: {fs_ns:6.2} ns | {BASELINE_NAME}: {libc_ns:6.2} ns | {speedup:5.2}x ({pct:+6.1}%) [{mark}]"
         );
     }
 
@@ -229,15 +326,20 @@ fn time_one<const SLOT: u8, F: Copy, R: FnMut(F)>(iters: usize, f: F, run: &mut 
     ns
 }
 
-/// Runs `run(sf)` `SAMPLES` times interleaved with `run(lc)` and returns
+/// Runs `run(sf)` `N` times interleaved with `run(lc)` and returns
 /// `(median_ns_sf, median_ns_lc)` per op.
-fn measure_pair<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, mut run: R) -> (f64, f64) {
+fn measure_pair_n<const N: usize, F: Copy, R: FnMut(F)>(
+    iters: usize,
+    sf: F,
+    lc: F,
+    mut run: R,
+) -> (f64, f64) {
     let _ = time_one::<0, _, _>(iters, sf, &mut run);
     let _ = time_one::<1, _, _>(iters, lc, &mut run);
 
-    let mut tf = [0.0f64; SAMPLES];
-    let mut tg = [0.0f64; SAMPLES];
-    for s in 0..SAMPLES {
+    let mut tf = [0.0f64; N];
+    let mut tg = [0.0f64; N];
+    for s in 0..N {
         if s % 2 == 0 {
             tf[s] = time_one::<0, _, _>(iters, sf, &mut run);
             tg[s] = time_one::<1, _, _>(iters, lc, &mut run);
@@ -248,7 +350,18 @@ fn measure_pair<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, mut run: R) ->
     }
     tf.sort_by(f64::total_cmp);
     tg.sort_by(f64::total_cmp);
-    (tf[SAMPLES / 2], tg[SAMPLES / 2])
+    (tf[N / 2], tg[N / 2])
+}
+
+/// Runs `run(sf)` `SAMPLES` times interleaved with `run(lc)` and returns
+/// `(median_ns_sf, median_ns_lc)` per op.
+fn measure_pair<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, run: R) -> (f64, f64) {
+    measure_pair_n::<SAMPLES, _, _>(iters, sf, lc, run)
+}
+
+/// Interleaved `LARGE_SAMPLES`-median timing for multi-KiB / multi-MiB benchmarks.
+fn measure_large<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, run: R) -> (f64, f64) {
+    measure_pair_n::<LARGE_SAMPLES, _, _>(iters, sf, lc, run)
 }
 
 /// Reads what a caller typically reads right after a copy/fill: the first 8 bytes of `dst`
@@ -299,6 +412,21 @@ impl AlignedBuf {
         let raw = vec![fill; len + 8192];
         let addr = raw.as_ptr() as usize;
         let base = ((4096 - (addr & 4095)) & 4095) + page_off;
+        Self { raw, base, len }
+    }
+
+    /// Allocates a 64 KiB-aligned buffer offset by `page_off` bytes and guarantees every 4 KiB
+    /// page is physically faulted in before timing (even when `fill == 0`, where `vec![0; n]`
+    /// uses lazy demand-zero pages from `calloc`).
+    fn new_large(len: usize, page_off: usize, fill: u8) -> Self {
+        let mut raw = vec![fill; len + 65536 + page_off];
+        if fill == 0 {
+            for b in raw.iter_mut().step_by(4096) {
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+        }
+        let addr = raw.as_ptr() as usize;
+        let base = ((65536 - (addr & 65535)) & 65535) + page_off;
         Self { raw, base, len }
     }
 
@@ -1223,11 +1351,15 @@ fn build_substr_arena(seed: u64, nul_terminate: bool) -> SubstrArena {
     }
 }
 
-fn build_substr_sweep_buf() -> AlignedBuf {
-    let mut hbuf = AlignedBuf::new(8192, 64, b'a');
-    for (i, b) in hbuf.as_mut_slice().iter_mut().enumerate() {
+fn fill_substr_haystack(buf: &mut [u8]) {
+    for (i, b) in buf.iter_mut().enumerate() {
         *b = b'a' + ((i.wrapping_mul(11) ^ (i >> 3)) % 22) as u8;
     }
+}
+
+fn build_substr_sweep_buf() -> AlignedBuf {
+    let mut hbuf = AlignedBuf::new(8192, 64, b'a');
+    fill_substr_haystack(hbuf.as_mut_slice());
     hbuf
 }
 
@@ -1693,10 +1825,707 @@ fn bench_page_edge(stats: &mut Stats) {
     });
 }
 
+const LARGE_UNALIGN_SIZES: &[usize] = &[64 << 10, 1 << 20, 16 << 20, 128 << 20];
+const LARGE_PINGPONG_SIZES: &[usize] = &[256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20];
+const LARGE_OVERLAP_SIZES: &[usize] = &[64 << 10, 1 << 20, 16 << 20, 64 << 20, 128 << 20];
+const LARGE_MEMCMP_UNALIGN_SIZES: &[usize] = &[1 << 20, 16 << 20, 64 << 20];
+const LARGE_PAGE_EDGE_SIZES: &[usize] = &[1 << 20, 16 << 20];
+
+/// Reusable pair of 64 KiB-aligned large buffers (`page_off = 0` and `2048`) shared across
+/// `bench_*_large` routines so a full `--large` run faults at most two arenas instead of ~3 GiB
+/// of repeated `mmap`/`munmap` churn.
+struct LargePool {
+    a: Option<AlignedBuf>,
+    b: Option<AlignedBuf>,
+    min_a: usize,
+}
+
+impl LargePool {
+    fn new(min_a: usize) -> Self {
+        Self {
+            a: None,
+            b: None,
+            min_a,
+        }
+    }
+
+    fn ensure(
+        slot: &mut Option<AlignedBuf>,
+        len: usize,
+        min_alloc: usize,
+        page_off: usize,
+        fill: Option<u8>,
+    ) -> &mut [u8] {
+        if slot.as_ref().is_none_or(|buf| buf.len < len) {
+            *slot = Some(AlignedBuf::new_large(
+                len.max(min_alloc),
+                page_off,
+                fill.unwrap_or(0x5A),
+            ));
+        } else if let Some(ch) = fill {
+            slot.as_mut().unwrap().as_mut_slice()[..len].fill(ch);
+        }
+        &mut slot.as_mut().unwrap().as_mut_slice()[..len]
+    }
+
+    fn a(&mut self, len: usize, fill: u8) -> &mut [u8] {
+        Self::ensure(&mut self.a, len, self.min_a, 0, Some(fill))
+    }
+
+    fn a_raw(&mut self, len: usize) -> &mut [u8] {
+        Self::ensure(&mut self.a, len, self.min_a, 0, None)
+    }
+
+    fn pair(
+        &mut self,
+        len_a: usize,
+        fill_a: u8,
+        len_b: usize,
+        fill_b: u8,
+    ) -> (&mut [u8], &mut [u8]) {
+        let a = Self::ensure(&mut self.a, len_a, self.min_a, 0, Some(fill_a));
+        let b = Self::ensure(&mut self.b, len_b, 0, 2048, Some(fill_b));
+        (a, b)
+    }
+}
+
+fn bench_large_hot<F: Copy>(
+    stats: &mut Stats,
+    sz: usize,
+    tag: &str,
+    sf: F,
+    lc: F,
+    mut call: impl FnMut(F) -> usize,
+) {
+    let iters = large_hot_iters(sz);
+    let (sf_ns, lc_ns) = measure_large(iters, sf, lc, |f| {
+        let mut acc = 0usize;
+        for _ in 0..iters {
+            acc ^= call(f);
+        }
+        black_box(acc);
+    });
+    stats.record_large(sz, tag, sf_ns, lc_ns);
+}
+
+fn bench_large_stream<F: Copy>(
+    stats: &mut Stats,
+    sz: usize,
+    ring: usize,
+    tag: &str,
+    sf: F,
+    lc: F,
+    mut call: impl FnMut(F, usize) -> usize,
+) {
+    let slots = ring / sz;
+    let (sf_ns, lc_ns) = measure_large(slots, sf, lc, |f| {
+        let mut acc = 0usize;
+        for i in 0..slots {
+            acc ^= call(f, i * sz);
+        }
+        black_box(acc);
+    });
+    stats.record_large(sz, tag, sf_ns, lc_ns);
+}
+
+fn bench_memcpy_large(pool: &mut LargePool, stats: &mut Stats) {
+    println!("\n=== memcpy (large) ===");
+    let (src_buf, dst_buf) = pool.pair(LARGE_COPY_RING + 64, 0x5A, LARGE_COPY_RING + 64, 0xA5);
+    let src_ptr = src_buf.as_mut_ptr();
+    let dst_ptr = dst_buf.as_mut_ptr();
+    let sf: MemcpyFn = black_box(faststrings::memcpy);
+    let lc: MemcpyFn = black_box(libc_memcpy);
+
+    for &sz in LARGE_BULK_SIZES {
+        bench_large_hot(stats, sz, "aligned-hot", sf, lc, |f| unsafe {
+            f(
+                black_box(dst_ptr),
+                black_box(src_ptr.cast_const()),
+                black_box(sz),
+            ) as usize
+        });
+
+        if LARGE_UNALIGN_SIZES.contains(&sz) {
+            let s = unsafe { src_ptr.cast_const().add(3) };
+            let d = unsafe { dst_ptr.add(5) };
+            bench_large_hot(stats, sz, "unalign-hot", sf, lc, |f| unsafe {
+                f(black_box(d), black_box(s), black_box(sz)) as usize
+            });
+        }
+
+        if LARGE_PINGPONG_SIZES.contains(&sz) {
+            let pairs = (large_hot_iters(sz) / 2).max(1);
+            let (sf_ns, lc_ns) = measure_large(pairs * 2, sf, lc, |f| {
+                let mut acc = 0usize;
+                for _ in 0..pairs {
+                    acc ^= unsafe {
+                        f(
+                            black_box(dst_ptr),
+                            black_box(src_ptr.cast_const()),
+                            black_box(sz),
+                        )
+                    } as usize;
+                    acc ^= unsafe {
+                        f(
+                            black_box(src_ptr),
+                            black_box(dst_ptr.cast_const()),
+                            black_box(sz),
+                        )
+                    } as usize;
+                }
+                black_box(acc);
+            });
+            stats.record_large(sz, "ping-pong", sf_ns, lc_ns);
+        }
+
+        if sz >= (64 << 10) {
+            bench_large_stream(
+                stats,
+                sz,
+                LARGE_COPY_RING,
+                "cold-stream",
+                sf,
+                lc,
+                |f, off| unsafe {
+                    f(
+                        dst_ptr.add(off),
+                        src_ptr.cast_const().add(off),
+                        black_box(sz),
+                    ) as usize
+                },
+            );
+        }
+    }
+}
+
+fn bench_memset_large(pool: &mut LargePool, stats: &mut Stats) {
+    println!("\n=== memset (large) ===");
+    let dst_ptr = pool.a(LARGE_SET_RING + 64, 0xA5).as_mut_ptr();
+    let sf: MemsetFn = black_box(faststrings::memset);
+    let lc: MemsetFn = black_box(libc_memset);
+
+    for &sz in LARGE_MEMSET_SIZES {
+        for &(tag, val) in &[("zero-hot", 0i32), ("nonzero-hot", 0x5Ai32)] {
+            bench_large_hot(stats, sz, tag, sf, lc, |f| unsafe {
+                f(black_box(dst_ptr), black_box(val), black_box(sz)) as usize
+            });
+        }
+
+        if LARGE_UNALIGN_SIZES.contains(&sz) {
+            let d = unsafe { dst_ptr.add(5) };
+            bench_large_hot(stats, sz, "unalign-hot", sf, lc, |f| unsafe {
+                f(black_box(d), black_box(0x5A), black_box(sz)) as usize
+            });
+        }
+
+        if ((64 << 10)..=(128 << 20)).contains(&sz) {
+            for &(tag, val) in &[("zero-cold", 0i32), ("nonzero-cold", 0x5Ai32)] {
+                bench_large_stream(stats, sz, LARGE_SET_RING, tag, sf, lc, |f, off| unsafe {
+                    f(dst_ptr.add(off), black_box(val), black_box(sz)) as usize
+                });
+            }
+        }
+    }
+}
+
+fn bench_memmove_large(pool: &mut LargePool, stats: &mut Stats) {
+    println!("\n=== memmove (large) ===");
+    let (src_buf, dst_buf) = pool.pair(LARGE_COPY_RING + 64, 0x5A, LARGE_COPY_RING + 64, 0xA5);
+    let src_ptr = src_buf.as_ptr();
+    let dst_ptr = dst_buf.as_mut_ptr();
+    let sf: MemcpyFn = black_box(faststrings::memmove);
+    let lc: MemcpyFn = black_box(libc_memmove);
+
+    for &sz in LARGE_BULK_SIZES {
+        bench_large_hot(stats, sz, "disjoint-hot", sf, lc, |f| unsafe {
+            f(black_box(dst_ptr), black_box(src_ptr), black_box(sz)) as usize
+        });
+
+        if LARGE_OVERLAP_SIZES.contains(&sz) {
+            let s_fwd = unsafe { dst_ptr.add(64) };
+            bench_large_hot(stats, sz, "fwd-overlap", sf, lc, |f| unsafe {
+                f(black_box(dst_ptr), black_box(s_fwd), black_box(sz)) as usize
+            });
+            bench_large_hot(stats, sz, "bwd-overlap", sf, lc, |f| unsafe {
+                f(black_box(s_fwd), black_box(dst_ptr), black_box(sz)) as usize
+            });
+        }
+
+        if sz >= (1 << 20) {
+            bench_large_stream(
+                stats,
+                sz,
+                LARGE_COPY_RING,
+                "disjoint-cold",
+                sf,
+                lc,
+                |f, off| unsafe { f(dst_ptr.add(off), src_ptr.add(off), black_box(sz)) as usize },
+            );
+        }
+    }
+}
+
+fn bench_memcmp_large(pool: &mut LargePool, stats: &mut Stats) {
+    println!("\n=== memcmp (large) ===");
+    let max_sz = *LARGE_BULK_SIZES.last().unwrap();
+    let (a_buf, b_buf) = pool.pair(max_sz + 64, 0x41, max_sz + 64, 0x41);
+    let (a_ptr, b_ptr) = (a_buf.as_ptr(), b_buf.as_ptr());
+    let sf: MemcmpFn = black_box(faststrings::memcmp);
+    let lc: MemcmpFn = black_box(libc_memcmp);
+
+    for &sz in LARGE_BULK_SIZES {
+        bench_large_hot(stats, sz, "equal", sf, lc, |f| unsafe {
+            f(black_box(a_ptr), black_box(b_ptr), black_box(sz)).cast_unsigned() as usize
+        });
+
+        if LARGE_MEMCMP_UNALIGN_SIZES.contains(&sz) {
+            let a = unsafe { a_ptr.add(3) };
+            let b = unsafe { b_ptr.add(5) };
+            bench_large_hot(stats, sz, "equal-unalign", sf, lc, |f| unsafe {
+                f(black_box(a), black_box(b), black_box(sz)).cast_unsigned() as usize
+            });
+        }
+    }
+}
+
+fn bench_scan_large<F: Copy>(
+    name: &str,
+    tag: &str,
+    sf_fn: F,
+    lc_fn: F,
+    call: impl Fn(F, *const u8, usize) -> usize,
+    pool: &mut LargePool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} (large) ===");
+    let max_sz = *LARGE_SCAN_SIZES.last().unwrap();
+    let buf = pool.a(max_sz + 64, b'a');
+    let sf = black_box(sf_fn);
+    let lc = black_box(lc_fn);
+
+    for &sz in LARGE_SCAN_SIZES {
+        buf[sz] = 0;
+        let ptr = buf.as_ptr();
+        bench_large_hot(stats, sz, tag, sf, lc, |f| call(f, black_box(ptr), sz));
+        buf[sz] = b'a';
+    }
+}
+
+fn bench_strcmp_like_large<F: Copy>(
+    name: &str,
+    sf_fn: F,
+    lc_fn: F,
+    call: impl Fn(F, *const u8, *const u8, usize) -> i32,
+    pool: &mut LargePool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} (large) ===");
+    let max_sz = *LARGE_SCAN_SIZES.last().unwrap();
+    let (a, b) = pool.pair(max_sz + 64, b'a', max_sz + 64, b'a');
+    let sf = black_box(sf_fn);
+    let lc = black_box(lc_fn);
+
+    for &sz in LARGE_SCAN_SIZES {
+        a[sz] = 0;
+        b[sz] = 0;
+        let (ap, bp) = (a.as_ptr(), b.as_ptr());
+        bench_large_hot(stats, sz, "equal", sf, lc, |f| {
+            call(f, black_box(ap), black_box(bp), sz).cast_unsigned() as usize
+        });
+        a[sz] = b'a';
+        b[sz] = b'a';
+    }
+}
+
+fn bench_strcpy_like_large(
+    name: &str,
+    sf: StrcpyFn,
+    lc: StrcpyFn,
+    pool: &mut LargePool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} (large) ===");
+    let max_sz = *LARGE_SCAN_SIZES.last().unwrap();
+    let (src, dst) = pool.pair(max_sz + 8192, b'a', max_sz + 8192, 0xA5);
+    let dst_ptr = dst.as_mut_ptr();
+    let sf = black_box(sf);
+    let lc = black_box(lc);
+
+    for &sz in LARGE_SCAN_SIZES {
+        src[sz] = 0;
+        let s = src.as_ptr();
+        bench_large_hot(stats, sz, "aligned", sf, lc, |f| unsafe {
+            f(black_box(dst_ptr), black_box(s)) as usize
+        });
+        src[sz] = b'a';
+
+        if LARGE_PAGE_EDGE_SIZES.contains(&sz) {
+            let sa = 4096 - 16;
+            src[sa + sz] = 0;
+            let s = unsafe { src.as_ptr().add(sa) };
+            bench_large_hot(stats, sz, "page-edge", sf, lc, |f| unsafe {
+                f(black_box(dst_ptr), black_box(s)) as usize
+            });
+            src[sa + sz] = b'a';
+        }
+    }
+}
+
+fn bench_strncpy_like_large(
+    name: &str,
+    sf: MemcpyFn,
+    lc: MemcpyFn,
+    pool: &mut LargePool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} (large) ===");
+    let max_copy = *LARGE_SCAN_SIZES.last().unwrap();
+    let max_pad = 128usize << 20;
+    let (src, dst) = pool.pair(max_copy + 64, b'a', max_pad + 64, 0xA5);
+    let dst_ptr = dst.as_mut_ptr();
+    let sf = black_box(sf);
+    let lc = black_box(lc);
+
+    for &sz in LARGE_SCAN_SIZES {
+        src[sz] = 0;
+        let s = src.as_ptr();
+        bench_large_hot(stats, sz, "full-copy", sf, lc, |f| unsafe {
+            f(black_box(dst_ptr), black_box(s), black_box(sz + 1)) as usize
+        });
+        src[sz] = b'a';
+    }
+
+    let short = b"hi\0";
+    for &sz in LARGE_OVERLAP_SIZES {
+        bench_large_hot(stats, sz, "zero-pad", sf, lc, |f| unsafe {
+            f(black_box(dst_ptr), black_box(short.as_ptr()), black_box(sz)) as usize
+        });
+    }
+}
+
+fn bench_memccpy_large(pool: &mut LargePool, stats: &mut Stats) {
+    println!("\n=== memccpy (large) ===");
+    let max_sz = *LARGE_SCAN_SIZES.last().unwrap();
+    let (src, dst) = pool.pair(max_sz + 64, b'a', max_sz + 64, 0xA5);
+    let (src_ptr, dst_ptr) = (src.as_ptr(), dst.as_mut_ptr());
+    let sf: MemccpyFn = black_box(faststrings::memccpy);
+    let lc: MemccpyFn = black_box(libc_memccpy);
+
+    for &sz in LARGE_SCAN_SIZES {
+        bench_large_hot(stats, sz, "miss", sf, lc, |f| unsafe {
+            f(
+                black_box(dst_ptr),
+                black_box(src_ptr),
+                black_box(i32::from(b'?')),
+                black_box(sz),
+            ) as usize
+        });
+    }
+}
+
+fn bench_substr_like_large<F: Copy>(
+    name: &str,
+    sf_fn: F,
+    lc_fn: F,
+    call: impl Fn(F, *const u8, usize, *const u8, usize) -> usize,
+    pool: &mut LargePool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} (large) ===");
+    let max_sz = *LARGE_SUBSTR_SIZES.last().unwrap();
+    let hay = pool.a_raw(max_sz + 64);
+    fill_substr_haystack(hay);
+    let needle = b"abcdeZ\0";
+    let sf = black_box(sf_fn);
+    let lc = black_box(lc_fn);
+
+    for &sz in LARGE_SUBSTR_SIZES {
+        let saved = hay[sz];
+        hay[sz] = 0;
+        let h = hay.as_ptr();
+        bench_large_hot(stats, sz, "ndl=6-miss", sf, lc, |f| {
+            call(
+                f,
+                black_box(h),
+                black_box(sz),
+                black_box(needle.as_ptr()),
+                black_box(needle.len() - 1),
+            )
+        });
+        hay[sz] = saved;
+    }
+}
+
+fn bench_strspn_large(pool: &mut LargePool, stats: &mut Stats) {
+    println!("\n=== strspn (large) ===");
+    let max_sz = *LARGE_SUBSTR_SIZES.last().unwrap();
+    let buf = pool.a_raw(max_sz + 64);
+    let sf: StrspnFn = black_box(faststrings::strspn);
+    let lc: StrspnFn = black_box(libc_strspn);
+
+    for &(tag, fill_ch, set) in &[
+        ("set=4B", b' ', b" \t\r\n\0".as_slice()),
+        ("set=16B", b'a', b"0123456789abcdef\0".as_slice()),
+    ] {
+        buf[..max_sz].fill(fill_ch);
+        for &sz in LARGE_SUBSTR_SIZES {
+            buf[sz] = b'Z';
+            buf[sz + 1] = 0;
+            let s = buf.as_ptr();
+            bench_large_hot(stats, sz, tag, sf, lc, |f| unsafe {
+                f(black_box(s), black_box(set.as_ptr()))
+            });
+            buf[sz] = fill_ch;
+            buf[sz + 1] = fill_ch;
+        }
+    }
+}
+
+fn bench_strcspn_like_large<F: Copy>(
+    name: &str,
+    sf_fn: F,
+    lc_fn: F,
+    call: impl Fn(F, *const u8, *const u8) -> usize,
+    pool: &mut LargePool,
+    stats: &mut Stats,
+) {
+    println!("\n=== {name} (large) ===");
+    let max_sz = *LARGE_SUBSTR_SIZES.last().unwrap();
+    let buf = pool.a(max_sz + 64, b'a');
+    let sf = black_box(sf_fn);
+    let lc = black_box(lc_fn);
+
+    for &(tag, set) in &[
+        ("set=4B-miss", b" \t\r\n\0".as_slice()),
+        ("set=12B-miss", b"?!;= \t\r\n<>[]\0".as_slice()),
+    ] {
+        for &sz in LARGE_SUBSTR_SIZES {
+            buf[sz] = 0;
+            let s = buf.as_ptr();
+            bench_large_hot(stats, sz, tag, sf, lc, |f| {
+                call(f, black_box(s), black_box(set.as_ptr()))
+            });
+            buf[sz] = b'a';
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
+fn run_large(run: impl Fn(&str) -> bool, stats: &mut Stats) {
+    let min_a = if run("memset") {
+        LARGE_SET_RING + 64
+    } else {
+        0
+    };
+    let mut pool = LargePool::new(min_a);
+    if run("memcpy") {
+        bench_memcpy_large(&mut pool, stats);
+    }
+    if run("memset") {
+        bench_memset_large(&mut pool, stats);
+    }
+    if run("memmove") {
+        bench_memmove_large(&mut pool, stats);
+    }
+    if run("memcmp") {
+        bench_memcmp_large(&mut pool, stats);
+    }
+    if run("memchr") {
+        bench_scan_large::<MemchrFn>(
+            "memchr",
+            "miss",
+            faststrings::memchr,
+            libc_memchr,
+            |f, p, sz| unsafe { f(p, black_box(i32::from(b'?')), black_box(sz)) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if run("memrchr") {
+        bench_scan_large::<MemchrFn>(
+            "memrchr",
+            "miss",
+            faststrings::memrchr,
+            libc_memrchr,
+            |f, p, sz| unsafe { f(p, black_box(i32::from(b'?')), black_box(sz)) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strlen") {
+        bench_scan_large::<StrlenFn>(
+            "strlen",
+            "aligned",
+            faststrings::strlen,
+            libc_strlen,
+            |f, p, _| unsafe { f(p) },
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strnlen") {
+        bench_scan_large::<StrnlenFn>(
+            "strnlen",
+            "aligned",
+            faststrings::strnlen,
+            libc_strnlen,
+            |f, p, sz| unsafe { f(p, black_box(sz + 64)) },
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strchr") {
+        bench_scan_large::<StrchrFn>(
+            "strchr",
+            "miss",
+            faststrings::strchr,
+            libc_strchr,
+            |f, p, _| unsafe { f(p, black_box(i32::from(b'?'))) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if run("strchrnul") {
+        bench_scan_large::<StrchrFn>(
+            "strchrnul",
+            "miss",
+            faststrings::strchrnul,
+            libc_strchrnul,
+            |f, p, _| unsafe { f(p, black_box(i32::from(b'?'))) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strrchr") {
+        bench_scan_large::<StrchrFn>(
+            "strrchr",
+            "miss",
+            faststrings::strrchr,
+            libc_strrchr,
+            |f, p, _| unsafe { f(p, black_box(i32::from(b'?'))) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strcmp") {
+        bench_strcmp_like_large::<StrcmpFn>(
+            "strcmp",
+            faststrings::strcmp,
+            libc_strcmp,
+            |f, a, b, _| unsafe { f(a, b) },
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strncmp") {
+        bench_strcmp_like_large::<MemcmpFn>(
+            "strncmp",
+            faststrings::strncmp,
+            libc_strncmp,
+            |f, a, b, sz| unsafe { f(a, b, black_box(sz + 64)) },
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strcpy") {
+        bench_strcpy_like_large("strcpy", faststrings::strcpy, libc_strcpy, &mut pool, stats);
+    }
+    if run("stpcpy") {
+        bench_strcpy_like_large("stpcpy", faststrings::stpcpy, libc_stpcpy, &mut pool, stats);
+    }
+    if run("strncpy") {
+        bench_strncpy_like_large(
+            "strncpy",
+            faststrings::strncpy,
+            libc_strncpy,
+            &mut pool,
+            stats,
+        );
+    }
+    if run("stpncpy") {
+        bench_strncpy_like_large(
+            "stpncpy",
+            faststrings::stpncpy,
+            libc_stpncpy,
+            &mut pool,
+            stats,
+        );
+    }
+    if run("memccpy") {
+        bench_memccpy_large(&mut pool, stats);
+    }
+    if run("strstr") {
+        bench_substr_like_large::<StrstrFn>(
+            "strstr",
+            faststrings::strstr,
+            libc_strstr,
+            |f, h, _, n, _| unsafe { f(h, n) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+    if run("memmem") {
+        bench_substr_like_large::<MemmemFn>(
+            "memmem",
+            faststrings::memmem,
+            libc_memmem,
+            |f, h, hl, n, nl| unsafe { f(h, hl, n, nl) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strspn") {
+        bench_strspn_large(&mut pool, stats);
+    }
+    if run("strcspn") {
+        bench_strcspn_like_large::<StrspnFn>(
+            "strcspn",
+            faststrings::strcspn,
+            libc_strcspn,
+            |f, s, r| unsafe { f(s, r) },
+            &mut pool,
+            stats,
+        );
+    }
+    if run("strpbrk") {
+        bench_strcspn_like_large::<StrstrFn>(
+            "strpbrk",
+            faststrings::strpbrk,
+            libc_strpbrk,
+            |f, s, a| unsafe { f(s, a) } as usize,
+            &mut pool,
+            stats,
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::assertions_on_constants)]
 fn main() {
+    assert!(
+        !cfg!(feature = "c-abi"),
+        "vs_glibc must be built without --features c-abi (c-abi wrappers shadow {BASELINE_NAME})",
+    );
+    assert_ne!(
+        faststrings::memcpy as *const () as usize,
+        libc_memcpy as *const () as usize,
+        "faststrings::memcpy resolved to the same address as {BASELINE_NAME}; run vs_glibc without --features c-abi",
+    );
+    assert_ne!(
+        faststrings::memset as *const () as usize,
+        libc_memset as *const () as usize,
+        "faststrings::memset resolved to the same address as {BASELINE_NAME}; run vs_glibc without --features c-abi",
+    );
+    assert_ne!(
+        faststrings::strlen as *const () as usize,
+        libc_strlen as *const () as usize,
+        "faststrings::strlen resolved to the same address as {BASELINE_NAME}; run vs_glibc without --features c-abi",
+    );
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let fleet_only = args.iter().any(|a| a == "--fleet");
+    let large_only = args.iter().any(|a| a == "--large");
     let filters: Vec<&str> = args
         .iter()
         .map(String::as_str)
@@ -1715,6 +2544,15 @@ fn main() {
 
     let t_start = Instant::now();
     let mut stats = Stats::default();
+    if large_only {
+        run_large(run, &mut stats);
+        stats.print_summary();
+        println!(
+            "Total benchmark wall time: {:.2}s",
+            t_start.elapsed().as_secs_f64()
+        );
+        return;
+    }
     if run("memcpy") {
         bench_memcpy(sweep, &mut stats);
     }

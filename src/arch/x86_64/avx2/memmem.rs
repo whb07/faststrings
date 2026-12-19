@@ -9,8 +9,8 @@
 //!   - `span < 16`: scalar 2-byte prefilter (no `ymm`, no `vzeroupper`).
 //!   - `16 <= span < 32`: 128-bit `xmm` 2-byte prefilter + overlapping tail (no `vzeroupper`).
 //!   - `span >= 32`: 32B/iter AVX2 `vpcmpeqb` + `vpand` prefilter with overlapping final 32B
-//!     chunk, inline candidate verification, and a 64-mismatch anti-quadratic budget that
-//!     tail-calls [`crate::twoway::memmem_twoway`] (`O(n + m)`).
+//!     chunk, inline candidate verification, and an amortized anti-quadratic debt pointer
+//!     (`orig_hay - 4096`) that tail-calls [`crate::twoway::memmem_twoway`] (`O(n + m)`).
 //! - Strictly in-bounds: never reads a single byte outside `[hay, hay + hlen)` or
 //!   `[needle, needle + nlen)`.
 
@@ -63,6 +63,8 @@ pub unsafe extern "C" fn memmem(
         "add r8, rdi", // `r8 = p2 = hay + off`
         "cmp rsi, 32",
         "jae 25f",
+        "cmp rcx, 64",
+        "ja 26f",
         "cmp rsi, 16",
         "jae 20f",
         // Fast in-bounds 16B XMM check for `hlen == 16, nlen == 2` (`span == 15`, zero `vzeroupper`).
@@ -172,7 +174,7 @@ pub unsafe extern "C" fn memmem(
         "vpbroadcastb ymm0, xmm0",
         "vmovd xmm1, r9d",
         "vpbroadcastb ymm1, xmm1",
-        "mov r11d, 64", // anti-quadratic false-positive budget
+        "lea r11, [rdi - 4096]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         ".p2align 5",
         "30:",
         "vpcmpeqb ymm2, ymm0, ymmword ptr [rdi]",
@@ -275,9 +277,11 @@ pub unsafe extern "C" fn memmem(
         "ret",
         "47:",
         "add rcx, 32",
+        "add r11, r10",
         "48:",
-        "dec r11",
-        "je 50f",
+        "add r11, 64",
+        "cmp rdi, r11",
+        "js 50f",
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 41b",
@@ -293,6 +297,51 @@ pub unsafe extern "C" fn memmem(
         "lea rsi, [rsi + rcx - 1]",
         "vzeroupper",
         "jmp {twoway_fn}",
+        // Cold `1 <= span <= 31` with long needle (`nlen > 64`): 2-byte prefilter + 32B AVX2
+        // verify + amortized debt into Two-Way (`50:`), avoiding `O(32 * m)` scalar cliffs.
+        ".p2align 4",
+        "26:",
+        "lea r11, [rdi - 4096]",
+        "260:",
+        "cmp byte ptr [rdi], al",
+        "jne 262f",
+        "cmp byte ptr [r8], r9b",
+        "jne 262f",
+        "xor r10d, r10d",
+        "sub rcx, 32",
+        "261:",
+        "vmovdqu ymm4, ymmword ptr [rdi + r10]",
+        "vmovdqu ymm5, ymmword ptr [rdx + r10]",
+        "vpxor ymm4, ymm4, ymm5",
+        "vptest ymm4, ymm4",
+        "jne 263f",
+        "add r10, 32",
+        "cmp r10, rcx",
+        "jb 261b",
+        "vmovdqu ymm4, ymmword ptr [rdi + rcx]",
+        "vmovdqu ymm5, ymmword ptr [rdx + rcx]",
+        "vpxor ymm4, ymm4, ymm5",
+        "vptest ymm4, ymm4",
+        "jne 263f",
+        "mov rax, rdi",
+        "vzeroupper",
+        "ret",
+        "263:",
+        "add rcx, 32",
+        "inc rdi",
+        "inc r8",
+        "dec rsi",
+        "je 39b",
+        "lea r11, [r11 + r10 + 64]",
+        "cmp rdi, r11",
+        "js 50b",
+        "jmp 260b",
+        "262:",
+        "inc rdi",
+        "inc r8",
+        "dec rsi",
+        "jne 260b",
+        "jmp 39b",
         memchr_fn = sym super::memchr,
         twoway_fn = sym crate::twoway::memmem_twoway,
     )

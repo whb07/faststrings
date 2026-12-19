@@ -6,9 +6,9 @@
 //! - `0..=256B` (~90% of fleet calls): loads ALL source bytes into caller-saved registers
 //!   (`x9..x11`, `v0..v7`, `v16..v23`) BEFORE issuing any store — 100% overlap-safe with
 //!   ZERO direction/overlap branch!
-//! - `> 256B`: unsigned `(dst - src) < n` overlap check selects either a 32B-aligned
-//!   128B/iter forward loop or a 32B-aligned 128B/iter backward loop, pre-loading the
-//!   opposite 64B end (`v24..v27`) and optional unaligned 32B edge (`v20..v21`) before
+//! - `> 256B`: unsigned `(dst - src) < n` overlap check selects either a 16B-source-aligned
+//!   128B/iter forward loop or a 16B-source-aligned 128B/iter backward loop, pre-loading the
+//!   opposite 64B end (`v24..v27`) and optional unaligned 16B edge (`v20`) before
 //!   writing any byte, plus an optional 64B tail/head step for exact 0-waste aligned copies.
 //! - All loads and stores lie strictly within `[src, src + n)` and `[dst, dst + n)`,
 //!   so this kernel is inherently MTE-safe.
@@ -132,21 +132,20 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "sub x6, x0, x1",
         "cmp x6, x2",
         "b.lo 60f",
-        // Forward copy (`dst < src` or disjoint): pre-load 64B tail (`q24..q27`) and, if `dst` is
-        // not 32B-aligned, 32B head (`q20..q21`) before any store so overlapping `dst < src` never
-        // clobbers unread bytes.
+        // Forward copy (`dst < src` or disjoint): pre-load 64B tail (`q24..q27`) and, if `src` is
+        // not 16B-aligned, 16B head (`q20`) before any store so overlapping `dst < src` never
+        // clobbers unread bytes while keeping every loop load 16B-aligned.
         "ldur q24, [x4, #-64]",
         "ldur q25, [x4, #-48]",
         "ldur q26, [x4, #-32]",
         "ldur q27, [x4, #-16]",
-        "neg x10, x0",
-        "and x10, x10, #31", // adv = (32 - (dst & 31)) & 31 in 0..=31
-        "add x8, x0, x10", // d_cur (32B aligned)
-        "add x7, x1, x10", // s_cur = src + adv
-        "sub x9, x2, x10", // rem = n - adv >= 226 > 128
+        "neg x10, x1",
+        "and x10, x10, #15", // adv = (16 - (src & 15)) & 15 in 0..=15
+        "add x8, x0, x10", // d_cur = dst + adv
+        "add x7, x1, x10", // s_cur (16B aligned)
+        "sub x9, x2, x10", // rem = n - adv >= 242 > 128
         "cbz x10, 51f",
         "ldr q20, [x1]",
-        "ldr q21, [x1, #16]",
         "51:",
         "sub x9, x9, #128",
         ".p2align 4",
@@ -179,12 +178,12 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "stp q24, q25, [x5, #-64]",
         "stp q26, q27, [x5, #-32]",
         "cbz x10, 59f",
-        "stp q20, q21, [x0]",
+        "str q20, [x0]",
         "59:",
         "ret",
         // Backward copy (`src <= dst < src + n`, `n > 256`): pre-load 64B head (`q24..q27`) and,
-        // if `dst + n` is not 32B-aligned, 32B tail (`q20..q21`) before any store, then stream
-        // 128B/iter backward aligned to 32B.
+        // if `src + n` is not 16B-aligned, 16B tail (`q20`) before any store, then stream
+        // 128B/iter backward with 16B-aligned source loads.
         ".p2align 4",
         "60:",
         "cbz x6, 69f", // dst == src: no-op
@@ -192,13 +191,12 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "ldr q25, [x1, #16]",
         "ldr q26, [x1, #32]",
         "ldr q27, [x1, #48]",
-        "and x10, x5, #31", // tail_adv = (dst + n) & 31 in 0..=31
-        "sub x8, x5, x10", // d_cur = (dst + n) & -32 (32B aligned)
-        "sub x7, x4, x10", // s_cur = src + n - tail_adv < d_cur
-        "sub x9, x2, x10", // rem = n - tail_adv >= 226 > 128
+        "and x10, x4, #15", // tail_adv = (src + n) & 15 in 0..=15
+        "sub x8, x5, x10", // d_cur = dst + n - tail_adv
+        "sub x7, x4, x10", // s_cur = (src + n) & -16 (16B aligned, < d_cur)
+        "sub x9, x2, x10", // rem = n - tail_adv >= 242 > 128
         "cbz x10, 61f",
-        "ldur q20, [x4, #-32]",
-        "ldur q21, [x4, #-16]",
+        "ldur q20, [x4, #-16]",
         "61:",
         "sub x9, x9, #128",
         ".p2align 4",
@@ -231,7 +229,7 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "stp q24, q25, [x0]",
         "stp q26, q27, [x0, #32]",
         "cbz x10, 69f",
-        "stp q20, q21, [x5, #-32]",
+        "stur q20, [x5, #-16]",
         "69:",
         "ret",
     )

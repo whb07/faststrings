@@ -11,7 +11,8 @@
 //! - `129..=256B` (P90): 4x `vmovdqu64 zmm16`.
 //! - `257..=512B`: 8x `vmovdqu64 zmm16` (zero loop).
 //! - `> 512B`: 64B-aligned 256B/iter `vmovdqa64 zmm16` loop with zero-overlap exact 128B+64B
-//!   remainder for 1024B/4096B.
+//!   remainder for 1024B/4096B; for `n >= NT_MEMSET_THRESHOLD` (derived once from CPUID LLC size),
+//!   switches to a 64B-aligned 256B/iter `vmovntdq` + `sfence` streaming loop.
 
 use core::arch::naked_asm;
 
@@ -100,9 +101,13 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "vmovdqu64 zmmword ptr [r8 - 128], zmm16",
         "vmovdqu64 zmmword ptr [r8 - 64], zmm16",
         "ret",
-        // > 512 bytes: 64B-aligned 256B/iter `vmovdqa64` loop.
+        // > 512 bytes: check non-temporal threshold first (0 traps into lazy init at 70:).
         ".p2align 4",
         "50:",
+        "mov rcx, qword ptr [rip + {nt_thresh}]",
+        "cmp rdx, rcx",
+        "jae 70f",
+        "55:",
         "lea r8, [rdi + rdx]",
         "vmovdqu64 zmmword ptr [rdi], zmm16",
         "add rdi, 64",
@@ -130,5 +135,29 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "54:",
         "vmovdqu64 zmmword ptr [r8 - 64], zmm16",
         "ret",
+        // Non-temporal path (`rdx >= NT_MEMSET_THRESHOLD`, or `rcx == 0` cold init).
+        ".p2align 4",
+        "70:",
+        "test rcx, rcx",
+        "je 79f",
+        "78:",
+        nt_fill_zmm!(),
+        // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment).
+        ".p2align 4",
+        "79:",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "call {init_nt}",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "mov rax, rdi",
+        "vpbroadcastb zmm16, esi",
+        "cmp rdx, qword ptr [rip + {nt_thresh}]",
+        "jb 55b",
+        "jmp 78b",
+        nt_thresh = sym super::super::cache::NT_MEMSET_THRESHOLD,
+        init_nt = sym super::super::cache::init_nt_thresholds,
     )
 }

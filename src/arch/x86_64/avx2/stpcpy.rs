@@ -21,7 +21,9 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "and ecx, 0xfff",
         "cmp ecx, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls).
+        // Tier 1: bytes 0..31 (~75-80% of fleet calls); also re-entered from cold `80:` at a
+        // 4 KiB page boundary so page-edge large strings reach 128B/iter Tier 3.
+        "4:",
         "vmovdqu ymm1, ymmword ptr [rsi]",
         "vpcmpeqb ymm2, ymm1, ymm0",
         "vpmovmskb edx, ymm2",
@@ -175,6 +177,8 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "vzeroupper",
         "ret",
         // Cold page-cross path: `(src & 0xfff) > 0xfc0`.
+        // Copy strictly in-bounds until the 4 KiB boundary (`(rsi & 63) == 0`), then re-enter
+        // Tier 1 (`4:`) where `[rsi..rsi+64)` is page-safe and reaches 128B/iter Tier 3.
         ".p2align 4",
         "80:",
         "mov cl, byte ptr [rsi]",
@@ -183,21 +187,11 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "je 82f",
         "inc rsi",
         "inc rdi",
-        "test esi, 31",
+        "test esi, 63",
         "jne 80b",
-        "83:",
-        "vmovdqa ymm1, ymmword ptr [rsi]",
-        "vpcmpeqb ymm2, ymm1, ymm0",
-        "vpmovmskb edx, ymm2",
-        "test edx, edx",
-        "jne 80b",
-        "vmovdqu ymmword ptr [rdi], ymm1",
-        "add rsi, 32",
-        "add rdi, 32",
-        "jmp 83b",
+        "jmp 4b",
         "82:",
         "mov rax, rdi",
-        "vzeroupper",
         "ret",
     )
 }

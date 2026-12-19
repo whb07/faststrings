@@ -8,7 +8,9 @@
 //! - `33..=64B`: 2x `vmovdqu ymm`.
 //! - `65..=128B` (P85): 4x `vmovdqu ymm`.
 //! - `129..=256B` (P90): 8x `vmovdqu ymm` (zero loop).
-//! - `> 256B`: 32B-aligned-destination 128B/iter `vmovdqu`/`vmovdqa` loop with 64B rem + tail.
+//! - `> 256B`: 32B-aligned-destination 128B/iter `vmovdqu`/`vmovdqa` loop with 64B rem + tail;
+//!   for `n >= NT_MEMCPY_THRESHOLD` (derived once from CPUID LLC size), switches to a 64B-aligned
+//!   128B/iter `vmovntdq` + `sfence` streaming loop.
 
 use core::arch::naked_asm;
 
@@ -109,9 +111,13 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "vmovdqu ymmword ptr [rdi + rdx - 32], ymm7",
         "vzeroupper",
         "ret",
-        // > 256 bytes: align destination to 32B and stream 128B/iter via AVX2.
+        // > 256 bytes: check non-temporal threshold first (0 traps into lazy init at 70:).
         ".p2align 4",
         "50:",
+        "mov rcx, qword ptr [rip + {nt_thresh}]",
+        "cmp rdx, rcx",
+        "jae 70f",
+        "55:",
         "lea r8, [rdi + rdx]",
         "lea r9, [rsi + rdx]",
         "vmovdqu ymm0, ymmword ptr [rsi]",
@@ -150,5 +156,30 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "vmovdqu ymmword ptr [r8 - 32], ymm1",
         "vzeroupper",
         "ret",
+        // Non-temporal path (`rdx >= NT_MEMCPY_THRESHOLD`, or `rcx == 0` cold init).
+        ".p2align 4",
+        "70:",
+        "test rcx, rcx",
+        "je 79f",
+        "78:",
+        "lea r8, [rdi + rdx]",
+        "lea r9, [rsi + rdx]",
+        nt_copy_ymm!(),
+        // Cold one-time CPUID cache threshold probe (3 pushes -> 16B stack alignment; no YMM touched).
+        ".p2align 4",
+        "79:",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "call {init_nt}",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "mov rax, rdi",
+        "cmp rdx, qword ptr [rip + {nt_thresh}]",
+        "jb 55b",
+        "jmp 78b",
+        nt_thresh = sym super::super::cache::NT_MEMCPY_THRESHOLD,
+        init_nt = sym super::super::cache::init_nt_thresholds,
     )
 }

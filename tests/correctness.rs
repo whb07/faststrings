@@ -2299,7 +2299,7 @@ fn test_page_boundary_guard_no_sigsegv() {
 
             // strcpy & stpcpy: all 4 combinations of (src left/right) x (dst left/right) against PROT_NONE.
             let d_right_str = d_end.sub(len + 1);
-            faststrings::strcpy(d_left, s_right);
+            assert_eq!(faststrings::strcpy(d_left, s_right), d_left);
             assert_eq!(
                 faststrings::memcmp(d_left, s_right, len + 1),
                 0,
@@ -2636,6 +2636,10 @@ fn test_page_cross_handoff_no_sigsegv() {
 
                 // strcpy + stpcpy + strncpy + stpncpy + strcmp/strncmp/strstr from cold page-cross source.
                 let d_right = d_end.sub(total_len + 1);
+                faststrings::memset(d_right, 0xCC, total_len + 1);
+                assert_eq!(faststrings::strcpy(d_right, s), d_right);
+                assert_eq!(faststrings::memcmp(d_right, s, total_len + 1), 0);
+                faststrings::memset(d_right, 0xDD, total_len + 1);
                 assert_eq!(faststrings::stpcpy(d_right, s), d_right.add(total_len));
                 assert_eq!(faststrings::memcmp(d_right, s, total_len + 1), 0);
                 assert_eq!(faststrings::strcmp(d_right, s), 0);
@@ -3073,6 +3077,439 @@ fn test_strstr_dense_run_across_page_edge() {
                 assert!(
                     faststrings::strstr(h, needle.as_ptr()).is_null(),
                     "strstr miss len={len}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_large_copy_fill_and_zero_pad_boundaries() {
+    const GUARD: usize = 16;
+    // Exercises `> 256B` / `> 512B` loops (AArch64 `dc zva` zero-fills, AArch64 `src`-aligned
+    // `memcpy`/`memmove`, and x86_64 64B-aligned loops) across alignment boundaries with tight
+    // canaries.
+    let lens: &[usize] = if cfg!(miri) {
+        &[256, 257, 320, 512, 513, 640]
+    } else {
+        &[
+            256, 257, 258, 319, 320, 321, 383, 384, 385, 448, 511, 512, 513, 575, 576, 577, 639,
+            640, 641, 768, 1023, 1024, 1025, 2048, 4095, 4096, 4097, 8192, 8255, 16384, 16449,
+        ]
+    };
+    let aligns: &[usize] = if cfg!(miri) {
+        &[0, 1, 15, 63]
+    } else {
+        &[0, 1, 3, 7, 15, 16, 31, 32, 33, 63, 64]
+    };
+
+    let max_len = *lens.last().unwrap();
+    let buf_sz = GUARD + 128 + max_len + 128 + GUARD;
+    let mut src = vec![0u8; buf_sz];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = b'a' + (i % 23) as u8;
+    }
+    let mut dst_fast = vec![CANARY; buf_sz];
+    let mut dst_ref = vec![CANARY; buf_sz];
+
+    for &len in lens {
+        for &da in aligns {
+            let sa = (da * 5 + 3) & 63;
+            let s = unsafe { src.as_ptr().add(GUARD + sa) };
+
+            // `memset` with `0`, `0x100` (masked zero -> must take `dc zva` safely!), and non-zero.
+            for &fill in &[0i32, 0x100, 0x3A5] {
+                assert_canary_write(
+                    &mut dst_fast,
+                    &mut dst_ref,
+                    da,
+                    len,
+                    format_args!("large memset len={len} da={da} fill={fill:#x}"),
+                    |df| unsafe { faststrings::memset(df, fill, len) },
+                    |dr| unsafe {
+                        ref_impl::memset(dr, fill, len);
+                    },
+                );
+            }
+
+            // `memcpy` and disjoint `memmove` across mismatched `src`/`dst` alignments (`sa != da`).
+            for (name, f, r) in [
+                (
+                    "memcpy",
+                    faststrings::memcpy
+                        as unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8,
+                    ref_impl::memcpy as unsafe fn(*mut u8, *const u8, usize) -> *mut u8,
+                ),
+                ("memmove disjoint", faststrings::memmove, ref_impl::memmove),
+            ] {
+                assert_canary_write(
+                    &mut dst_fast,
+                    &mut dst_ref,
+                    da,
+                    len,
+                    format_args!("large {name} len={len} da={da} sa={sa}"),
+                    |df| unsafe { f(df, s, len) },
+                    |dr| unsafe {
+                        r(dr, s, len);
+                    },
+                );
+            }
+        }
+
+        // `memmove` overlapping forward and backward with unaligned `src`/`dst`.
+        for &shift in &[-65isize, -17, -1, 0, 1, 17, 65] {
+            let src_off = GUARD + 80 + (len & 63);
+            let dst_off = src_off.wrapping_add_signed(shift);
+            let hi = src_off.max(dst_off) + len + GUARD;
+            dst_fast[..hi].fill(CANARY);
+            dst_fast[src_off..src_off + len].copy_from_slice(&src[GUARD..GUARD + len]);
+            dst_ref[..hi].copy_from_slice(&dst_fast[..hi]);
+            let dg = unsafe { dst_fast.as_mut_ptr().add(dst_off) };
+            let dr = unsafe { dst_ref.as_mut_ptr().add(dst_off) };
+            assert_eq!(
+                unsafe { faststrings::memmove(dg, dst_fast.as_ptr().add(src_off), len) },
+                dg
+            );
+            unsafe { ref_impl::memmove(dr, dst_ref.as_ptr().add(src_off), len) };
+            assert_eq!(
+                dst_fast[..hi],
+                dst_ref[..hi],
+                "large memmove overlap len={len} shift={shift}"
+            );
+        }
+    }
+
+    // `strncpy` & `stpncpy` large zero-pad tails (exercises `dc zva` and aligned bulk zero-pad).
+    let mut short = [0u8; 96];
+    let pad_aligns: &[usize] = if cfg!(miri) {
+        aligns
+    } else {
+        &[0, 1, 15, 31, 32, 63, 64]
+    };
+    for &slen in &[0usize, 1, 17, 32, 63, 64] {
+        for (i, b) in short[..slen].iter_mut().enumerate() {
+            *b = b'a' + (i % 23) as u8;
+        }
+        short[slen] = 0;
+        for &n in lens {
+            for &da in pad_aligns {
+                assert_canary_write(
+                    &mut dst_fast,
+                    &mut dst_ref,
+                    da,
+                    n,
+                    format_args!("large strncpy pad slen={slen} n={n} da={da}"),
+                    |df| unsafe { faststrings::strncpy(df, short.as_ptr(), n) },
+                    |dr| unsafe {
+                        ref_impl::strncpy(dr, short.as_ptr(), n);
+                    },
+                );
+                assert_canary_write_ret(
+                    &mut dst_fast,
+                    &mut dst_ref,
+                    da,
+                    n,
+                    format_args!("large stpncpy pad slen={slen} n={n} da={da}"),
+                    |df| unsafe { faststrings::stpncpy(df, short.as_ptr(), n) },
+                    |dr| unsafe { ref_impl::stpncpy(dr, short.as_ptr(), n) },
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_large_strstr_and_memmem_benign_and_adversarial() {
+    fn assert_substr_both(
+        hay: &[u8],
+        hlen: usize,
+        ndl_nul: &[u8],
+        expect_off: Option<usize>,
+        ctx: &str,
+    ) {
+        let nlen = ndl_nul.len() - 1;
+        let expect = expect_off.map_or(core::ptr::null(), |off| unsafe { hay.as_ptr().add(off) });
+        assert_eq!(
+            unsafe { faststrings::strstr(hay.as_ptr(), ndl_nul.as_ptr()) },
+            expect,
+            "{ctx} strstr nlen={nlen}"
+        );
+        assert_eq!(
+            unsafe { faststrings::memmem(hay.as_ptr(), hlen, ndl_nul.as_ptr(), nlen) },
+            expect,
+            "{ctx} memmem nlen={nlen}"
+        );
+    }
+
+    // 1. Multi-MiB benign haystack with frequent `(b0, b1)` and `(b0, b_last)` false positives
+    //    across thousands of pages (guards the amortized anti-quadratic debt pointer across all
+    //    `strstr` and `memmem` prefilter probe strategies).
+    let benign_len = if cfg!(miri) { 512 } else { 5 * 1024 * 1024 };
+    let mut hay = vec![0u8; benign_len + 1];
+    for (i, b) in hay[..benign_len].iter_mut().enumerate() {
+        *b = b'a' + ((i.wrapping_mul(11) ^ (i >> 3)) % 22) as u8;
+    }
+    hay[benign_len] = 0;
+
+    let mut long_miss = [b'a'; 81];
+    long_miss[40] = b'f';
+    long_miss[79] = b'Z';
+    long_miss[80] = 0;
+    let mut long_miss_same_ends = [b'a'; 81];
+    long_miss_same_ends[78] = b'Z';
+    long_miss_same_ends[80] = 0;
+    for needle in [
+        b"abcdeZ\0".as_slice(),
+        b"abcdefZ\0".as_slice(),
+        b"aZcdba\0".as_slice(),
+        b"abZdeb\0".as_slice(),
+        &long_miss[..],
+        &long_miss_same_ends[..],
+    ] {
+        let nlen = needle.len() - 1;
+        assert_substr_both(&hay, benign_len, needle, None, "benign large miss");
+
+        let pos = benign_len - nlen - 7;
+        let saved = hay[pos..pos + nlen].to_vec();
+        hay[pos..pos + nlen].copy_from_slice(&needle[..nlen]);
+        assert_substr_both(&hay, benign_len, needle, Some(pos), "benign large hit");
+        hay[pos..pos + nlen].copy_from_slice(&saved);
+    }
+
+    // 2. Adversarial periodic inputs must trigger Two-Way in `O(n + m)` time across BOTH
+    //    `(b0, b1)` prefilters (`"a"*(m-1) + "b"`) and `(b0, b_last)` / `(b0, b_mid)` prefilters
+    //    (`"a"*(m-2) + "ba"`, where `b0 == b1 == b_mid == b_last == 'a'`).
+    let (adv_h, adv_ms): (usize, &[usize]) = if cfg!(miri) {
+        (400, &[32, 96])
+    } else {
+        (100_000, &[64, 512, 4096])
+    };
+    let mut adv_hay = vec![b'a'; adv_h + 1];
+    adv_hay[adv_h] = 0;
+    for &m in adv_ms {
+        // Variant A: `"a"*(m-1) + "b"`.
+        let mut ndl = vec![b'a'; m + 1];
+        ndl[m - 1] = b'b';
+        ndl[m] = 0;
+        assert_substr_both(&adv_hay, adv_h, &ndl, None, "adversarial-end miss");
+        adv_hay[adv_h - 1] = b'b';
+        assert_substr_both(
+            &adv_hay,
+            adv_h,
+            &ndl,
+            Some(adv_h - m),
+            "adversarial-end hit",
+        );
+        adv_hay[adv_h - 1] = b'a';
+
+        // Variant B: `"a"*(m-2) + "ba"` (hits every `memmem` and default `aarch64/strstr` probe).
+        ndl[m - 1] = b'a';
+        ndl[m - 2] = b'b';
+        assert_substr_both(&adv_hay, adv_h, &ndl, None, "adversarial-penult miss");
+        adv_hay[adv_h - 2] = b'b';
+        assert_substr_both(
+            &adv_hay,
+            adv_h,
+            &ndl,
+            Some(adv_h - m),
+            "adversarial-penult hit",
+        );
+        adv_hay[adv_h - 2] = b'a';
+    }
+
+    // 3. Tiny `span` (`1..=64`) with long adversarial needle (`needle[0..m-2] == 'a'`,
+    //    `needle[m-2] == 'Z'`, `needle[m-1] == 'a'`): exercises short-span -> long-verify ->
+    //    Two-Way handoff on both `memmem` (including `avx2` `span < 32`) and `strstr` (including
+    //    `aarch64` cold alignment loop `83:`-`87:` across alignments `0..32`).
+    let long_m = if cfg!(miri) { 96 } else { 4096 };
+    let mut long_ndl = vec![b'a'; long_m + 1];
+    long_ndl[long_m - 2] = b'Z';
+    long_ndl[long_m] = 0;
+    let mut h = vec![b'a'; long_m + 96];
+    for &span in &[1usize, 3, 7, 8, 15, 16, 17, 31, 32, 63, 64] {
+        let hlen = long_m + span - 1;
+        h[hlen] = 0;
+        assert_substr_both(&h, hlen, &long_ndl, None, "long-ndl short-span miss");
+        let z_pos = span - 1 + long_m - 2;
+        h[z_pos] = b'Z';
+        assert_substr_both(
+            &h,
+            hlen,
+            &long_ndl,
+            Some(span - 1),
+            "long-ndl short-span hit",
+        );
+        h[z_pos] = b'a';
+        h[hlen] = b'a';
+    }
+    // Sweep start alignment `0..32` for `strstr` cold alignment loop (`83:`-`87:` on AArch64).
+    let al_span = 33usize;
+    for al in 0..32usize {
+        let hlen = long_m + al_span - 1;
+        h[al + hlen] = 0;
+        assert!(
+            unsafe { faststrings::strstr(h.as_ptr().add(al), long_ndl.as_ptr()) }.is_null(),
+            "long-ndl align miss al={al}"
+        );
+        let z_pos = al + al_span - 1 + long_m - 2;
+        h[z_pos] = b'Z';
+        assert_eq!(
+            unsafe { faststrings::strstr(h.as_ptr().add(al), long_ndl.as_ptr()) },
+            unsafe { h.as_ptr().add(al + al_span - 1) },
+            "long-ndl align hit al={al}"
+        );
+        h[z_pos] = b'a';
+        h[al + hlen] = b'a';
+    }
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_large_dc_zva_copy_and_memmem_guard_pages_no_sigsegv() {
+    type CopyN = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+
+    // Verifies strict `[ptr, ptr + n)` bounds against `PROT_NONE` on BOTH left and right edges
+    // for large `memset` (`0` / `0x100` / non-zero -> AArch64 `dc zva`), `memcpy`, `memmove`,
+    // `strncpy`/`stpncpy` zero-pad, and long-needle short-span `memmem` Two-Way fallback.
+    let src_map = guard_pages::GuardPages::new();
+    let dst_map = guard_pages::GuardPages::new();
+    let page = src_map.page;
+    let s_left = src_map.rw_start();
+    let s_end = src_map.right_guard();
+    let d_left = dst_map.rw_start();
+    let d_end = dst_map.right_guard();
+
+    let lens = [
+        257usize,
+        319,
+        320,
+        321,
+        384,
+        511,
+        512,
+        513,
+        640,
+        1023,
+        1024,
+        1025,
+        page - 1,
+        page,
+        page + 1,
+        page + 63,
+        2 * page - 1,
+        2 * page,
+        2 * page + 63,
+    ];
+
+    // Populate all 3 RW pages of `src_map` once before read-only copy/pad sweeps.
+    unsafe {
+        for i in 0..3 * page {
+            *s_left.add(i) = b'a' + (i % 23) as u8;
+        }
+    }
+
+    for &len in &lens {
+        unsafe {
+            // `memset` (including `0` and `0x100` for `dc zva`) flush-left and flush-right.
+            for &fill in &[0i32, 0x100, 0x5A] {
+                let expected = (fill & 0xff) as u8;
+                for d in [d_left, d_end.sub(len)] {
+                    assert_eq!(faststrings::memset(d, fill, len), d);
+                    assert!(
+                        core::slice::from_raw_parts(d, len)
+                            .iter()
+                            .all(|&b| b == expected),
+                        "guard memset fill={fill:#x} len={len}"
+                    );
+                }
+            }
+
+            // `memcpy` & disjoint `memmove` flush-left/right and unaligned-against-guard.
+            for &(s, d) in &[
+                (s_left, d_end.sub(len)),
+                (s_end.sub(len), d_left),
+                (s_end.sub(len), d_end.sub(len)),
+            ] {
+                for (name, f, poison) in [
+                    ("memcpy", faststrings::memcpy as CopyN, 0x33),
+                    ("memmove", faststrings::memmove as CopyN, 0x44),
+                ] {
+                    faststrings::memset(d, poison, len);
+                    assert_eq!(f(d, s, len), d);
+                    assert_eq!(
+                        core::slice::from_raw_parts(d, len),
+                        core::slice::from_raw_parts(s, len),
+                        "guard {name} len={len}"
+                    );
+                }
+            }
+
+            // `strncpy` & `stpncpy` zero-pad flush-left and flush-right against `PROT_NONE`.
+            let short = b"hi\0";
+            for d in [d_left, d_end.sub(len)] {
+                for (name, f, ret_off) in [
+                    ("strncpy", faststrings::strncpy as CopyN, 0usize),
+                    ("stpncpy", faststrings::stpncpy as CopyN, 2usize),
+                ] {
+                    faststrings::memset(d, 0x77, len);
+                    assert_eq!(f(d, short.as_ptr(), len), d.add(ret_off));
+                    assert_eq!(&core::slice::from_raw_parts(d, 2), b"hi");
+                    assert!(
+                        core::slice::from_raw_parts(d.add(2), len - 2)
+                            .iter()
+                            .all(|&b| b == 0),
+                        "guard {name} zero-pad len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    // `memmem` short-span (`1..=64`) with long adversarial needle (`nlen = 1024`) flush-right
+    // against `PROT_NONE`: trips amortized Two-Way fallback and must NOT read past `s_end`.
+    let long_m = 1024usize;
+    unsafe {
+        let n_r = d_end.sub(long_m);
+        faststrings::memset(n_r, i32::from(b'a'), long_m);
+        *n_r.add(long_m - 2) = b'Z';
+        for &span in &[1usize, 3, 7, 8, 15, 16, 17, 31, 32, 63, 64] {
+            let hlen = long_m + span - 1;
+            let h_r = s_end.sub(hlen);
+            faststrings::memset(h_r, i32::from(b'a'), hlen);
+            assert!(
+                faststrings::memmem(h_r, hlen, n_r, long_m).is_null(),
+                "guard long-ndl short-span memmem miss span={span}"
+            );
+            *h_r.add(span - 1 + long_m - 2) = b'Z';
+            assert_eq!(
+                faststrings::memmem(h_r, hlen, n_r, long_m),
+                h_r.add(span - 1),
+                "guard long-ndl short-span memmem hit span={span}"
+            );
+        }
+
+        // `memmem` cold one-shot prefilter (`1 <= span <= 64`) with `hay` flush against LEFT
+        // `PROT_NONE` and `p2 + span` flush against RIGHT `PROT_NONE` (or 4 KiB page end):
+        // verifies neither operand ever reaches backward onto `P - 1` or forward onto `P + 1`.
+        for hlen in [4096usize, 3 * page] {
+            for &span in &[1usize, 10, 32, 63, 64] {
+                let nlen = hlen - span + 1;
+                let n_buf = d_end.sub(nlen);
+                faststrings::memset(s_left, i32::from(b'a'), hlen);
+                faststrings::memset(n_buf, i32::from(b'a'), nlen);
+                *n_buf.add(nlen - 1) = b'Z';
+                assert!(
+                    faststrings::memmem(s_left, hlen, n_buf, nlen).is_null(),
+                    "guard dual-edge memmem miss hlen={hlen} span={span}"
+                );
+                *s_left.add(span - 1 + nlen - 1) = b'Z';
+                assert_eq!(
+                    faststrings::memmem(s_left, hlen, n_buf, nlen),
+                    s_left.add(span - 1),
+                    "guard dual-edge memmem hit hlen={hlen} span={span}"
                 );
             }
         }

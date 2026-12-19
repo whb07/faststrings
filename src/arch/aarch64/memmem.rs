@@ -10,8 +10,9 @@
 //!   - `8 <= rem <= 15`: 1-shot parallel 2x8B NEON prefilter (`d0..d3`).
 //!   - `rem >= 16`: 32B/iter NEON first+last byte SIMD prefilter (`cmeq` + `and` + `orr` +
 //!     `addp`) with parallel 2x16B / 16B tail, shared inline verification (`2B..=32B`
-//!     branchless, `> 32B` NEON `eor` + `umaxp`), and a 64-false-positive budget that
-//!     tail-calls [`crate::twoway::memmem_twoway`] for $O(n + m)$ worst-case behavior.
+//!     branchless, `> 32B` NEON `eor` + `umaxp`), and an amortized anti-quadratic debt pointer
+//!     (`orig_hay - 4096`) that tail-calls [`crate::twoway::memmem_twoway`] for $O(n + m)$
+//!     worst-case behavior without false fallbacks on multi-MiB benign haystacks.
 
 use core::arch::naked_asm;
 
@@ -42,7 +43,8 @@ pub unsafe extern "C" fn memmem(
         "sub x5, x1, x4",     // rem = hlen - nlen + 1 (>= 1)
         "ldrb w6, [x2]",      // first = needle[0]
         "ldrb w7, [x2, x4]",  // last = needle[span]
-        "mov w15, #64",       // false-positive budget before Two-Way fallback
+        "sub x15, x0, #4096", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "add x14, x0, x5",    // cand_end = haystack + rem (`cand_end + span == haystack + hlen`)
         "cmp x5, #16",
         "b.cs 15f",
         "cmp x5, #8",
@@ -75,7 +77,6 @@ pub unsafe extern "C" fn memmem(
         "14:",
         "dup v16.16b, w6",
         "dup v17.16b, w7",
-        "add x14, x0, x5",    // cand_end = haystack + rem
         "sub x13, x14, #8",   // last_8 = cand_end - 8
         "ldr d0, [x0]",
         "ldr d2, [x0, x4]",
@@ -98,7 +99,6 @@ pub unsafe extern "C" fn memmem(
         "15:",
         "dup v16.16b, w6",
         "dup v17.16b, w7",
-        "add x14, x0, x5",    // cand_end = haystack + rem (`cand_end + span == haystack + hlen`)
         "cmp x5, #32",
         "b.cc 251f",
         "sub x13, x14, #32",  // limit32 = cand_end - 32
@@ -252,7 +252,7 @@ pub unsafe extern "C" fn memmem(
         "eor v4.16b, v4.16b, v5.16b",
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
-        "cbnz x5, 37f",
+        "cbnz x5, 365f",
         "add x8, x8, #16",
         "cmp x8, x9",
         "b.cc 361b",
@@ -262,10 +262,13 @@ pub unsafe extern "C" fn memmem(
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 39f",
-        // False positive: decrement budget and continue draining.
+        // False positive: charge amortized debt (`x8 + 64` for long verify, `64` for short).
+        "365:",
+        "add x15, x15, x8",
         "37:",
-        "subs w15, w15, #1",
-        "b.eq 90f",
+        "add x15, x15, #64",
+        "cmp x0, x15",
+        "b.mi 90f",
         "cbnz x10, 32b",
         "cbz x11, 38f",
         "mov x10, x11",

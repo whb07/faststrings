@@ -11,8 +11,9 @@
 //!   proving both `[p..p+32)` and `[p+off..p+off+32)` stay strictly inside the same page).
 //! - At the final 32B chunk of a 4 KiB page (`0xfe0..0x1000`), loads only `[p]` (strictly page-safe),
 //!   never reading across a 4 KiB guard page past the terminating NUL.
-//! - Candidate verification stops strictly at the first NUL or mismatch, with a 64-mismatch
-//!   anti-quadratic budget that tail-calls [`crate::twoway::strstr_twoway`] (`O(n + m)`).
+//! - Candidate verification stops strictly at the first NUL or mismatch, with an amortized
+//!   anti-quadratic debt pointer (`orig_hay - 4096`) that tail-calls
+//!   [`crate::twoway::strstr_twoway`] (`O(n + m)`).
 
 use core::arch::naked_asm;
 
@@ -59,7 +60,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "vpbroadcastb ymm1, xmm1",
         "vmovd xmm2, ecx",
         "vpbroadcastb ymm2, xmm2",
-        "mov r11d, 64", // anti-quadratic false-positive budget
+        "lea r11, [rdi - 4096]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         "mov eax, edi",
         "and eax, 0xfff",
         "cmp eax, 0xfd0",
@@ -133,8 +134,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 43b",
         "44:",
-        "dec r11",
-        "je 90f",
+        "lea r11, [r11 + rcx + 64]",
+        "cmp rdi, r11",
+        "js 90f",
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 42b",
@@ -187,8 +189,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 271b",
         "28:",
-        "dec r11",
-        "je 90f",
+        "lea r11, [r11 + rcx + 64]",
+        "cmp rdi, r11",
+        "js 90f",
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 27b",

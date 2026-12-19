@@ -10,8 +10,10 @@
 //!     and `span <= 32` (~98% of fleet), with immediate fast exit when no candidates exist.
 //!   - 32B-aligned 32B/iter fused candidate (`cmeq` + `and` + `addp`) + NUL (`umin` + `uminv`)
 //!     NEON loop (`32 | 4096`) with branchless `(x - 1) & ~x` NUL masking.
-//!   - Inline verification (`2B..=32B` branchless, `> 32B` NEON `eor` + `umaxp`) and
-//!     64-mismatch fallback to [`crate::twoway::strstr_twoway`] for $O(n + m)$ worst-case.
+//!   - Inline verification (`2B..=32B` branchless, `> 32B` NEON `eor` + `umaxp`) and an
+//!     amortized anti-quadratic debt pointer (`orig_hay - 4096`) into
+//!     [`crate::twoway::strstr_twoway`] for $O(n + m)$ worst-case without false fallbacks on
+//!     multi-MiB benign haystacks.
 //! - `mte-safe` feature: restricts every scan load on `haystack` to strictly 16B-aligned
 //!   granules, prechecks `needle[1]` from register `w7`, and verifies remaining bytes
 //!   strictly in-bounds stopping immediately on NUL or mismatch.
@@ -52,7 +54,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "ldrb w7, [x2, x4]",   // last = needle[span]
         "dup v16.16b, w6",
         "dup v17.16b, w7",
-        "mov w15, #64",        // false-positive budget before Two-Way fallback
+        "sub x15, x0, #4096",  // amortized anti-quadratic debt pointer (4 KiB initial slack)
         // Fast Tier 1 requires `span <= 32` AND `(h & 0xfff) + span <= 0xfc0`
         // so `[h .. h + span + 64)` lies within ONE single 4 KiB page!
         "cmp x4, #32",
@@ -262,7 +264,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "eor v4.16b, v4.16b, v5.16b",
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
-        "cbnz x5, 57f",
+        "cbnz x5, 565f",
         "add x9, x9, #16",
         "cmp x9, x13",
         "b.cc 561b",
@@ -272,10 +274,13 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 59f",
-        // False positive: decrement budget and drain remaining candidates.
+        // False positive: charge amortized debt (`x9 + 64` for long verify, `64` for short).
+        "565:",
+        "add x15, x15, x9",
         "57:",
-        "subs w15, w15, #1",
-        "b.eq 90f",
+        "add x15, x15, #64",
+        "cmp x0, x15",
+        "b.mi 90f",
         "cbnz x10, 52b",
         "cbz x11, 58f",
         "mov x10, x11",
@@ -380,7 +385,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add x8, x8, #1",
         "b 84b",
         "86:",
-        // Byte-verify candidate at `x0` (at most 31 times before entering `40:`).
+        // Byte-verify candidate at `x0` (at most 31 times before entering `40:`), charging
+        // amortized debt `x15` on mismatch so huge periodic needles hand off to Two-Way on the
+        // first mismatch instead of repeating up to 31 full scalar scans.
         "mov x9, #1",
         "87:",
         "cmp x9, x4",
@@ -388,9 +395,15 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "ldrb w10, [x0, x9]",
         "ldrb w11, [x2, x9]",
         "cmp w10, w11",
-        "b.ne 85b",
+        "b.ne 875f",
         "add x9, x9, #1",
         "b 87b",
+        "875:",
+        "add x15, x15, x9",
+        "add x15, x15, #64",
+        "cmp x0, x15",
+        "b.mi 90f",
+        "b 85b",
         // False-positive budget exhausted: tail-call Two-Way from `x0`.
         ".p2align 4",
         "90:",
@@ -418,7 +431,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         // prechecking `needle[1]` from `w7` and byte-verifying strictly in-bounds.
         "mov x2, x1",
         "dup v16.16b, w6",
-        "mov w15, #64",
+        "sub x15, x0, #4096",
         "and x8, x0, #-16",
         "lsl x9, x0, #2",
         "ldr q0, [x8]",
@@ -470,12 +483,15 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "cbz w5, 28f",
         "ldrb w14, [x17, x4]",
         "cmp w14, w5",
-        "b.ne 25f",
+        "b.ne 24f",
         "add x4, x4, #1",
         "b 22b",
+        "24:",
+        "add x15, x15, x4",
         "25:",
-        "subs w15, w15, #1",
-        "b.eq 90f",
+        "add x15, x15, #64",
+        "cmp x17, x15",
+        "b.mi 90f",
         "cbnz x10, 21b",
         "29:",
         "cbz x11, 10b",

@@ -44,6 +44,7 @@ pub unsafe extern "C" fn memmem(
         "ldrb w6, [x2]",      // first = needle[0]
         "ldrb w7, [x2, x4]",  // last = needle[span]
         "sub x15, x0, #{slack}", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "sub x15, x15, x3",      // + nlen: a single near-match verify (`<= nlen`) never hands off
         "add x14, x0, x5",    // cand_end = haystack + rem (`cand_end + span == haystack + hlen`)
         "cmp x5, #16",
         "b.cs 15f",
@@ -262,13 +263,19 @@ pub unsafe extern "C" fn memmem(
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 39f",
-        // False positive: charge amortized debt (`x8 + 64` for long verify, `64` for short).
+        // False positive: charge `{charge}` (`DEBT_CHARGE`) per candidate and check, then add the
+        // mismatch depth of a long verify after the check, so one deep near-match never hands off.
         "365:",
+        "add x15, x15, #{charge}",
+        "cmp x0, x15",
+        "b.mi 90f",
         "add x15, x15, x8",
+        "b 371f",
         "37:",
         "add x15, x15, #{charge}",
         "cmp x0, x15",
         "b.mi 90f",
+        "371:",
         "cbnz x10, 32b",
         "cbz x11, 38f",
         "mov x10, x11",

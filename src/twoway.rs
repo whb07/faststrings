@@ -10,20 +10,27 @@
 use core::ptr;
 
 /// Initial slack (bytes) of the anti-quadratic debt pointer in every SIMD `strstr`/`memmem`
-/// kernel: the pointer starts this far behind the haystack start, advances by [`DEBT_CHARGE`]
-/// (plus the mismatch offset of long verifies) per false positive, and once it catches up with
-/// the scan position the kernel tail-calls Two-Way, bounding total work at `O(n + m)`.
+/// kernel: the pointer starts this far behind the haystack start and advances by
+/// [`DEBT_CHARGE`] per prefilter false positive; once it catches up with the scan position the
+/// kernel tail-calls Two-Way. A long verify's mismatch depth is added to the debt *after* that
+/// check, so a single deep near-match never forces the hand-off on its own. Total verify work
+/// stays below `scan + DEBT_SLACK + DEBT_CHARGE + m` at every point, i.e. `O(n + m)`.
 #[allow(
     dead_code,
     reason = "used by the SIMD kernels; unused on portable-only targets"
 )]
 pub(crate) const DEBT_SLACK: usize = 4096;
-/// Debt charged per prefilter false positive (see [`DEBT_SLACK`]).
+/// Debt charged per prefilter false positive (see [`DEBT_SLACK`]): the SIMD scan hands off to
+/// Two-Way once false positives come more often than one per `DEBT_CHARGE` bytes. At `64`, a
+/// benign small-alphabet haystack (DNA: a 2-byte prefilter hit every 16 bytes) handed off after
+/// ~1.4 KiB and ran 4-14x slower than glibc (16 MiB: 26-61 ms vs 3.5-12 ms on Zen 3, Emerald
+/// Rapids and Neoverse N3); at `8` those scans stay in SIMD (4.5-9 ms) while adversarial
+/// periodic inputs (a false positive per byte) still hand off within ~600 bytes.
 #[allow(
     dead_code,
     reason = "used by the SIMD kernels; unused on portable-only targets"
 )]
-pub(crate) const DEBT_CHARGE: usize = 64;
+pub(crate) const DEBT_CHARGE: usize = 8;
 
 /// Computes the maximal suffix `(pos, period)` of `needle[0..len]` under `<` (`reverse == false`)
 /// or `>` (`reverse == true`).

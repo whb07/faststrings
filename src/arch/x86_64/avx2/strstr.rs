@@ -78,6 +78,13 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "jne 25f",
         // No hit and no NUL in `[hay..hay+32)`: align `rdi` forward to 32B and enter main loop.
         "20:",
+        // Main-loop candidate verify state: `xmm10` is the lazy vector-verify switch (`0` = not yet
+        // decided at `415:`, `1` = off, `-1` = on: `needle[0..32)`, held in `ymm8`, is page-safe
+        // and NUL-free, so each candidate's first 32 bytes are compared in one op; that pays off
+        // for dense benign candidates with longer needles, e.g. DNA with `m >= 32`, while shorter
+        // needles mismatch within a byte or two in the scalar loop). `xmm11`: see `250:`.
+        "vpxor xmm10, xmm10, xmm10",
+        "vpxor xmm11, xmm11, xmm11",
         "add rdi, 32",
         "and rdi, -32",
         "add r8, rdi", // `r8 = p2 = p + off`
@@ -124,6 +131,52 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "42:",
         "tzcnt eax, r9d",
         "add rax, rdi",
+        "vmovd ecx, xmm10",
+        "cmp ecx, 1",
+        "jbe 415f",
+        "416:",
+        "mov r10d, eax",
+        "and r10d, 0xfff",
+        "cmp r10d, 0xfe0",
+        "ja 430f",
+        // `[cand..cand+32)` is page-safe and `needle[0..32)` has no NUL: compare it in one op.
+        "vpcmpeqb ymm7, ymm8, ymmword ptr [rax]",
+        "vpmovmskb r10d, ymm7",
+        "inc r10d",
+        "je 447f", // all 32 bytes equal (rare): verify the rest from byte 32
+        "add r11, {charge}", // mismatch in the vector window: O(1) verify, constant charge
+        "cmp rdi, r11",
+        "js 90f",
+        "lea eax, [r9 - 1]",
+        "and r9d, eax",
+        "jne 42b",
+        "jmp 45f",
+        "447:",
+        "mov ecx, 32",
+        "jmp 43f",
+        // Lazy vector-verify setup (once per call; uses only `ecx`/`r10`, `edx` is live).
+        "415:",
+        "je 430f", // `1`: vector verify off
+        "mov ecx, esi",
+        "and ecx, 0xfff",
+        "cmp ecx, 0xfe0",
+        "mov ecx, 1",
+        "ja 4159f",
+        "vmovdqu ymm8, ymmword ptr [rsi]",
+        "vpcmpeqb ymm9, ymm8, ymm0",
+        "vptest ymm9, ymm9",
+        "jne 4159f", // NUL in `needle[0..32)`: the scalar loop exits early enough
+        "mov ecx, -1",
+        "4159:",
+        "vmovd xmm10, ecx",
+        "cmp ecx, 1",
+        "je 430f",
+        "jmp 416b",
+        // The ~22-byte scalar verify loops (`43:`, `271:`) sit inside one 32B window so they never
+        // straddle a 64B fetch line (Zen 3: a straddling `271:` cost ~1 ns on a 16B haystack hit).
+        // Here the padding precedes `430:` (after a `jmp`), so no candidate executes it.
+        ".p2align 5",
+        "430:",
         "mov ecx, 1",
         "43:",
         "movzx r10d, byte ptr [rsi + rcx]",
@@ -134,9 +187,19 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 43b",
         "44:",
-        "lea r11, [r11 + rcx + {charge}]",
+        "add r11, {charge}",
         "cmp rdi, r11",
         "js 90f",
+        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm11`: the excess over the
+        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
+        // leaves no debt ahead of the scan.
+        "vmovq rax, xmm11",
+        "cmp rcx, rax",
+        "jbe 448f",
+        "vmovq xmm11, rcx",
+        "mov rcx, rax",
+        "448:",
+        "add r11, rcx",
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 42b",
@@ -176,10 +239,16 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "dec eax",
         "and r9d, eax",
         "je 29f",
+        // Tier 1 verifies candidates with the scalar loop (short haystacks see few candidates; the
+        // lazy vector verify is set up for the main loop at `20:`). `xmm11` is the deepest
+        // scalar-verify mismatch so far (see `44:`; reset here and at `20:`, which keeps the
+        // `O(n + m)` bound).
+        "vpxor xmm11, xmm11, xmm11",
         "27:",
         "tzcnt eax, r9d",
         "add rax, rdi",
         "mov ecx, 1",
+        ".p2align 5",
         "271:",
         "movzx r10d, byte ptr [rsi + rcx]",
         "test r10b, r10b",
@@ -189,9 +258,19 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 271b",
         "28:",
-        "lea r11, [r11 + rcx + {charge}]",
+        "add r11, {charge}",
         "cmp rdi, r11",
         "js 90f",
+        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm11`: the excess over the
+        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
+        // leaves no debt ahead of the scan.
+        "vmovq rax, xmm11",
+        "cmp rcx, rax",
+        "jbe 288f",
+        "vmovq xmm11, rcx",
+        "mov rcx, rax",
+        "288:",
+        "add r11, rcx",
         "lea eax, [r9 - 1]",
         "and r9d, eax",
         "jne 27b",

@@ -46,12 +46,12 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "orn v6.16b, v7.16b, v6.16b",
         "shrn v2.8b, v2.8h, #4",
         "shrn v6.8b, v6.8h, #4",
-        "orr v3.8b, v2.8b, v6.8b",
-        "fmov x2, d3",
-        "cbz x2, 10f",
-        "40:",
+        // Both syndromes to GPRs once; the "any diff/NUL" test is a GPR `orr` (see `strlen`).
         "fmov x3, d2",
         "fmov x4, d6",
+        "orr x2, x3, x4",
+        "cbz x2, 10f",
+        "42:",
         "cmp x3, #0",
         "csel x3, x4, x3, eq",
         "mov x5, #16",
@@ -169,7 +169,9 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "cmeq v6.16b, v17.16b, #0",
         "shrn v2.8b, v2.8h, #4",
         "shrn v6.8b, v6.8h, #4",
-        "b 40b",
+        "fmov x3, d2",
+        "fmov x4, d6",
+        "b 42b",
         // Tier 2 mismatch/NUL exit (`32..63B`).
         ".p2align 4",
         "11:",
@@ -177,7 +179,9 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "add x1, x1, #32",
         "shrn v2.8b, v2.8h, #4",
         "shrn v6.8b, v6.8h, #4",
-        "b 40b",
+        "fmov x3, d2",
+        "fmov x4, d6",
+        "b 42b",
         // Cold page-cross entry: `max(a & 0xfff, b & 0xfff) > 0xfc0`.
         // If `<= 0xff0` (75% of cold calls), still finish short strings in one 16B vector!
         ".p2align 4",

@@ -55,6 +55,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "dup v16.16b, w6",
         "dup v17.16b, w7",
         "sub x15, x0, #{slack}",  // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "sub x15, x15, x3",       // + nlen: a single near-match verify (`<= nlen`) never hands off
         // Fast Tier 1 requires `span <= 32` AND `(h & 0xfff) + span <= 0xfc0`
         // so `[h .. h + span + 64)` lies within ONE single 4 KiB page!
         "cmp x4, #32",
@@ -274,13 +275,19 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "umaxp v4.16b, v4.16b, v4.16b",
         "fmov x5, d4",
         "cbz x5, 59f",
-        // False positive: charge amortized debt (`x9 + 64` for long verify, `64` for short).
+        // False positive: charge `{charge}` (`DEBT_CHARGE`) per candidate and check, then add the
+        // mismatch depth of a long verify after the check, so one deep near-match never hands off.
         "565:",
+        "add x15, x15, #{charge}",
+        "cmp x0, x15",
+        "b.mi 90f",
         "add x15, x15, x9",
+        "b 571f",
         "57:",
         "add x15, x15, #{charge}",
         "cmp x0, x15",
         "b.mi 90f",
+        "571:",
         "cbnz x10, 52b",
         "cbz x11, 58f",
         "mov x10, x11",
@@ -399,10 +406,10 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add x9, x9, #1",
         "b 87b",
         "875:",
-        "add x15, x15, x9",
         "add x15, x15, #{charge}",
         "cmp x0, x15",
         "b.mi 90f",
+        "add x15, x15, x9",
         "b 85b",
         // Anti-quadratic debt caught up with the scan: tail-call Two-Way from `x0`.
         ".p2align 4",
@@ -435,6 +442,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "mov x2, x1",
         "dup v16.16b, w6",
         "sub x15, x0, #{slack}",
+        "mov x14, #0", // deepest byte-verify mismatch so far (see `24:`)
         "and x8, x0, #-16",
         "lsl x9, x0, #2",
         "ldr q0, [x8]",
@@ -490,11 +498,21 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add x4, x4, #1",
         "b 22b",
         "24:",
-        "add x15, x15, x4",
+        "add x15, x15, #{charge}",
+        "cmp x17, x15",
+        "b.mi 90f",
+        // `nlen` is unknown here: charge `min(depth, deepest so far)` and keep the deepest in
+        // `x14` (the excess over the running maximum sums to at most `nlen`: still `O(n + m)`).
+        "cmp x4, x14",
+        "csel x5, x4, x14, ls",
+        "csel x14, x14, x4, ls",
+        "add x15, x15, x5",
+        "b 251f",
         "25:",
         "add x15, x15, #{charge}",
         "cmp x17, x15",
         "b.mi 90f",
+        "251:",
         "cbnz x10, 21b",
         "29:",
         "cbz x11, 10b",

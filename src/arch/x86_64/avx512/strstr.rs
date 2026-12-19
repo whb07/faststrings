@@ -17,7 +17,8 @@
 //! - Candidate verification for `nlen <= 63` executes a single fault-suppressed `vpcmpnequb k3{k7}`
 //!   when the candidate's whole 64B window stays on its page (else a scalar loop, so masked-off
 //!   lanes never touch a neighbouring page), with an amortized anti-quadratic debt pointer
-//!   (`orig_hay - 4096`, charged `64` or `mismatch_off + 64` per false positive) into
+//!   (`orig_hay - DEBT_SLACK`, charged `DEBT_CHARGE` per false positive, plus the mismatch
+//!   depth after the check) into
 //!   [`crate::twoway::strstr_twoway`] for strict `O(n + m)` worst-case without false fallbacks on
 //!   multi-MiB benign haystacks.
 
@@ -37,7 +38,9 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "je 11f",
         // Inspect up to 64 bytes of `needle` (page-safe) to get `nlen` (`r10d`), preload `zmm24`
         // + `k7` for 1-instruction verification when `nlen <= 63`, and select `b1` at `off <= 63`.
-        "xor r10d, r10d", // `r10d = nlen` in `2..=63` if `zmm24`/`k7` fast-verify is active, else `0`
+        // `r10d = nlen` in `2..=63` (or `64` for a longer needle, whose first 64 bytes `zmm24`
+        // holds) if `zmm24`/`k7` vector verify is active, else `0`.
+        "xor r10d, r10d",
         "mov edx, esi",
         "and edx, 0xfff",
         "cmp edx, 0xfc0",
@@ -48,7 +51,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "kmovq rdx, k0",
         "mov r8d, 63",
         "test rdx, rdx",
-        "je 14f",
+        "je 16f",
         "tzcnt r10, rdx", // `nlen` in `2..=63`
         "mov r9, -1",
         "bzhi r9, r9, r10",
@@ -69,6 +72,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "vpbroadcastb zmm16, eax",
         "vpbroadcastb zmm17, ecx",
         "lea r11, [rdi - {slack}]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
+        "vpxorq xmm25, xmm25, xmm25", // deepest scalar-verify mismatch so far (see `439:`)
         "mov eax, edi",
         "and eax, 0xfff",
         "cmp eax, 0xf80",
@@ -138,6 +142,8 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add rax, rdi",
         "test r10d, r10d",
         "je 430f",
+        "cmp r10d, 64",
+        "je 427f", // needle longer than 63 bytes (`427:`); shorter ones match in one compare
         "test edx, edx",
         "je 425f",
         "422:",
@@ -148,6 +154,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add r11, {charge}",
         "cmp rdi, r11",
         "js 90f",
+        "441:",
         "blsr r9, r9",
         "jne 42b",
         "45:",
@@ -167,7 +174,8 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add ecx, 64",
         "cmp ecx, 4096",
         "jbe 422b",
-        // Cold scalar verify (long needle `>= 64B` or candidate straddling 4 KiB page boundary).
+        // Cold scalar verify (needle page-edge preload skipped, or candidate window straddling a
+        // 4 KiB page boundary).
         "430:",
         "kmovq k4, r9",
         "mov ecx, 1",
@@ -180,9 +188,35 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 43b",
         "439:",
-        "add r11, rcx",
         "kmovq r9, k4",
-        "jmp 44b",
+        "add r11, {charge}",
+        "cmp rdi, r11",
+        "js 90f",
+        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm25`: the excess over the
+        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
+        // leaves no debt ahead of the scan.
+        "vmovq rax, xmm25",
+        "cmp rcx, rax",
+        "jbe 438f",
+        "vmovq xmm25, rcx",
+        "mov rcx, rax",
+        "438:",
+        "add r11, rcx",
+        "jmp 441b",
+        // Needle longer than 63 bytes: compare its first 64 bytes (all lanes of `k7`) if the
+        // candidate window stays on its page, then verify the rest from byte 64.
+        "427:",
+        "mov ecx, eax",
+        "and ecx, 0xfff",
+        "add ecx, 64",
+        "cmp ecx, 4096",
+        "ja 430b",
+        "vpcmpnequb k3{{k7}}, zmm24, zmmword ptr [rax]",
+        "kortestq k3, k3",
+        "jne 44b",
+        "kmovq k4, r9",
+        "mov ecx, 64",
+        "jmp 43b",
         "49:",
         "ret",
         "39:",
@@ -213,6 +247,8 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add ecx, 64",
         "cmp ecx, 4096",
         "ja 270f",
+        "cmp r10d, 64",
+        "je 277f", // needle longer than 63 bytes (`277:`)
         "vpcmpnequb k3{{k7}}, zmm24, zmmword ptr [rax]",
         "kortestq k3, k3",
         "je 49b",
@@ -220,12 +256,20 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add r11, {charge}",
         "cmp rdi, r11",
         "js 90f",
+        "281:",
         "blsr r9, r9",
         "jne 27b",
         "29:",
         "test rdx, rdx",
         "jne 39b",
         "jmp 20b",
+        "277:",
+        "vpcmpnequb k3{{k7}}, zmm24, zmmword ptr [rax]",
+        "kortestq k3, k3",
+        "jne 28b",
+        "kmovq k4, r9",
+        "mov ecx, 64",
+        "jmp 271f",
         "270:",
         "kmovq k4, r9",
         "mov ecx, 1",
@@ -238,9 +282,27 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "inc rcx",
         "jmp 271b",
         "279:",
-        "add r11, rcx",
         "kmovq r9, k4",
-        "jmp 28b",
+        "add r11, {charge}",
+        "cmp rdi, r11",
+        "js 90f",
+        // Charge `min(depth, deepest so far)` and keep the deepest in `xmm25`: the excess over the
+        // running maximum sums to at most `nlen`, so work stays `O(n + m)`, and a near-match
+        // leaves no debt ahead of the scan.
+        "vmovq rax, xmm25",
+        "cmp rcx, rax",
+        "jbe 278f",
+        "vmovq xmm25, rcx",
+        "mov rcx, rax",
+        "278:",
+        "add r11, rcx",
+        "jmp 281b",
+        // Long needle (no NUL in `needle[0..64)`): verify each candidate's first 64 bytes with
+        // `zmm24` (all lanes), then the rest in the scalar loop.
+        "16:",
+        "mov r10d, 64",
+        "kxnorq k7, k7, k7",
+        "jmp 14b",
         // Cold page-edge needle (`(needle & 0xfff) > 0xfc0`): align down to 64B (strictly page-safe!).
         // - If a NUL appears before page end (`rdx != 0`): the whole needle is on this page. Skip
         //   the `zmm24` preload (a masked load there would touch the next page) and verify every

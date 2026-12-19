@@ -31,11 +31,12 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "cmeq v3.16b, v1.16b, #0",
         "shrn v2.8b, v2.8h, #4",
         "shrn v3.8b, v3.8h, #4",
-        "orr v4.8b, v2.8b, v3.8b",
-        "fmov x2, d4",
-        "cbz x2, 10f",
+        // Both syndromes go to GPRs once; the "any NUL in 32B" test is a GPR `orr` (N3 has two
+        // vector pipes, so a vector `orr` + extra `fmov` cost more than the scalar test).
         "fmov x3, d2",
         "fmov x4, d3",
+        "orr x2, x3, x4",
+        "cbz x2, 10f",
         "cmp x3, #0",
         "csel x3, x4, x3, eq",
         "mov x5, #16",

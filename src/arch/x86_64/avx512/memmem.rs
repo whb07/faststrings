@@ -70,9 +70,10 @@ pub unsafe extern "C" fn memmem(
         "add r8, rdi", // `r8 = p2 = hay + off`
         "vpbroadcastb zmm16, eax",
         "vpbroadcastb zmm17, r9d",
+        "lea r11, [rdi - {slack}]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         // Preload `needle` into `zmm24` + `k7` if `nlen <= 64` (strictly in-bounds, fault-suppressed!).
         "cmp rcx, 64",
-        "ja 16f",
+        "ja 162f",
         "mov r10, -1",
         "bzhi r10, r10, rcx",
         "kmovq k7, r10",
@@ -82,7 +83,6 @@ pub unsafe extern "C" fn memmem(
         "jne 17f",
         "vmovdqu8 zmm24{{k7}}{{z}}, zmmword ptr [rdx]",
         "16:",
-        "lea r11, [rdi - {slack}]", // amortized anti-quadratic debt pointer (4 KiB initial slack)
         "cmp rsi, 64",
         "ja 30f",
         // `1 <= span <= 64`: one-shot fault-suppressed masked ZMM 2-byte prefilter (cold `18:` if
@@ -201,9 +201,10 @@ pub unsafe extern "C" fn memmem(
         "ret",
         "47:",
         "add rcx, 64",
-        "lea r11, [r11 + r10 + {charge}]",
+        "add r11, {charge}",
         "cmp rdi, r11",
         "js 50f",
+        "add r11, r10", // mismatch depth, charged after the check
         "blsr r9, r9",
         "jne 45b",
         "cmp rsi, 64",
@@ -219,6 +220,11 @@ pub unsafe extern "C" fn memmem(
         "50:",
         "lea rsi, [rsi + rcx - 1]",
         "jmp {twoway_fn}",
+        // Needle longer than 64 bytes: extend the debt slack by `nlen`, so a single near-match
+        // verify (`<= nlen`) never hands off. (Shorter needles verify in one compare.)
+        "162:",
+        "sub r11, rcx",
+        "jmp 16b",
         // Cold: `nlen <= 64` needle whose 64B window crosses a 4 KiB boundary.
         // - If the needle itself continues onto the next page, that page is readable (and the
         //   unmasked lanes fault it in), so the plain masked preload cannot take an assist.

@@ -1624,6 +1624,201 @@ macro_rules! impl_strcspn_kernel {
     };
 }
 
+/// Shared `AArch64` NEON `strchr` / `strchrnul` kernel generator (default + `mte-safe`).
+///
+/// `$resolve_hit` runs immediately before each `ret` with `x0` pointing at the first byte equal
+/// to `(c as u8)` or NUL (`strchr` checks `[x0] == (w1 & 0xff)` and zeros `x0` on NUL mismatch;
+/// `strchrnul` leaves `""` to return `x0` directly).
+macro_rules! impl_strchr_kernel {
+    (
+        fn_name = $fn_name:ident,
+        resolve_hit = $resolve_hit:literal,
+    ) => {
+        #[cfg(not(feature = "mte-safe"))]
+        #[must_use]
+        #[unsafe(naked)]
+        #[allow(clippy::too_many_lines)]
+        pub unsafe extern "C" fn $fn_name(_s: *const u8, _c: i32) -> *const u8 {
+            core::arch::naked_asm!(
+                "hint #34", // bti c
+                "dup v0.16b, w1",
+                "and x2, x0, #0xfff",
+                "cmp x2, #0xfc0",
+                "b.hi 80f",
+                // Tier 1: one-shot 16B unaligned NEON scan covering ALL 0..15B (~95% of fleet hits,
+                // ~55% of fleet misses) in 5 vector ops (`dup` + `cmeq` + `cmhs` + `shrn` + `fmov`).
+                // `cmhs(cmeq(b, c), b)` is 0xFF iff `(b == c) || (b == 0)`.
+                "ldr q1, [x0]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "cbz x3, 10f",
+                "rbit x3, x3",
+                "clz x3, x3",
+                "add x0, x0, x3, lsr #2",
+                $resolve_hit,
+                "ret",
+                // Tier 2a..2c: bytes 16..63 (already verified page-safe by `0xfc0` check!) — three
+                // fall-through 16B steps into Tier 3 with zero taken branch on >= 64B strings.
+                ".p2align 4",
+                "10:",
+                "ldr q1, [x0, #16]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "cbnz x3, 13f",
+                "ldr q1, [x0, #32]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "cbnz x3, 14f",
+                "ldr q1, [x0, #48]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "cbnz x3, 15f",
+                // Tier 3: 64+ bytes — cache-line-aligned 64B/iter NEON `cmeq` + `cmhs` loop (`umaxp`
+                // preserves per-half non-zero in `d20` for instant exit half selection). 32B-aligned
+                // loop start avoids Neoverse N3 16-mod-32 fetch-window stalls.
+                "and x2, x0, #-64",
+                "add x2, x2, #64",
+                ".p2align 5",
+                "21:",
+                "ldr q1, [x2]",
+                "ldr q2, [x2, #16]",
+                "cmeq v5.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v5.16b, v1.16b",
+                "cmeq v6.16b, v2.16b, v0.16b",
+                "cmhs v2.16b, v6.16b, v2.16b",
+                "ldr q3, [x2, #32]",
+                "ldr q4, [x2, #48]",
+                "cmeq v16.16b, v3.16b, v0.16b",
+                "cmhs v3.16b, v16.16b, v3.16b",
+                "cmeq v17.16b, v4.16b, v0.16b",
+                "cmhs v4.16b, v17.16b, v4.16b",
+                "orr v18.16b, v1.16b, v2.16b",
+                "orr v19.16b, v3.16b, v4.16b",
+                "umaxp v20.16b, v18.16b, v19.16b",
+                "addp d21, v20.2d",
+                "fmov x3, d21",
+                "add x2, x2, #64",
+                "cbz x3, 21b",
+                // 64B exit: `d20` is non-zero iff hit/NUL is in first 32B (`v1, v2`).
+                "sub x2, x2, #64",
+                "fmov x4, d20",
+                "cbnz x4, 22f",
+                "mov v1.16b, v3.16b",
+                "mov v2.16b, v4.16b",
+                "add x2, x2, #32",
+                "22:",
+                "shrn v1.8b, v1.8h, #4",
+                "shrn v2.8b, v2.8h, #4",
+                "fmov x3, d1",
+                "fmov x4, d2",
+                "cmp x3, #0",
+                "csel x3, x4, x3, eq",
+                "add x5, x2, #16",
+                "csel x2, x5, x2, eq",
+                "23:",
+                "rbit x3, x3",
+                "clz x3, x3",
+                "add x0, x2, x3, lsr #2",
+                $resolve_hit,
+                "ret",
+                // Tier 2a/2b/2c hit/NUL (`16..63B`):
+                ".p2align 4",
+                "13:",
+                "add x2, x0, #16",
+                "b 23b",
+                "14:",
+                "add x2, x0, #32",
+                "b 23b",
+                "15:",
+                "add x2, x0, #48",
+                "b 23b",
+                // Cold page-cross path: `(s & 0xfff) > 0xfc0`.
+                ".p2align 4",
+                "80:",
+                "and x2, x0, #-16",
+                "lsl x4, x0, #2",
+                "ldr q1, [x2]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "lsr x3, x3, x4",
+                "cbz x3, 81f",
+                "rbit x3, x3",
+                "clz x3, x3",
+                "add x0, x0, x3, lsr #2",
+                $resolve_hit,
+                "ret",
+                "81:",
+                "add x2, x2, #16",
+                "tst x2, #63",
+                "b.eq 21b",
+                "ldr q1, [x2]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "cbz x3, 81b",
+                "rbit x3, x3",
+                "clz x3, x3",
+                "add x0, x2, x3, lsr #2",
+                $resolve_hit,
+                "ret",
+                kernel_section_align!(),
+            )
+        }
+
+        #[cfg(feature = "mte-safe")]
+        #[must_use]
+        #[unsafe(naked)]
+        pub unsafe extern "C" fn $fn_name(_s: *const u8, _c: i32) -> *const u8 {
+            core::arch::naked_asm!(
+                "hint #34", // bti c
+                "dup v0.16b, w1",
+                "and x2, x0, #-16",
+                "lsl x4, x0, #2",
+                "ldr q1, [x2]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "lsr x3, x3, x4",
+                "cbz x3, 1f",
+                "rbit x3, x3",
+                "clz x3, x3",
+                "add x0, x0, x3, lsr #2",
+                $resolve_hit,
+                "ret",
+                ".p2align 4",
+                "1:",
+                "add x2, x2, #16",
+                "ldr q1, [x2]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "addp d4, v1.2d",
+                "fmov x3, d4",
+                "cbz x3, 1b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "rbit x3, x3",
+                "clz x3, x3",
+                "add x0, x2, x3, lsr #2",
+                $resolve_hit,
+                "ret",
+                kernel_section_align!(),
+            )
+        }
+    };
+}
+
 mod memccpy;
 mod memchr;
 mod memcmp;

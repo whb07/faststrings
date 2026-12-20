@@ -2,8 +2,8 @@
 //!
 //! Dispatch strategy:
 //! - When compiled with AVX-512 (`-C target-cpu=x86-64-v4` or `native`) and
-//!   `not(faststrings_force_sse2)`: exports AVX-512 kernels directly (and AVX2 for functions
-//!   without a dedicated AVX-512 kernel) with zero runtime dispatch overhead.
+//!   `not(faststrings_force_sse2)`: exports all 23 AVX-512 kernels directly with zero
+//!   runtime dispatch overhead.
 //! - When compiled with AVX2 + SSE4.2 (`-C target-cpu=x86-64-v3`) without compile-time AVX-512
 //!   and `not(faststrings_force_sse2)`: exports the AVX2 naked-assembly kernels directly
 //!   with zero runtime dispatch overhead.
@@ -360,41 +360,21 @@ mod dispatch {
 
     // Zero-frame runtime dispatch stubs (all <= 64B, fitting in one cache line), bound to a tier
     // byte (`$state`) and its one-time `$detect` function.
-    // - `@tier2` (AVX2 / SSE2): `cmp state, 0; jg avx2; jl sse2` (matches both tier 1 & tier 2).
-    // - `@tier3` (AVX-512 / AVX2 / SSE2): `cmp state, 1; jg avx512; je avx2; jae sse2`:
-    //   a single byte compare separates all four states (`2` -> `jg`, `1` -> `je`, `-1`/`0xff` ->
-    //   `jae` since unsigned `255 >= 1`, `0` -> falls through with `CF=1` to one-time `detect`).
+    // `cmp state, 1; jg avx512; je avx2; jae sse2`: a single byte compare separates all four
+    // states (`2` -> `jg`, `1` -> `je`, `-1`/`0xff` -> `jae` since unsigned `255 >= 1`, `0` ->
+    // falls through with `CF=1` to one-time `detect`).
     macro_rules! dispatch_stub {
-        (@tier2 $state:path, $detect:path; $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
-            dispatch_stub!(@emit $state, $detect;
-                $(#[$meta])* $name($($arg: $ty),+) -> $ret;
-                cmp_imm = "0",
-                branches = "jg {avx2_fn}\njl {sse2_fn}",
-                extra_syms = []
-            );
-        };
-        (@tier3 $state:path, $detect:path; $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
-            dispatch_stub!(@emit $state, $detect;
-                $(#[$meta])* $name($($arg: $ty),+) -> $ret;
-                cmp_imm = "1",
-                branches = "jg {avx512_fn}\nje {avx2_fn}\njae {sse2_fn}",
-                extra_syms = [avx512_fn = sym avx512::$name,]
-            );
-        };
-        (@emit $state:path, $detect:path;
-            $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty;
-            cmp_imm = $imm:literal,
-            branches = $branches:literal,
-            extra_syms = [$($extra:tt)*]
-        ) => {
+        ($state:path, $detect:path; $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
             $(#[$meta])*
             #[unsafe(naked)]
             pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
                 naked_asm!(
                     "endbr64",
                     "0:",
-                    concat!("cmp byte ptr [rip + {state}], ", $imm),
-                    $branches,
+                    "cmp byte ptr [rip + {state}], 1",
+                    "jg {avx512_fn}",
+                    "je {avx2_fn}",
+                    "jae {sse2_fn}",
                     "push rdi",
                     "push rsi",
                     "push rdx",
@@ -409,7 +389,7 @@ mod dispatch {
                     "jmp 0b",
                     ".p2align 5",
                     state = sym $state,
-                    $($extra)*
+                    avx512_fn = sym avx512::$name,
                     avx2_fn = sym avx2::$name,
                     sse2_fn = sym sse2::$name,
                     detect = sym $detect,
@@ -421,29 +401,29 @@ mod dispatch {
     /// Expands one stub per exported routine, bound to the given tier byte and detect function.
     macro_rules! dispatch_stubs {
         ($state:path, $detect:path) => {
-            dispatch_stub!(@tier3 $state, $detect; memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-            dispatch_stub!(@tier2 $state, $detect; #[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strlen(_s: *const u8) -> usize);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
-            dispatch_stub!(@tier2 $state, $detect; #[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-            dispatch_stub!(@tier3 $state, $detect; strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
-            dispatch_stub!(@tier3 $state, $detect; #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
+            dispatch_stub!($state, $detect; memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            dispatch_stub!($state, $detect; memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
+            dispatch_stub!($state, $detect; memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            dispatch_stub!($state, $detect; memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
+            dispatch_stub!($state, $detect; #[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+            dispatch_stub!($state, $detect; #[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+            dispatch_stub!($state, $detect; #[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+            dispatch_stub!($state, $detect; #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
+            dispatch_stub!($state, $detect; #[must_use] strlen(_s: *const u8) -> usize);
+            dispatch_stub!($state, $detect; #[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
+            dispatch_stub!($state, $detect; #[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
+            dispatch_stub!($state, $detect; #[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
+            dispatch_stub!($state, $detect; #[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
+            dispatch_stub!($state, $detect; #[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
+            dispatch_stub!($state, $detect; #[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
+            dispatch_stub!($state, $detect; #[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+            dispatch_stub!($state, $detect; strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+            dispatch_stub!($state, $detect; stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+            dispatch_stub!($state, $detect; strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            dispatch_stub!($state, $detect; stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            dispatch_stub!($state, $detect; #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
+            dispatch_stub!($state, $detect; #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
+            dispatch_stub!($state, $detect; #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
         };
     }
 

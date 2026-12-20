@@ -35,7 +35,8 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "str q0, [x0]",
         "str q1, [x0, x4]",
         "ret",
-        ".p2align 4",
+        // 32B-aligned so the P50 `8..=15B` block never straddles a 64B fetch line (same as `memcpy`).
+        ".p2align 5",
         "10:",
         "tbz w2, #3, 11f",
         // 8..=15 bytes (P50 heart): 2x `ldr x` + 2x `str x`.
@@ -135,25 +136,23 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "sub x6, x0, x1",
         "cmp x6, x2",
         "b.lo 60f",
-        // Forward copy (`dst < src` or disjoint): pre-load 64B tail (`q24..q27`) and, if `dst`
-        // (Apple) / `src` (elsewhere) is not aligned, the 32B (`q20..q21`) / 16B (`q20`) head before
-        // any store so overlapping `dst < src` never clobbers unread bytes.
+        // Forward copy (`dst < src` or disjoint, `n > 256`): pre-load 64B tail (`q24..q27`) and,
+        // if `dst` (Apple) / `src` (elsewhere) is misaligned, the 32B / 16B head before any store.
         "ldur q24, [x4, #-64]",
         "ldur q25, [x4, #-48]",
         "ldur q26, [x4, #-32]",
         "ldur q27, [x4, #-16]",
-        // adv = (32 - (dst & 31)) & 31 in 0..=31 (Apple) or (16 - (src & 15)) & 15 in 0..=15.
         apple_else!("neg x10, x0", "neg x10, x1"),
         apple_else!("and x10, x10, #31", "and x10, x10, #15"),
-        "add x8, x0, x10", // d_cur = dst + adv (32B aligned on Apple)
-        "add x7, x1, x10", // s_cur = src + adv (16B aligned elsewhere)
-        "sub x9, x2, x10", // rem = n - adv >= 226 > 128
+        "add x8, x0, x10",
+        "add x7, x1, x10",
+        "sub x9, x2, x10", // rem = n - adv >= 226 (Apple) or >= 242 (other) > 128
         "cbz x10, 51f",
         "ldr q20, [x1]",
         apple_else!("ldr q21, [x1, #16]", ""),
         "51:",
         "sub x9, x9, #128",
-        ".p2align 4",
+        ".p2align 5",
         "52:",
         "ldr q0, [x7]",
         "ldr q1, [x7, #16]",
@@ -187,8 +186,7 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "59:",
         "ret",
         // Backward copy (`src <= dst < src + n`, `n > 256`): pre-load 64B head (`q24..q27`) and,
-        // if `dst + n` (Apple) / `src + n` (elsewhere) is not aligned, the 32B (`q20..q21`) / 16B
-        // (`q20`) tail before any store, then stream 128B/iter backward.
+        // if `dst + n` (Apple) / `src + n` (elsewhere) is misaligned, the 32B / 16B tail before any store.
         ".p2align 4",
         "60:",
         "cbz x6, 69f", // dst == src: no-op
@@ -196,17 +194,16 @@ pub unsafe extern "C" fn memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *
         "ldr q25, [x1, #16]",
         "ldr q26, [x1, #32]",
         "ldr q27, [x1, #48]",
-        // tail_adv = (dst + n) & 31 in 0..=31 (Apple) or (src + n) & 15 in 0..=15.
         apple_else!("and x10, x5, #31", "and x10, x4, #15"),
-        "sub x8, x5, x10", // d_cur = dst + n - tail_adv (32B aligned on Apple)
-        "sub x7, x4, x10", // s_cur = src + n - tail_adv (16B aligned elsewhere)
-        "sub x9, x2, x10", // rem = n - tail_adv >= 226 > 128
+        "sub x8, x5, x10",
+        "sub x7, x4, x10",
+        "sub x9, x2, x10", // rem = n - tail_adv >= 226 (Apple) or >= 242 (other) > 128
         "cbz x10, 61f",
         apple_else!("ldur q20, [x4, #-32]", "ldur q20, [x4, #-16]"),
         apple_else!("ldur q21, [x4, #-16]", ""),
         "61:",
         "sub x9, x9, #128",
-        ".p2align 4",
+        ".p2align 5",
         "62:",
         "ldur q0, [x7, #-64]",
         "ldur q1, [x7, #-48]",

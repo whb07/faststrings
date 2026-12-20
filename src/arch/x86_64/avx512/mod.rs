@@ -161,18 +161,20 @@ macro_rules! copy_33_512 {
             "vmovdqu64 zmmword ptr [rdi], zmm16\n",
             "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm17\n",
             "ret\n",
-            ".p2align 4\n",
+            ".p2align 6\n",
             "40:\n",
             "cmp rdx, 256\n",
             "ja 45f\n",
+            "lea r8, [rdi + rdx]\n",
+            "lea r9, [rsi + rdx]\n",
             "vmovdqu64 zmm16, zmmword ptr [rsi]\n",
             "vmovdqu64 zmm17, zmmword ptr [rsi + 64]\n",
-            "vmovdqu64 zmm18, zmmword ptr [rsi + rdx - 128]\n",
-            "vmovdqu64 zmm19, zmmword ptr [rsi + rdx - 64]\n",
+            "vmovdqu64 zmm18, zmmword ptr [r9 - 128]\n",
+            "vmovdqu64 zmm19, zmmword ptr [r9 - 64]\n",
             "vmovdqu64 zmmword ptr [rdi], zmm16\n",
             "vmovdqu64 zmmword ptr [rdi + 64], zmm17\n",
-            "vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm18\n",
-            "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm19\n",
+            "vmovdqu64 zmmword ptr [r8 - 128], zmm18\n",
+            "vmovdqu64 zmmword ptr [r8 - 64], zmm19\n",
             "ret\n",
             ".p2align 4\n",
             "45:\n",
@@ -1209,10 +1211,12 @@ mod memcmp;
 mod memcpy;
 mod memmem;
 mod memmove;
+mod memrchr;
 mod memset;
 mod stpcpy;
 mod stpncpy;
 mod strchr;
+mod strchrnul;
 mod strcmp;
 mod strcpy;
 mod strcspn;
@@ -1231,10 +1235,12 @@ pub use memcmp::memcmp;
 pub use memcpy::memcpy;
 pub use memmem::memmem;
 pub use memmove::memmove;
+pub use memrchr::memrchr;
 pub use memset::memset;
 pub use stpcpy::stpcpy;
 pub use stpncpy::stpncpy;
 pub use strchr::strchr;
+pub use strchrnul::strchrnul;
 pub use strcmp::strcmp;
 pub use strcpy::strcpy;
 pub use strcspn::strcspn;
@@ -1246,9 +1252,3 @@ pub use strpbrk::strpbrk;
 pub use strrchr::strrchr;
 pub use strspn::strspn;
 pub use strstr::strstr;
-
-// Pruned back to AVX2: on Sapphire Rapids (Golden Cove), AVX2's 4-5 cycle VEX `vpcmpeqb` +
-// `vpmovmskb` beats EVEX `vpcmpeqb k` + `kmovq` (6-8 cycle) on short/hit fleet traces, so
-// `memrchr` and `strchrnul` delegate directly to the AVX2 kernels with zero overhead.
-#[allow(unused_imports)]
-pub use super::avx2::{memrchr, strchrnul};

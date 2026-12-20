@@ -1,5 +1,24 @@
 # AVX-512 (`x86-64-v4`) Implementation & Benchmark Report
 
+## 0a. Follow-up: all 23 routines on AVX-512 (2026-12-19)
+
+This supersedes the "kept 21 / pruned 2" outcome described in sections 1, 3 and 5 below, which are kept as the record of the original submission:
+
+- `memrchr` and `strchrnul` now have dedicated AVX-512 kernels (`src/arch/x86_64/avx512/{memrchr,strchrnul}.rs`): a 32B EVEX `ymm16..31` tier 1 (no 64B line splits on short hits) scaling to 256B/iter `zmm` loops. All 23 dispatch stubs use the one three-way shape (`cmp byte ptr [rip + state], 1; jg avx512; je avx2; jae sse2`), the `@tier2` stub is gone, and a generic build has 92 naked `x86_64` functions (23 dispatch + 23 AVX-512 + 23 AVX2 + 23 SSE2), all starting with `endbr64`.
+- `strcmp`/`strncmp` tier 1 moved from a 64B `zmm` window to a 32B `ymm16` window with a single-mask `vptestmb` + `vpcmpeqb{k}` + `inc` exit, and `memcmp` `33..=64B` uses two unmasked in-bounds 32B compares instead of a masked 64B load.
+
+Measured on a Xeon 8581C (Emerald Rapids, GCP `n4`), glibc 2.39, pinned core, interleaved A/B of the same `vs_glibc` harness (9–15 rounds, medians; `x86-64-v4` build, generic dispatch within a few percent of it):
+
+| Routine | Fleet trace, new vs previous | Fixed sizes |
+|---|---|---|
+| `memrchr` (was AVX2) | hit −8%, miss −11% | `>= 192B` 15–43% faster |
+| `strchrnul` (was AVX2) | hit −5%, miss −16% | `>= 512B` 13–28% faster |
+| `strcmp` | equal −4%, mixed −7 to −11% | equal strings `32..48B` 30–40% slower, `64..512B` 8–17% slower |
+| `strncmp` | equal −8%, mixed −6 to −7% | `<= 24B` 5–10% faster, `32..48B` 30–38% slower, `64..256B` 5–10% slower |
+| `memcmp` | equal 0%, mixed −4% | `12..32B` up to 9% faster |
+
+The `strcmp`/`strncmp` trade is deliberate (fleet first): every equal string of 32B or more pays for the second step. Two alternatives were measured and rejected: inlining the `+32` exit as the fall-through (`32..48B` −7%, but `64..96B` +15–28%, fleet flat), and removing the page-check dependency of the `memcmp` `1..=32B` load mask (`xor eax, eax; dec eax` instead of `or eax, -1`: no difference in a dependent-chain harness, 7.2–7.6 ns either way).
+
 ## 0. Post-Review Revision
 
 A pre-merge review found no correctness bugs (full test matrix, ~545M guard-page differential fuzz cases vs glibc, three independent kernel reviews with hardware reproducers) but two performance cliffs that the back-to-back `vs_glibc` loops could not see, both caused by unconditional 64B *masked* memory accesses in the short paths:

@@ -3,12 +3,10 @@
 //! Uses `#[unsafe(naked)]` with `ymm16`, `zmm16..zmm20`, and `k0..k1` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns 0 without touching either pointer (C23 zero-length safe, including null).
-//! - `1..=32B` (~75% of fleet): fault-suppressed 256-bit EVEX `vmovdqu8 ymm16{k1}{z}` +
-//!   `vpcmpnequb k0{k1}` (halves cache-line splits vs 64B ZMM).
-//! - `33..=64B`: fault-suppressed masked 64B `vmovdqu8 zmm16{k1}{z}` + `vpcmpnequb k0{k1}`.
-//! - Both short tiers first check exactly whether either forward window crosses a 4 KiB boundary
-//!   (`((p ^ (p + w - 1)) | (q ^ (q + w - 1))) & 0x1000`, no false positives); if so they
-//!   tail-call the AVX2 kernel, which uses no masks (see the module docs on masked accesses).
+//! - `1..=32B` (~75% of fleet): exact 4 KiB page-cross check (`((a ^ (a + 31)) | (b ^ (b + 31))) &
+//!   0x1000`, tail-calling mask-free `avx2::memcmp` on cross) + fault-suppressed 256-bit EVEX
+//!   `vmovdqu8 ymm16{k1}{z}` + `vpcmpnequb k0{k1}` packed inside one 64B cache line.
+//! - `33..=64B`: two strictly in-bounds unmasked 32B YMM compares (`kortestd`, zero page check).
 //! - `65..=128B` (P85): early-exit `[0..64)` + tail `[n-64..n)`.
 //! - `129..=256B` (P90): early-exit `[0..64)` + `vporq`-fused `[+64]`, `[n-128]`, `[n-64]`.
 //! - `> 256B`: 256B/iter `vpxorq` + `vporq` + `vpternlogq(0xFE)` + `vptestmq` loop with exact
@@ -24,29 +22,27 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "endbr64",
         "cmp rdx, 32",
         "ja 20f",
-        "test rdx, rdx",
-        "je 9f",
-        // Exact page-cross check of both 32B forward windows (cold `60:` if either crosses).
+        // Exact page-cross check of both 32B forward windows (cold `60:` if either crosses;
+        // `n == 0` at a page-edge pointer also safely returns 0 via `avx2::memcmp`).
+        // `bzhi(-1, edx)` sets ZF=1 iff `edx == 0` and leaves `eax == 0`, reusing `9: ret` so
+        // the entire `0..=32B` equal path fits strictly inside one 64B cache line (`0x00..0x3e`).
         "lea eax, [rdi + 31]",
         "xor eax, edi",
         "lea ecx, [rsi + 31]",
         "xor ecx, esi",
         "or eax, ecx",
-        "test eax, 0x1000",
+        "test ah, 0x10",
         "jne 60f",
-        // 1..=32 bytes (~75% of fleet): 256-bit EVEX halves cache-line splits vs 64B ZMM,
-        // fault-suppressed `vmovdqu8` + folded `vpcmpnequb`.
-        "mov eax, -1",
+        "or eax, -1",
         "bzhi eax, eax, edx",
+        "je 9f",
         "kmovd k1, eax",
         "vmovdqu8 ymm16{{k1}}{{z}}, ymmword ptr [rsi]",
         "vpcmpnequb k0{{k1}}, ymm16, ymmword ptr [rdi]",
         "kmovd eax, k0",
         "test eax, eax",
         "jne 40f",
-        "ret",
         "9:",
-        "xor eax, eax",
         "ret",
         // Mismatch at `[rdi..rdi+64)` with non-zero mask in `rax` (32-bit zero-extended or 64-bit).
         ".p2align 4",
@@ -56,26 +52,34 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "movzx edx, byte ptr [rsi + rcx]",
         "sub eax, edx",
         "ret",
-        // > 32 bytes: `33..=64B` uses fault-suppressed masked ZMM; `> 64B` uses full 64B ZMM.
+        // Cold `0..=32B` where a forward window crosses a 4 KiB boundary (kept within short-branch
+        // range of `jne 60f` so entry stays <= 64B): tail-call mask-free `avx2::memcmp`.
+        "60:",
+        "jmp {avx2_memcmp}",
+        // > 32 bytes: `33..=64B` uses two strictly in-bounds 32B YMM compares (zero masks,
+        // zero page-cross check, zero 64B splits); `> 64B` uses full 64B ZMM.
         ".p2align 4",
         "20:",
         "cmp rdx, 64",
         "ja 21f",
-        "lea eax, [rdi + 63]",
-        "xor eax, edi",
-        "lea ecx, [rsi + 63]",
-        "xor ecx, esi",
-        "or eax, ecx",
-        "test eax, 0x1000",
-        "jne 60f",
-        "mov rcx, -1",
-        "bzhi rcx, rcx, rdx",
-        "kmovq k1, rcx",
-        "vmovdqu8 zmm16{{k1}}{{z}}, zmmword ptr [rsi]",
-        "vpcmpnequb k0{{k1}}, zmm16, zmmword ptr [rdi]",
-        "kmovq rax, k0",
-        "test rax, rax",
+        "vmovdqu64 ymm16, ymmword ptr [rdi]",
+        "vmovdqu64 ymm17, ymmword ptr [rdi + rdx - 32]",
+        "vpcmpneqb k0, ymm16, ymmword ptr [rsi]",
+        "vpcmpneqb k1, ymm17, ymmword ptr [rsi + rdx - 32]",
+        "kortestd k0, k1",
+        "jne 48f",
+        "xor eax, eax",
+        "ret",
+        "48:",
+        "kmovd eax, k0",
+        "test eax, eax",
         "jne 40b",
+        "kmovd eax, k1",
+        "tzcnt ecx, eax",
+        "add rcx, rdx",
+        "movzx eax, byte ptr [rdi + rcx - 32]",
+        "movzx edx, byte ptr [rsi + rcx - 32]",
+        "sub eax, edx",
         "ret",
         ".p2align 4",
         "21:",
@@ -291,10 +295,6 @@ pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 
         "lea rdi, [r8 - 128]",
         "lea rsi, [r9 - 128]",
         "jmp 40b",
-        // Cold `1..=64B` where a forward window crosses a 4 KiB boundary (arguments untouched):
-        // tail-call the AVX2 kernel, which never reads outside `[p, p + n)` and uses no masks.
-        "60:",
-        "jmp {avx2_memcmp}",
         kernel_section_align!(),
         avx2_memcmp = sym super::super::avx2::memcmp,
     )

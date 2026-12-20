@@ -59,8 +59,9 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "mov byte ptr [rdi], cl",
         "12:",
         "ret",
-        // > 32 bytes: ZMM broadcast; 33..=64 bytes use 2x overlapping EVEX `ymm16` stores.
-        ".p2align 4",
+        // > 32 bytes: 64B-align `20:` after `12: ret` so `33..=64B` (`20:`) and `65..=128B` (`30:`)
+        // share one 64B cache line (`0x80..0xbf`) and never straddle a 64B fetch boundary.
+        ".p2align 6",
         "20:",
         "vpbroadcastb zmm16, esi",
         "cmp rdx, 64",
@@ -76,8 +77,8 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "vmovdqu64 zmmword ptr [rdi], zmm16",
         "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm16",
         "ret",
-        // 129..=256 bytes (P90): 4x `vmovdqu64 zmm16`.
-        ".p2align 4",
+        // 129..=256 bytes (P90): 64B-align after `30:`'s `ret` so it stays inside one 64B line.
+        ".p2align 6",
         "40:",
         "cmp rdx, 256",
         "ja 45f",

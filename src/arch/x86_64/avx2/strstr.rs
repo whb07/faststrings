@@ -1,4 +1,5 @@
-//! `x86_64` AVX2 `strstr` tuned for zero upfront `strlen(haystack)` and `O(n + m)` worst-case.
+//! `x86_64` AVX2 `strstr` tuned for zero upfront `strlen(haystack)`, 1-op short-needle
+//! verification, and `O(n + m)` worst-case.
 //!
 //! Uses `#[unsafe(naked)]`:
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
@@ -6,17 +7,19 @@
 //!   directly to [`super::strchr`].
 //! - Multi-byte needle (`nlen >= 2`): selects `b0 = needle[0]` and a distinct second byte `b1`
 //!   at `off` in `1..=15` (if one exists within the first 16 bytes of `needle`).
+//! - When `needle[0..16)` is page-safe and contains the terminating NUL (`nlen` in `2..=15`),
+//!   preloads `needle[0..16)` into `xmm8` and its exact mask `(1 << nlen) - 1` into `xmm10`,
+//!   verifying every page-safe candidate in a single 16B `vpcmpeqb` + `vpmovmskb` (no scalar loop).
 //! - Runs a page-budgeted 32B/iter AVX2 loop checking `NUL || (b0 && b1)` with ONE `vpmovmskb`
 //!   per 32 bytes across 127 out of every 128 aligned chunks per 4 KiB page (`(p & 0xfff) <= 0xfc0`,
-//!   proving both `[p..p+32)` and `[p+off..p+off+32)` stay strictly inside the same page).
+//!   proving `[p..p+32)`, `[p+off..p+off+32)`, and `[cand..cand+16)` stay strictly on one page).
 //! - At the final 32B chunk of a 4 KiB page (`0xfe0..0x1000`), loads only `[p]` (strictly page-safe),
 //!   never reading across a 4 KiB guard page past the terminating NUL.
-//! - Candidate verification stops strictly at the first NUL or mismatch. In the main loop a
-//!   needle whose first 32 bytes are page-safe and NUL-free has each candidate's first 32 bytes
-//!   compared in one `vpcmpeqb` (decided lazily at the first candidate); otherwise, and in Tier 1,
-//!   a scalar loop verifies. An amortized anti-quadratic debt pointer (`orig_hay - DEBT_SLACK`,
-//!   see [`crate::twoway::DEBT_SLACK`]) tail-calls [`crate::twoway::strstr_twoway`]
-//!   (`O(n + m)`).
+//! - For longer needles (`nlen >= 16`), lazily checks whether `needle[0..32)` is page-safe and
+//!   NUL-free on the first main-loop candidate and compares 32 bytes in one `vpcmpeqb` when so;
+//!   otherwise a scalar loop verifies. An amortized anti-quadratic debt pointer
+//!   (`orig_hay - DEBT_SLACK`, see [`crate::twoway::DEBT_SLACK`]) tail-calls
+//!   [`crate::twoway::strstr_twoway`] (`O(n + m)`).
 
 use core::arch::naked_asm;
 
@@ -35,16 +38,29 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         // Select probe byte `b1` (`cl`) at `off = min(nlen - 1, 15)` (last byte of `needle[..16]`),
         // falling back to `off / 2` if `needle[off] == needle[0]`. Keeping `off <= 15` guarantees
         // `[p + off .. p + off + 32)` stays on the same 4 KiB page whenever `(p & 0xfff) <= 0xfc0`.
+        // `xmm10` encodes the candidate verify mode:
+        //   `2..=0x7fff`: short-needle 16B `xmm8` exact bitmask `(1 << nlen) - 1` (`nlen` in `2..=15`)
+        //   `0`: long needle (`nlen >= 16`), lazy 32B vector-verify check not yet run (`415:`)
+        //   `1`: vector verify off (scalar loop)
+        //   `-1`: 32B `ymm8` vector verify on (`needle[0..32)` page-safe and NUL-free)
         "vpxor xmm0, xmm0, xmm0",
+        "vpxor xmm10, xmm10, xmm10",
         "mov edx, esi",
         "and edx, 0xfff",
         "cmp edx, 0xff0",
         "ja 12f",
-        "vpcmpeqb xmm3, xmm0, xmmword ptr [rsi]",
+        "vmovdqu xmm8, xmmword ptr [rsi]",
+        "vpcmpeqb xmm3, xmm8, xmm0",
         "vpmovmskb edx, xmm3",
         "mov r8d, 15",
         "test edx, edx",
         "je 14f",
+        // `nlen = tzcnt(edx)` in `2..=15`; `(edx & -edx) - 1` == `(1 << nlen) - 1` in `0x3..=0x7fff`!
+        "mov ecx, edx",
+        "neg ecx",
+        "and ecx, edx",
+        "dec ecx",
+        "vmovd xmm10, ecx",
         "tzcnt r8d, edx",
         "dec r8d",
         "14:",
@@ -69,7 +85,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "cmp eax, 0xfd0",
         "ja 80f",
         // Tier 1: initial unaligned 32B check (`(hay & 0xfff) <= 0xfd0` + `off <= 15` proves
-        // both `[hay..hay+32)` and `[hay+off..hay+off+32)` lie strictly inside the same page!).
+        // `[hay..hay+32)`, `[hay+off..hay+off+32)`, and `[cand..cand+16)` stay on one page!).
         "vmovdqu ymm3, ymmword ptr [rdi]",
         "vpcmpeqb ymm4, ymm3, ymm0",
         "vpcmpeqb ymm5, ymm3, ymm1",
@@ -81,12 +97,6 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "jne 25f",
         // No hit and no NUL in `[hay..hay+32)`: align `rdi` forward to 32B and enter main loop.
         "20:",
-        // Main-loop candidate verify state: `xmm10` is the lazy vector-verify switch (`0` = not yet
-        // decided at `415:`, `1` = off, `-1` = on: `needle[0..32)`, held in `ymm8`, is page-safe
-        // and NUL-free, so each candidate's first 32 bytes are compared in one op; that pays off
-        // for dense benign candidates with longer needles, e.g. DNA with `m >= 32`, while shorter
-        // needles mismatch within a byte or two in the scalar loop). `xmm11`: see `250:`.
-        "vpxor xmm10, xmm10, xmm10",
         "vpxor xmm11, xmm11, xmm11",
         "add rdi, 32",
         "and rdi, -32",
@@ -96,7 +106,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "mov edx, 0xfe0",
         "sub edx, eax", // `page_rem` in `0..=0xfe0` (multiples of 32)
         "je 60f",
-        // Main 32B-aligned page-safe loop: `(p & 0xfff) <= 0xfc0`, `rdx >= 32`.
+        // Main 32B-aligned page-safe loop: `(p & 0xfff) <= 0xfc0`, `edx >= 32`.
         ".p2align 5",
         "30:",
         "vmovdqa ymm3, ymmword ptr [rdi]",
@@ -136,8 +146,27 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "add rax, rdi",
         "vmovd ecx, xmm10",
         "cmp ecx, 1",
-        "je 430f", // vector verify off: scalar loop
-        "jb 415f", // not yet decided (once per call)
+        "jle 414f", // `0` (undecided), `1` (scalar), or `-1` (32B vector verify)
+        // Short needle (`2..=15B`): `ecx = (1 << nlen) - 1`, `xmm8 = needle[0..16)`.
+        // When `edx != 0`, `(rdi & 0xfff) <= 0xfc0`, so `[rax..rax+16)` is strictly page-safe.
+        "test edx, edx",
+        "je 430f",
+        "vpcmpeqb xmm7, xmm8, xmmword ptr [rax]",
+        "vpmovmskb r10d, xmm7",
+        "not r10d",
+        "test r10d, ecx",
+        "je 49f",
+        "add r11, {charge}",
+        "cmp rdi, r11",
+        "js 90f",
+        "lea eax, [r9 - 1]",
+        "and r9d, eax",
+        "jne 42b",
+        "jmp 45f",
+        "414:",
+        "je 430f", // `1`: vector verify off -> scalar loop
+        "test ecx, ecx",
+        "je 415f", // `0`: not yet decided (once per call for `nlen >= 16`)
         "416:",
         "test edx, edx",
         "je 430f", // page-edge chunk (`60:`): a candidate window may cross the page
@@ -157,7 +186,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "447:",
         "mov ecx, 32",
         "jmp 43f",
-        // Lazy vector-verify decision (once per call; clobbers `ecx`, `ymm8`, `ymm9`, `xmm10`).
+        // Lazy 32B vector-verify decision (once per call for `nlen >= 16`).
         "415:",
         "mov ecx, 1",
         "vmovd xmm10, ecx", // off, unless `needle[0..32)` is page-safe and NUL-free
@@ -172,8 +201,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "vpcmpeqd xmm10, xmm10, xmm10", // on (`-1`)
         "jmp 416b",
         // The ~22-byte scalar verify loops (`43:`, `271:`) sit inside one 32B window so they never
-        // straddle a 64B fetch line (Zen 3: a straddling `271:` cost ~1 ns on a 16B haystack hit).
-        // Here the padding precedes `430:` (after a `jmp`), so no candidate executes it.
+        // straddle a 64B fetch line.
         ".p2align 5",
         "430:",
         "mov ecx, 1",
@@ -226,12 +254,31 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "dec eax",
         "and r9d, eax",
         "je 29f",
-        // Tier 1 verifies with the scalar loop (the vector verify is main-loop only, see `20:`);
-        // `xmm11` is `strstr_charge_depth!`'s deepest mismatch so far (also reset at `20:`).
         "vpxor xmm11, xmm11, xmm11",
         "27:",
         "tzcnt eax, r9d",
         "add rax, rdi",
+        // Fast 1-op 16B verify for short needles (`2..=15B`) when `[rax..rax+16)` is page-safe.
+        "vmovd ecx, xmm10",
+        "cmp ecx, 1",
+        "jle 270f",
+        "mov r10d, eax",
+        "and r10d, 0xfff",
+        "cmp r10d, 0xff0",
+        "ja 270f",
+        "vpcmpeqb xmm7, xmm8, xmmword ptr [rax]",
+        "vpmovmskb r10d, xmm7",
+        "not r10d",
+        "test r10d, ecx",
+        "je 49b",
+        "add r11, {charge}",
+        "cmp rdi, r11",
+        "js 90f",
+        "lea eax, [r9 - 1]",
+        "and r9d, eax",
+        "jne 27b",
+        "jmp 29f",
+        "270:",
         "mov ecx, 1",
         ".p2align 5",
         "271:",

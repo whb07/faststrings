@@ -8,9 +8,13 @@
 //! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - Default mode:
 //!   - `n == 0` returns null immediately without dereferencing `s`.
-//!   - Tier 1 (`0..31B`, ~75-80% of fleet): one-shot unaligned 32B NEON scan with branchless
-//!     `offset < n` clamp and zero taken branches on hit.
-//!   - Tier 2 (`32..63B` P85): unaligned 32B NEON fast path (already verified page-safe!).
+//!   - Tier 1 (`0..15B`, ~95% of fleet hits / ~60% of fleet misses): one-shot unaligned 16B NEON
+//!     scan in 4 vector ops with branchless `offset < n` clamp and zero taken branches on hit.
+//!   - Tier 2 (`16..63B` P80/P85, already verified page-safe by the `0xfc0` check): one 16B
+//!     step for `16..31B`, then a parallel 2x 16B check for `32..63B`. Per `apple_else!`, Apple
+//!     cores take the `16..31B` step for every Tier 1 miss and clamp the offset (an `n <= 16`
+//!     early-out is a 50/50 branch on fleet misses: 2.78 vs 2.52 ns on M5), while elsewhere
+//!     `n <= 16` returns first (Neoverse N3: `<= 16B` misses 1.47 vs 1.77 ns, fleet equal).
 //!   - Tier 3 (`>= 64B`): 64B-aligned 64B/iter NEON `cmeq` + `orr` + `addp` loop
 //!     (`64 | 4096`, strictly page-safe) with remaining-budget countdown and branchless clamp.
 //!   - Cold page-cross path (`(s & 0xfff) > 0xfc0`) aligns down to 16B and steps 16B-aligned
@@ -32,46 +36,44 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "and x3, x0, #0xfff",
         "cmp x3, #0xfc0",
         "b.hi 80f",
-        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~75-80% of fleet).
-        // Falls straight through on hit with ZERO taken branches!
+        // Tier 1: one-shot 16B unaligned NEON scan covering ALL 0..15B (~95% of fleet hits,
+        // ~60% of fleet misses) in 4 vector ops (dup + cmeq + shrn + fmov), 100% alignment-free.
         "ldr q1, [x0]",
-        "ldr q2, [x0, #16]",
         "cmeq v1.16b, v1.16b, v0.16b",
-        "cmeq v2.16b, v2.16b, v0.16b",
         "shrn v1.8b, v1.8h, #4",
-        "shrn v2.8b, v2.8h, #4",
-        "orr v3.8b, v1.8b, v2.8b",
-        "fmov x4, d3",
-        "cbz x4, 10f",
         "fmov x3, d1",
-        "fmov x5, d2",
-        "cmp x3, #0",
-        "csel x3, x5, x3, eq",
-        "mov x6, #16",
-        "csel x6, x6, xzr, eq",
+        "cbz x3, 10f",
         "rbit x3, x3",
         "clz x3, x3",
-        "add x6, x6, x3, lsr #2",
-        "cmp x6, x2",
-        "add x0, x0, x6",
-        "csel x0, x0, xzr, lo",
+        "cmp x2, x3, lsr #2",
+        "add x0, x0, x3, lsr #2",
+        "csel x0, x0, xzr, hi",
         "ret",
+        ".p2align 4",
         "18:",
         "mov x0, #0",
         "ret",
-        // Tier 2: bytes 32..63 (already verified page-safe by `0xfc0` check!).
-        // Misses fall straight through into Tier 3 with ZERO extra taken branch!
+        // Tier 2: bytes 16..63 (already verified page-safe by `0xfc0` check!). `[16..32)` is
+        // one 16B step whose hit is clamped to `offset < n` at `13:`; Apple cores take it even
+        // for `n <= 16` (no size branch), elsewhere `n <= 16` returns null first.
         ".p2align 4",
         "10:",
+        apple_else!("", "cmp x2, #16"),
+        apple_else!("", "b.ls 18b"),
+        "ldr q1, [x0, #16]",
+        "cmeq v1.16b, v1.16b, v0.16b",
+        "shrn v1.8b, v1.8h, #4",
+        "fmov x3, d1",
+        "cbnz x3, 13f",
         "cmp x2, #32",
         "b.ls 18b",
-        "ldr q1, [x0, #32]",
-        "ldr q2, [x0, #48]",
-        "cmeq v1.16b, v1.16b, v0.16b",
+        "ldr q2, [x0, #32]",
+        "ldr q3, [x0, #48]",
         "cmeq v2.16b, v2.16b, v0.16b",
-        "orr v3.16b, v1.16b, v2.16b",
-        "addp d3, v3.2d",
-        "fmov x4, d3",
+        "cmeq v3.16b, v3.16b, v0.16b",
+        "orr v4.16b, v2.16b, v3.16b",
+        "addp d4, v4.2d",
+        "fmov x4, d4",
         "cbnz x4, 11f",
         // Tier 3: >= 64 bytes — falls straight through into 64B-aligned 64B/iter loop
         // (`64 | 4096`, strictly page-safe) with wrap-free remaining-budget countdown.
@@ -81,7 +83,7 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "add x7, x7, #64", // 64B-aligned, strictly inside `[x0 + 1 .. x0 + 64]`
         "sub x8, x7, x0", // delta in `1..=64`
         "sub x9, x2, x8", // remaining budget `>= 1` (wrap-free for all `x2`, including `usize::MAX`)
-        ".p2align 4",
+        ".p2align 5",
         "21:",
         "ldr q1, [x7]",
         "ldr q2, [x7, #16]",
@@ -102,11 +104,29 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "b.hi 21b",
         "mov x0, #0",
         "ret",
-        // Tier 2 hit (`32..63B`): resolve via `23:` with base offset `32`!
+        // Tier 2 hits: `13:` resolves `[16..32)` from `x3` (clamped to `offset < n`), `11:`
+        // picks `v2`=[32..48) or `v3`=[48..64) and shares the clamp at `24:`.
         ".p2align 4",
+        "13:",
+        "rbit x3, x3",
+        "clz x3, x3",
+        "mov x6, #16",
+        "add x6, x6, x3, lsr #2",
+        "cmp x6, x2",
+        "add x0, x0, x6",
+        "csel x0, x0, xzr, lo",
+        "ret",
         "11:",
+        "shrn v2.8b, v2.8h, #4",
+        "shrn v3.8b, v3.8h, #4",
+        "fmov x3, d2",
+        "fmov x5, d3",
+        "cmp x3, #0",
+        "csel x3, x5, x3, eq",
         "mov x6, #32",
-        "b 23f",
+        "mov x7, #48",
+        "csel x6, x7, x6, eq",
+        "b 24f",
         // Tight 64B exit: pick half (0..31 vs 32..63), resolve in ONE pair, clamp offset `< n`.
         "22:",
         "sub x6, x7, x0",

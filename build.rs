@@ -7,6 +7,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     println!("cargo::rustc-check-cfg=cfg(faststrings_sanitizer)");
     println!("cargo::rustc-check-cfg=cfg(faststrings_force_sse2)");
+    println!("cargo::rustc-check-cfg=cfg(faststrings_force_neon)");
 
     let flag_sanitizer = std::env::var("CARGO_ENCODED_RUSTFLAGS").is_ok_and(|flags| {
         flags.split('\x1f').any(|arg| {

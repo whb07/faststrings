@@ -376,6 +376,114 @@ macro_rules! apple_else {
     };
 }
 
+/// Branch-free `0..=32B` copy with two SVE predicated loads and stores, for `memcpy` / `memmove`
+/// on SVE cores (`x0` = dst, `x1` = src, `x2` = n; returns).
+///
+/// Every length in `0..=32` runs the same instructions at any vector length, so unpredictable short
+/// sizes cannot mispredict (Neoverse N3: 1.8 ns for a random `0..=32B`, NEON 4.1 ns). Inactive bytes
+/// are never accessed: in-bounds, MTE-safe, and valid for null pointers with `n == 0`. The catch is
+/// that predicated stores do not store-forward: reading a fresh short copy back takes ~11-13 ns
+/// instead of ~4 ns.
+///
+/// Ends with never-executed padding that puts the next block at 32 mod 64, where the NEON path also
+/// leaves it, so everything after it has one layout in both kernels.
+#[cfg(not(target_vendor = "apple"))]
+#[allow(unused_macros)] // unused in builds that compile only the other kernel
+macro_rules! sve_copy_0_32 {
+    () => {
+        concat!(
+            ".arch_extension sve\n",
+            "cntb x6\n",
+            "whilelo p0.b, xzr, x2\n",
+            "whilelo p1.b, x6, x2\n",
+            "ld1b {{z0.b}}, p0/z, [x1]\n",
+            "ld1b {{z1.b}}, p1/z, [x1, #1, mul vl]\n",
+            "st1b {{z0.b}}, p0, [x0]\n",
+            "st1b {{z1.b}}, p1, [x0, #1, mul vl]\n",
+            "ret\n",
+            ".arch_extension nosve\n",
+            ".p2align 6\n",
+            ".rept 8\n",
+            "nop\n",
+            ".endr\n",
+        )
+    };
+}
+
+/// Defines a public routine that uses its SVE kernel where the CPU has SVE and its NEON kernel
+/// elsewhere, without a per-call check:
+/// - `target_feature = "sve"` at compile time: the SVE kernel is the routine.
+/// - Linux with glibc: the routine is an ELF IFUNC. Its body is not a copy routine but the resolver
+///   that the dynamic loader (or static glibc startup) runs once while applying relocations, with
+///   `AT_HWCAP` in `x0`; it returns the kernel's address, and every call goes straight there.
+/// - Anything else (musl has no IFUNC support), or `--cfg faststrings_force_neon`: the NEON kernel.
+///
+/// rustc emits `.type <symbol>, @function` for a naked function; the assembler merges the
+/// resolver's `.type` directive into `STT_GNU_IFUNC`. The resolver may only use PC-relative
+/// addresses, because other relocations may not have been applied yet.
+#[cfg(not(target_vendor = "apple"))]
+macro_rules! select_sve_or_neon {
+    (
+        $(#[$attr:meta])*
+        fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;
+        neon: $neon_macro:ident => $neon:ident,
+        sve: $sve_macro:ident => $sve:ident,
+    ) => {
+        #[cfg(all(target_feature = "sve", not(faststrings_force_neon)))]
+        $sve_macro!($(#[$attr])* pub fn $name, [sve_copy_0_32!()]);
+
+        #[cfg(any(
+            faststrings_force_neon,
+            all(
+                not(target_feature = "sve"),
+                not(all(target_os = "linux", target_env = "gnu"))
+            )
+        ))]
+        $neon_macro!(pub fn $name);
+
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            not(target_feature = "sve"),
+            not(faststrings_force_neon)
+        ))]
+        $neon_macro!(fn $neon);
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            not(target_feature = "sve"),
+            not(faststrings_force_neon)
+        ))]
+        $sve_macro!(fn $sve, [sve_copy_0_32!()]);
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            not(target_feature = "sve"),
+            not(faststrings_force_neon)
+        ))]
+        $(#[$attr])*
+        #[unsafe(naked)]
+        pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+            naked_asm!(
+                "hint #34", // bti c
+                ".type {this}, %gnu_indirect_function",
+                "tbz x0, #22, 1f", // HWCAP_SVE
+                "adrp x0, {sve}",
+                "add x0, x0, #:lo12:{sve}",
+                "ret",
+                "1:",
+                "adrp x0, {neon}",
+                "add x0, x0, #:lo12:{neon}",
+                "ret",
+                ".p2align 5",
+                this = sym $name,
+                sve = sym $sve,
+                neon = sym $neon,
+            )
+        }
+    };
+}
+
 /// Runtime-checked 64B `dc zva` 256B/iter zero-fill (`[$dst, $end)`), shared by `memset` and
 /// both `impl_strncpy_body!` variants (default and `mte-safe`).
 ///

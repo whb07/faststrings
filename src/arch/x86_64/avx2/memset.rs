@@ -9,7 +9,7 @@
 //! - `65..=128B` (P85): 4x `vmovdqu ymm`.
 //! - `129..=192B`: 6x `vmovdqu ymm`.
 //! - `193..=256B` (P90): 8x `vmovdqu ymm`.
-//! - `> 256B`: 64B-aligned 128B/iter `vmovdqa ymm` loop with 64B rem + 64B tail; for
+//! - `> 256B`: 64B-aligned 128B/iter `vmovdqa ymm` loop with a branchless 128B tail; for
 //!   `n >= NT_MEMSET_THRESHOLD` (derived once from CPUID LLC size), switches to a 64B-aligned
 //!   128B/iter `vmovntdq` + `sfence` streaming loop.
 
@@ -131,11 +131,10 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "add rdi, 128",
         "sub rcx, 128",
         "ja 51b",
-        "add rcx, 64",
-        "jle 53f",
-        "vmovdqa ymmword ptr [rdi], ymm0",
-        "vmovdqa ymmword ptr [rdi + 32], ymm0",
-        "53:",
+        // 1..=128 bytes left: always store the last 128 bytes (in bounds, `n > 256`). Skipping
+        // half of them when `<= 64` bytes are left is a 50/50 branch on mixed sizes.
+        "vmovdqu ymmword ptr [r8 - 128], ymm0",
+        "vmovdqu ymmword ptr [r8 - 96], ymm0",
         "vmovdqu ymmword ptr [r8 - 64], ymm0",
         "vmovdqu ymmword ptr [r8 - 32], ymm0",
         "vzeroupper",

@@ -19,18 +19,18 @@ Safe Rust slice / `CStr` wrappers are provided alongside the raw `extern "C"` en
 
 Kernels are tuned primarily for **mixed-size production fleet traces** (P50 = 8–16B, P80 = 24–32B, P85 = 64–128B, P90 = 128–256B, 10% tail up to 4 KiB) where branch predictors cannot memorize a single size class, while keeping high throughput on large buffers.
 
-Measured with `benches/vs_glibc.rs` (`--fleet`, interleaved calls through `black_box`ed `extern "C"` function pointers). The Sapphire Rapids rows use the current 50-workload fleet set, which adds "+ read dst" traces for the copying functions; the other rows predate those workloads (43 workloads).
+Measured with `benches/vs_glibc.rs` (`--fleet`, interleaved calls through `black_box`ed `extern "C"` function pointers). The Sapphire Rapids and Ryzen rows use the current 50-workload fleet set, which adds "+ read dst" traces for the copying functions; the other rows predate those workloads (43 workloads).
 
 | Platform | Baseline | Fleet Win / Tie / Loss | Fleet Geomean | Notable Fleet Wins |
 | --- | --- | --- | --- | --- |
 | Linux `x86_64` (Xeon 8481C Sapphire Rapids, `-C target-cpu=x86-64-v4`) | glibc 2.39 | **34–38W / 5–9T / 7L** | **1.40–1.41x** | `memmem` miss 10.3x, `strspn` 2B 3.0x, `strcspn`/`strpbrk` 4B 2.8x, `strstr` miss 2.4x, `memccpy` 1.8–2.2x, `memset` + read 1.9x |
 | Linux `x86_64` (Xeon 8481C Sapphire Rapids, generic runtime dispatch) | glibc 2.39 | **30–31W / 8–9T / 10–12L** | **1.32–1.33x** | `memmem` miss 9.9x, `strspn` 2B 2.9x, `strcspn`/`strpbrk` 4B 2.7x, `strstr` miss 2.1x, `memccpy` 1.9–2.1x |
-| Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **43W / 0T / 0L** | **1.52x** | `strstr` miss 9.3x, `memmem` miss 5.7x, `strcspn` 4B 2.6x, `memccpy` 1.7–2.0x, `memcpy`/`memset` 1.4–1.5x |
-| Linux `x86_64` (Ryzen 9 5950X, generic runtime dispatch) | glibc 2.39 | **35W / 5T / 3L** | **1.38x** | `strstr` miss 8.7x, `memmem` miss 5.9x, `strcspn` 4B 2.3x, `memccpy` 1.5–2.0x, `memcpy`/`memset` 1.4–1.5x |
+| Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **37W / 6T / 7L** | **1.32x** | `strstr` miss 4.7x, `strcspn` 2B 3.8x, `memmem` miss 3.3x, `strpbrk` 2B 3.3x, `strstr` hit 2.3x, `memcpy`/`memset` 1.4–1.5x |
+| Linux `x86_64` (Ryzen 9 5950X, generic runtime dispatch) | glibc 2.39 | **35W / 6T / 9L** | **1.30x** | `strstr` miss 4.7x, `strcspn` 2B 3.5x, `memmem` miss 3.3x, `strpbrk` 2B 3.1x, `strstr` hit 2.3x, `memcpy`/`memset` 1.35–1.45x |
 | Linux `aarch64` | glibc 2.41 | **41W / 2T / 0L** | **1.87x** | `strspn` 2B 7.2x, `strstr` miss 6.7x, `memmem` miss 6.1x, `strpbrk` 3.8–4.6x, `strcmp`/`strncmp` 2.3–2.6x |
 | macOS `arm64` (Apple M5) | libSystem | **39W / 0T / 0L** | **3.47x** | `strpbrk` 12B 65x, `memmem` miss 19x, `strrchr` 12–13x, `strstr` miss 11x, `strcpy`/`stpcpy` 2.7–2.8x |
 
-Run the benchmark suite yourself (~0.8s for `--fleet`, ~2s for the full sweep):
+Run the benchmark suite yourself (~2s for `--fleet`, ~6s for the full sweep):
 
 ```sh
 cargo bench --bench vs_glibc -- --fleet

@@ -82,13 +82,14 @@
 - Benchmarks must cover both realistic mixed-size fleet traces (which defeat branch predictors) and fixed-size sweeps (`0..=4096B`, aligned and unaligned, hit and miss, equal and mismatch).
 - Explicitly benchmark cliff zones (threshold edges, 16B/32B/64B/128B alignment boundaries, 4 KiB page boundaries, short/medium/large transitions).
 - Compare against system glibc with identical workload shape; both sides are called through `black_box`ed `extern "C"` function pointers with interleaved measurements.
-- The benchmark is `benches/vs_glibc.rs` (no Criterion; ~0.5s full suite, ~0.1s `--fleet`). Keep it fast; do not add slow benchmark suites.
+- The benchmark is `benches/vs_glibc.rs` (no Criterion; ~6s full suite, ~2s `--fleet`). Keep it fast; do not add slow benchmark suites.
   - `taskset -c <core> cargo bench --bench vs_glibc [-- <filter>]` measures the generic build (run-time dispatch on `x86_64`, direct NEON on `aarch64`).
   - Add `RUSTFLAGS="-C target-cpu=x86-64-v3"` on `x86_64` to measure compile-time AVX2, or `-C target-cpu=x86-64-v4` (on AVX-512 hardware) for compile-time AVX-512.
   - Copying functions also run a "+ read dst" fleet trace (the next call's address depends on a load from the previous `dst`), and the full run ends with page-edge cases (buffers flush against `PROT_NONE`, null with `n == 0`). Back-to-back call loops hide store-forwarding stalls and microcode assists; keep these cases when tuning.
   - Comparing two different bench binaries: code layout alone moves glibc's own timings by up to ~30% on sub-3 ns workloads, so compare raw `faststrings` ns between builds, not the `faststrings/libc` ratios.
   - `-- --fleet` runs only the empirical fleet-distribution workloads (P50=8–16B, P80=24–32B, P85=64–128B, P90=128–256B, 10% tail to 4 KiB). Fixed-size cases predict every size-class branch perfectly; fleet traces do not. Tune against both and prioritize fleet wins when they trade off.
-  - The full `memcpy` / `memset` runs also time a "MIXED 257..=1024B" trace (random sizes, 8x the fleet trace length). Size-dependent loop-exit and tail branches cost nothing in fixed-size cases and are diluted to ~10% of calls in fleet traces; judge bulk-loop tail changes on this trace as well.
+  - Iterate traces with `replay()`, never in a fixed order: Zen 3 memorizes any repeating sequence up to 8192 calls (~0.002 mispredicts per call instead of ~0.7), which hides the cost of size-class branches.
+  - The full `memcpy` / `memset` runs also time a "MIXED 257..=1024B" trace (random sizes). Size-dependent loop-exit and tail branches cost nothing in fixed-size cases and are diluted to ~10% of calls in fleet traces; judge bulk-loop tail changes on this trace as well.
   - Check that the machine is idle (`uptime`) and pin to a dedicated core (`taskset -c <core>`) before trusting measurements.
 
 ## Build, Test, and Development Commands

@@ -25,8 +25,8 @@ Measured with `benches/vs_glibc.rs` (`--fleet`, interleaved calls through `black
 | --- | --- | --- | --- | --- |
 | Linux `x86_64` (Xeon 8481C Sapphire Rapids, `-C target-cpu=x86-64-v4`) | glibc 2.39 | **34–38W / 5–9T / 7L** | **1.40–1.41x** | `memmem` miss 10.3x, `strspn` 2B 3.0x, `strcspn`/`strpbrk` 4B 2.8x, `strstr` miss 2.4x, `memccpy` 1.8–2.2x, `memset` + read 1.9x |
 | Linux `x86_64` (Xeon 8481C Sapphire Rapids, generic runtime dispatch) | glibc 2.39 | **30–31W / 8–9T / 10–12L** | **1.32–1.33x** | `memmem` miss 9.9x, `strspn` 2B 2.9x, `strcspn`/`strpbrk` 4B 2.7x, `strstr` miss 2.1x, `memccpy` 1.9–2.1x |
-| Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **37W / 6T / 7L** | **1.32x** | `strstr` miss 4.7x, `strcspn` 2B 3.8x, `memmem` miss 3.3x, `strpbrk` 2B 3.3x, `strstr` hit 2.3x, `memcpy`/`memset` 1.4–1.5x |
-| Linux `x86_64` (Ryzen 9 5950X, generic runtime dispatch) | glibc 2.39 | **35W / 6T / 9L** | **1.30x** | `strstr` miss 4.7x, `strcspn` 2B 3.5x, `memmem` miss 3.3x, `strpbrk` 2B 3.1x, `strstr` hit 2.3x, `memcpy`/`memset` 1.35–1.45x |
+| Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **38W / 7T / 5L** | **1.35x** | `strstr` miss 4.7x, `strcspn` 2B 3.8x, `memmem` miss 3.3x, `strpbrk` 2B 3.3x, `strstr` hit 2.3x, `memcpy`/`memset` 1.4–1.5x |
+| Linux `x86_64` (Ryzen 9 5950X, generic runtime dispatch) | glibc 2.39 | **37W / 5T / 8L** | **1.32x** | `strstr` miss 4.7x, `strcspn` 2B 3.5x, `memmem` miss 3.3x, `strpbrk` 2B 3.1x, `strstr` hit 2.3x, `memcpy`/`memset` 1.35–1.45x |
 | Linux `aarch64` | glibc 2.41 | **41W / 2T / 0L** | **1.87x** | `strspn` 2B 7.2x, `strstr` miss 6.7x, `memmem` miss 6.1x, `strpbrk` 3.8–4.6x, `strcmp`/`strncmp` 2.3–2.6x |
 | macOS `arm64` (Apple M5) | libSystem | **39W / 0T / 0L** | **3.47x** | `strpbrk` 12B 65x, `memmem` miss 19x, `strrchr` 12–13x, `strstr` miss 11x, `strcpy`/`stpcpy` 2.7–2.8x |
 

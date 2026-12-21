@@ -8,7 +8,7 @@
 //! - `33..=64B`: 2x `vmovdqu ymm`.
 //! - `65..=128B` (P85): 4x `vmovdqu ymm`.
 //! - `129..=256B` (P90): 8x `vmovdqu ymm` (zero loop).
-//! - `> 256B`: 32B-aligned-destination 128B/iter `vmovdqu`/`vmovdqa` loop with 64B rem + tail;
+//! - `> 256B`: 32B-aligned-destination 128B/iter `vmovdqu`/`vmovdqa` loop with a branchless 128B tail;
 //!   for `n >= NT_MEMCPY_THRESHOLD` (derived once from CPUID LLC size), switches to a 64B-aligned
 //!   128B/iter `vmovntdq` + `sfence` streaming loop.
 
@@ -121,6 +121,12 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "lea r8, [rdi + rdx]",
         "lea r9, [rsi + rdx]",
         "vmovdqu ymm0, ymmword ptr [rsi]",
+        // Load the last 128 bytes up front (in bounds, `n > 256`) so the tail stores do not wait
+        // for loads issued only after the loop exit resolves.
+        "vmovdqu ymm4, ymmword ptr [r9 - 128]",
+        "vmovdqu ymm5, ymmword ptr [r9 - 96]",
+        "vmovdqu ymm6, ymmword ptr [r9 - 64]",
+        "vmovdqu ymm7, ymmword ptr [r9 - 32]",
         "vmovdqu ymmword ptr [rdi], ymm0",
         "sub rsi, rdi",
         "add rdi, 32",
@@ -143,17 +149,12 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "add rdi, 128",
         "sub rcx, 128",
         "ja 51b",
-        "add rcx, 64",
-        "jle 53f",
-        "vmovdqu ymm0, ymmword ptr [rsi]",
-        "vmovdqu ymm1, ymmword ptr [rsi + 32]",
-        "vmovdqa ymmword ptr [rdi], ymm0",
-        "vmovdqa ymmword ptr [rdi + 32], ymm1",
-        "53:",
-        "vmovdqu ymm0, ymmword ptr [r9 - 64]",
-        "vmovdqu ymm1, ymmword ptr [r9 - 32]",
-        "vmovdqu ymmword ptr [r8 - 64], ymm0",
-        "vmovdqu ymmword ptr [r8 - 32], ymm1",
+        // 1..=128 bytes left: always store the last 128 bytes. Skipping half of them when `<= 64`
+        // bytes are left is a 50/50 branch on mixed sizes.
+        "vmovdqu ymmword ptr [r8 - 128], ymm4",
+        "vmovdqu ymmword ptr [r8 - 96], ymm5",
+        "vmovdqu ymmword ptr [r8 - 64], ymm6",
+        "vmovdqu ymmword ptr [r8 - 32], ymm7",
         "vzeroupper",
         "ret",
         // Non-temporal path (`rdx >= NT_MEMCPY_THRESHOLD`, or `rcx == 0` cold init).

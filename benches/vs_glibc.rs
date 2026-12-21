@@ -2,7 +2,9 @@
 //! comparing `faststrings` against system libc (`glibc` on Linux, `libSystem` on macOS) across:
 //! 1. Realistic mixed-size fleet traces sampled from the empirical P50/P80/P85/P90/tail curve
 //!    (stresses branch predictor & icache with varied sizes and alignments).
-//! 2. Fixed-size sweeps across `0..=4096` bytes (aligned & unaligned).
+//! 2. Fixed-size sweeps across `0..=4096` bytes (aligned & unaligned), plus a random-size
+//!    `257..=1024B` trace for `memcpy` / `memset` whose bulk loop trip count and tail length
+//!    the branch predictor cannot learn.
 //! 3. Opt-in `--large` sweeps across `16 KiB..=256 MiB` (hot-reused, ping-pong, cold-streaming
 //!    outside LLC, unaligned, and overlapping) with throughput in GB/s.
 //!
@@ -135,6 +137,11 @@ fn sample_fleet_size(rng: &mut Rng) -> usize {
 const TRACE_LEN: usize = 2048;
 const FLEET_PASSES: usize = 100;
 const FLEET_CALLS: usize = TRACE_LEN * FLEET_PASSES;
+/// Distinct calls in a "MIXED" trace: 8x the fleet trace, so replaying it does not let the branch
+/// predictor memorize the size sequence.
+const MIXED_TRACE_LEN: usize = 8 * TRACE_LEN;
+const MIXED_PASSES: usize = 3;
+const MIXED_LABEL: &str = "MIXED 257..=1024B";
 const SAMPLES: usize = 7;
 const LARGE_SAMPLES: usize = 5;
 const BASELINE_NAME: &str = if cfg!(target_os = "macos") {
@@ -362,6 +369,26 @@ fn measure_pair<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, run: R) -> (f6
     measure_pair_n::<SAMPLES, _, _>(iters, sf, lc, run)
 }
 
+/// Times a "MIXED" trace of independent calls: sizes just past the straight-line size classes,
+/// where a fixed-size loop predicts every loop-exit and tail branch and a fleet trace (~10% of
+/// calls) dilutes their cost.
+fn measure_mixed<F: Copy, Op>(
+    sf: F,
+    lc: F,
+    ops: &[Op],
+    call: impl Fn(F, &Op) -> usize,
+) -> (f64, f64) {
+    measure_pair(ops.len() * MIXED_PASSES, sf, lc, |f| {
+        let mut acc = 0usize;
+        for _ in 0..MIXED_PASSES {
+            for op in ops {
+                acc ^= call(f, op);
+            }
+        }
+        black_box(acc);
+    })
+}
+
 /// Interleaved `LARGE_SAMPLES`-median timing for multi-KiB / multi-MiB benchmarks.
 fn measure_large<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, run: R) -> (f64, f64) {
     measure_pair_n::<LARGE_SAMPLES, _, _>(iters, sf, lc, run)
@@ -482,6 +509,16 @@ fn bench_memcpy(sweep: bool, stats: &mut Stats) {
     stats.record_fleet("FLEET + read dst (dep)", sf_ns, lc_ns);
 
     if sweep {
+        let mixed: Vec<_> = (0..MIXED_TRACE_LEN)
+            .map(|_| {
+                let len = rng.range(257, 1024);
+                (rng.range(0, 4095), rng.range(0, 4095), len)
+            })
+            .collect();
+        let (sf_ns, lc_ns) = measure_mixed(sf, lc, &mixed, |f, &(da, sa, len)| {
+            (unsafe { f(dst_ptr.add(da), src.as_ptr().add(sa), len) }) as usize
+        });
+        stats.record(MIXED_LABEL, false, sf_ns, lc_ns);
         for &sz in SWEEP_SIZES {
             let iters = sweep_iters(sz);
             for (idx, &(tag, sa, da)) in
@@ -547,6 +584,17 @@ fn bench_memset(sweep: bool, stats: &mut Stats) {
     stats.record_fleet("FLEET + read dst (dep)", sf_ns, lc_ns);
 
     if sweep {
+        let mixed: Vec<_> = (0..MIXED_TRACE_LEN)
+            .map(|_| {
+                let len = rng.range(257, 1024);
+                let val = if rng.range(0, 4) < 3 { 0 } else { 0x5A };
+                (rng.range(0, 4095), val, len)
+            })
+            .collect();
+        let (sf_ns, lc_ns) = measure_mixed(sf, lc, &mixed, |f, &(da, val, len)| {
+            (unsafe { f(dst_ptr.add(da), val, len) }) as usize
+        });
+        stats.record(MIXED_LABEL, false, sf_ns, lc_ns);
         for &sz in SWEEP_SIZES {
             let iters = sweep_iters(sz);
             for (idx, &(tag, val, da)) in [("zero", 0, 0usize), ("nonzero-unalign", 0x5A, 5usize)]

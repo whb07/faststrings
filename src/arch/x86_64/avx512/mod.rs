@@ -87,9 +87,21 @@ macro_rules! nt_fill_zmm {
 ///
 /// `$ret_rdi` / `$ret_rcx` turn the hit offset `rax` from `rdi` / `rcx` into the return value: just
 /// the pointer for `strchrnul`; `strchr` reads the byte back and returns null if it is not `c`.
+///
+/// `$off` / `$mask` hold the page offset and the Tier 1 match mask (`eax` and `ecx`, either way
+/// round); `$page_cross` is the label of the cold path, or of `$page_cross_stub`, which jumps to it.
+/// `strchrnul` picks them so that entry to `ret` is exactly 64 bytes, one cache line: `and`/`cmp`
+/// with an immediate are a byte shorter on `eax`, and a stub in reach makes the branch 2 bytes.
+/// Ending 6 bytes into a second line cost a cycle per call on Zen 5 (2.04 vs 1.81 ns; glibc 1.81),
+/// and the same code moved 16 bytes forward costs it again. `strchr` cannot fit (74 bytes); the
+/// `strchrnul` choices only made its misses 0.1-0.2 ns slower.
 macro_rules! impl_strchr_kernel {
     (
         fn_name = $fn_name:ident,
+        off = $off:literal,
+        mask = $mask:literal,
+        page_cross = $page_cross:literal,
+        page_cross_stub = $page_cross_stub:literal,
         ret_rdi = $ret_rdi:literal,
         ret_rcx = $ret_rcx:literal,
     ) => {
@@ -100,25 +112,26 @@ macro_rules! impl_strchr_kernel {
             core::arch::naked_asm!(
                 "endbr64",
                 "vpbroadcastb zmm16, esi",
-                "mov ecx, edi",
-                "and ecx, 0xfff",
-                "cmp ecx, 0xfe0",
-                "ja 80f",
+                concat!("mov ", $off, ", edi"),
+                concat!("and ", $off, ", 0xfff"),
+                concat!("cmp ", $off, ", 0xfe0"),
+                concat!("ja ", $page_cross),
                 "vmovdqu64 ymm17, ymmword ptr [rdi]",
                 "vpxorq ymm18, ymm16, ymm17",
                 "vpminub ymm18, ymm17, ymm18",
                 "vptestnmb k0, ymm18, ymm18",
-                "kmovd eax, k0",
-                "test eax, eax",
+                concat!("kmovd ", $mask, ", k0"),
+                concat!("test ", $mask, ", ", $mask),
                 "je 10f",
                 "17:",
-                "tzcnt eax, eax",
+                concat!("tzcnt eax, ", $mask),
                 $ret_rdi,
                 "ret",
+                $page_cross_stub,
                 // Tier 2: page-safe up to page offset `0xee0`.
                 ".p2align 4",
                 "10:",
-                "cmp ecx, 0xee0",
+                concat!("cmp ", $off, ", 0xee0"),
                 "ja 82f",
                 "vmovdqu64 zmm17, zmmword ptr [rdi + 32]",
                 "vmovdqu64 zmm18, zmmword ptr [rdi + 96]",
@@ -218,8 +231,8 @@ macro_rules! impl_strchr_kernel {
                 "vpminub ymm18, ymm17, ymm18",
                 "vptestnmb k0, ymm18, ymm18",
                 "kmovd eax, k0",
-                "shrx eax, eax, ecx",
-                "test eax, eax",
+                concat!("shrx ", $mask, ", eax, ecx"),
+                concat!("test ", $mask, ", ", $mask),
                 "jne 17b",
                 "lea rcx, [r8 + 32]",
                 "jmp 20b",

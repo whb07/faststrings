@@ -140,6 +140,8 @@ fn sample_fleet_size(rng: &mut Rng) -> usize {
 const TRACE_LEN: usize = 2048;
 /// Calls per timed sample of a trace.
 const FLEET_CALLS: usize = 100 * TRACE_LEN;
+/// Random sizes just past the straight-line size classes: a fixed-size loop predicts every loop-exit
+/// and tail branch, and a fleet trace (~10% of calls) dilutes their cost.
 const MIXED_LABEL: &str = "MIXED 257..=1024B";
 const SAMPLES: usize = 7;
 const LARGE_SAMPLES: usize = 5;
@@ -368,10 +370,9 @@ fn measure_pair<F: Copy, R: FnMut(F)>(iters: usize, sf: F, lc: F, run: R) -> (f6
     measure_pair_n::<SAMPLES, _, _>(iters, sf, lc, run)
 }
 
-/// Times a "MIXED" trace of independent calls: sizes just past the straight-line size classes,
-/// where a fixed-size loop predicts every loop-exit and tail branch and a fleet trace (~10% of
-/// calls) dilutes their cost.
-fn measure_mixed<F: Copy, Op>(
+/// Times a trace of independent calls. Every trace goes through here or [`measure_dep`], so none
+/// runs in a fixed order (see [`replay`]).
+fn measure_trace<F: Copy, Op>(
     sf: F,
     lc: F,
     ops: &[Op],
@@ -504,14 +505,9 @@ fn bench_memcpy(sweep: bool, stats: &mut Stats) {
     let dst_ptr = dst.as_mut_ptr();
     let sf: MemcpyFn = black_box(faststrings::memcpy);
     let lc: MemcpyFn = black_box(libc_memcpy);
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut acc = 0usize;
-        for &(da, sa, len) in replay(&ops) {
-            let r = unsafe { f(dst_ptr.add(da), src.as_ptr().add(sa), len) };
-            acc ^= r as usize;
-        }
-        black_box(acc);
-    });
+    let (sf_ns, lc_ns) = measure_trace(sf, lc, &ops, |f, &(da, sa, len)| unsafe {
+        f(dst_ptr.add(da), src.as_ptr().add(sa), len)
+    } as usize);
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
     let (sf_ns, lc_ns) = measure_dep(sf, lc, &ops, |f, &(da, sa, len), z| {
         let d = unsafe { dst_ptr.add(da + z) };
@@ -527,7 +523,7 @@ fn bench_memcpy(sweep: bool, stats: &mut Stats) {
                 (rng.range(0, 4095), rng.range(0, 4095), len)
             })
             .collect();
-        let (sf_ns, lc_ns) = measure_mixed(sf, lc, &mixed, |f, &(da, sa, len)| {
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &mixed, |f, &(da, sa, len)| {
             (unsafe { f(dst_ptr.add(da), src.as_ptr().add(sa), len) }) as usize
         });
         stats.record(MIXED_LABEL, false, sf_ns, lc_ns);
@@ -577,14 +573,13 @@ fn bench_memset(sweep: bool, stats: &mut Stats) {
     let dst_ptr = dst.as_mut_ptr();
     let sf: MemsetFn = black_box(faststrings::memset);
     let lc: MemsetFn = black_box(libc_memset);
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut acc = 0usize;
-        for &(da, val, len) in replay(&ops) {
-            let r = unsafe { f(dst_ptr.add(da), val, len) };
-            acc ^= r as usize;
-        }
-        black_box(acc);
-    });
+    let (sf_ns, lc_ns) =
+        measure_trace(
+            sf,
+            lc,
+            &ops,
+            |f, &(da, val, len)| unsafe { f(dst_ptr.add(da), val, len) } as usize,
+        );
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
     let (sf_ns, lc_ns) = measure_dep(sf, lc, &ops, |f, &(da, val, len), z| {
         let d = unsafe { dst_ptr.add(da + z) };
@@ -601,7 +596,7 @@ fn bench_memset(sweep: bool, stats: &mut Stats) {
                 (rng.range(0, 4095), val, len)
             })
             .collect();
-        let (sf_ns, lc_ns) = measure_mixed(sf, lc, &mixed, |f, &(da, val, len)| {
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &mixed, |f, &(da, val, len)| {
             (unsafe { f(dst_ptr.add(da), val, len) }) as usize
         });
         stats.record(MIXED_LABEL, false, sf_ns, lc_ns);
@@ -666,24 +661,14 @@ fn bench_memcmp(sweep: bool, stats: &mut Stats) {
     let sf: MemcmpFn = black_box(faststrings::memcmp);
     let lc: MemcmpFn = black_box(libc_memcmp);
 
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut acc = 0i32;
-        for &(off, len) in replay(&ops_eq) {
-            acc = acc.wrapping_add(unsafe { f(a.as_ptr().add(off), b_eq.as_ptr().add(off), len) });
-        }
-        black_box(acc);
-    });
+    let (sf_ns, lc_ns) = measure_trace(sf, lc, &ops_eq, |f, &(off, len)| unsafe {
+        f(a.as_ptr().add(off), b_eq.as_ptr().add(off), len)
+    } as usize);
     stats.record_fleet("FLEET equal", sf_ns, lc_ns);
 
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut acc = 0i32;
-        for &(a_off, b_off, len) in replay(&ops_mix) {
-            acc = acc.wrapping_add(unsafe {
-                f(a.as_ptr().add(a_off), b_mix_buf.as_ptr().add(b_off), len)
-            });
-        }
-        black_box(acc);
-    });
+    let (sf_ns, lc_ns) = measure_trace(sf, lc, &ops_mix, |f, &(a_off, b_off, len)| unsafe {
+        f(a.as_ptr().add(a_off), b_mix_buf.as_ptr().add(b_off), len)
+    } as usize);
     stats.record_fleet("FLEET mixed (50% diff)", sf_ns, lc_ns);
 
     if sweep {
@@ -766,12 +751,8 @@ fn bench_strlen(sweep: bool, stats: &mut Stats) {
     let sf: StrlenFn = black_box(faststrings::strlen);
     let lc: StrlenFn = black_box(libc_strlen);
 
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut acc = 0usize;
-        for &off in replay(&arena.offsets) {
-            acc = acc.wrapping_add(unsafe { f(arena.buf.as_ptr().add(off)) });
-        }
-        black_box(acc);
+    let (sf_ns, lc_ns) = measure_trace(sf, lc, &arena.offsets, |f, &off| unsafe {
+        f(arena.buf.as_ptr().add(off))
     });
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
 
@@ -820,13 +801,9 @@ fn bench_strchr_like(
         ("FLEET hit ('/')", i32::from(b'/')),
         ("FLEET miss ('?')", i32::from(b'?')),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &off in replay(&arena.offsets) {
-                acc ^= unsafe { f(arena.buf.as_ptr().add(off), needle) } as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &arena.offsets, |f, &off| unsafe {
+            f(arena.buf.as_ptr().add(off), needle)
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -868,13 +845,9 @@ fn bench_strrchr(sweep: bool, stats: &mut Stats) {
         ("FLEET multi-hit ('/')", i32::from(b'/')),
         ("FLEET miss ('?')", i32::from(b'?')),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &off in replay(&arena.offsets) {
-                acc ^= unsafe { f(arena.buf.as_ptr().add(off), needle) } as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &arena.offsets, |f, &off| unsafe {
+            f(arena.buf.as_ptr().add(off), needle)
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -926,14 +899,9 @@ fn bench_strcpy_like(
     let sf: StrcpyFn = black_box(sf_fn);
     let lc: StrcpyFn = black_box(lc_fn);
 
-    let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-        let mut acc = 0usize;
-        for &off in replay(&arena.offsets) {
-            let da = off & 15;
-            acc ^= unsafe { f(dst_ptr.add(da), arena.buf.as_ptr().add(off)) } as usize;
-        }
-        black_box(acc);
-    });
+    let (sf_ns, lc_ns) = measure_trace(sf, lc, &arena.offsets, |f, &off| unsafe {
+        f(dst_ptr.add(off & 15), arena.buf.as_ptr().add(off))
+    } as usize);
     stats.record_fleet("FLEET (P50=12 P90=256)", sf_ns, lc_ns);
     let (sf_ns, lc_ns) = measure_dep(sf, lc, &arena.offsets, |f, &off, z| {
         let d = unsafe { dst_ptr.add((off & 15) + z) };
@@ -1000,14 +968,9 @@ fn bench_memmove(sweep: bool, stats: &mut Stats) {
         ("FLEET overlap (fwd+bwd)", ops_ov.as_slice()),
         ("FLEET disjoint", ops_disj.as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &(da, sa, len) in replay(ops) {
-                let r = unsafe { f(ptr.add(da), ptr.add(sa), len) };
-                acc ^= r as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, ops, |f, &(da, sa, len)| unsafe {
+            f(ptr.add(da), ptr.add(sa), len)
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -1063,13 +1026,9 @@ fn bench_memchr_like(
         ("FLEET hit ('/')", i32::from(b'/')),
         ("FLEET miss ('?')", i32::from(b'?')),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &(off, len) in replay(&ops) {
-                acc ^= unsafe { f(arena.buf.as_ptr().add(off), needle, len) } as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &ops, |f, &(off, len)| unsafe {
+            f(arena.buf.as_ptr().add(off), needle, len)
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -1113,15 +1072,9 @@ fn bench_strcmp(sweep: bool, stats: &mut Stats) {
         ("FLEET equal", arena_b_eq.as_slice()),
         ("FLEET mixed (50% diff)", arena_b_mix.as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0i32;
-            for &off in replay(&arena_a.offsets) {
-                acc = acc.wrapping_add(unsafe {
-                    f(arena_a.buf.as_ptr().add(off), rhs.as_ptr().add(off))
-                });
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &arena_a.offsets, |f, &off| unsafe {
+            f(arena_a.buf.as_ptr().add(off), rhs.as_ptr().add(off))
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -1169,15 +1122,9 @@ fn bench_strncmp(sweep: bool, stats: &mut Stats) {
         ("FLEET equal", arena_b_eq.as_slice()),
         ("FLEET mixed (50% diff)", arena_b_mix.as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0i32;
-            for &(off, max_n) in replay(&ops) {
-                acc = acc.wrapping_add(unsafe {
-                    f(arena_a.buf.as_ptr().add(off), rhs.as_ptr().add(off), max_n)
-                });
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &ops, |f, &(off, max_n)| unsafe {
+            f(arena_a.buf.as_ptr().add(off), rhs.as_ptr().add(off), max_n)
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -1227,12 +1174,8 @@ fn bench_strnlen(sweep: bool, stats: &mut Stats) {
         ("FLEET (NUL < max)", ops_nul.as_slice()),
         ("FLEET (bounded max)", ops_cap.as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &(off, max_n) in replay(ops) {
-                acc = acc.wrapping_add(unsafe { f(arena.buf.as_ptr().add(off), max_n) });
-            }
-            black_box(acc);
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, ops, |f, &(off, max_n)| unsafe {
+            f(arena.buf.as_ptr().add(off), max_n)
         });
         stats.record_fleet(label, sf_ns, lc_ns);
     }
@@ -1295,13 +1238,9 @@ fn bench_strncpy_like(
         ("FLEET (NUL + pad)", ops_pad.as_slice()),
         ("FLEET (truncated)", ops_trunc.as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &(da, off, n) in replay(ops) {
-                acc ^= unsafe { f(dst_ptr.add(da), arena.buf.as_ptr().add(off), n) } as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, ops, |f, &(da, off, n)| unsafe {
+            f(dst_ptr.add(da), arena.buf.as_ptr().add(off), n)
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
     let (sf_ns, lc_ns) = measure_dep(sf, lc, &ops_pad, |f, &(da, off, n), z| {
@@ -1412,18 +1351,12 @@ fn bench_strstr(sweep: bool, stats: &mut Stats) {
         ("FLEET hit (2..12B ndl)", data.ops_hit.as_slice()),
         ("FLEET miss (2..12B ndl)", data.ops_miss.as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &(ho, _, no, _) in replay(ops) {
-                acc ^= unsafe {
-                    f(
-                        data.arena.as_ptr().add(ho as usize),
-                        data.needles.as_ptr().add(no as usize),
-                    )
-                } as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, ops, |f, &(ho, _, no, _)| unsafe {
+            f(
+                data.arena.as_ptr().add(ho as usize),
+                data.needles.as_ptr().add(no as usize),
+            )
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -1474,20 +1407,14 @@ fn bench_memmem(sweep: bool, stats: &mut Stats) {
         ("FLEET hit (2..12B ndl)", data.ops_hit.as_slice()),
         ("FLEET miss (2..12B ndl)", data.ops_miss.as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &(ho, hl, no, nl) in replay(ops) {
-                acc ^= unsafe {
-                    f(
-                        data.arena.as_ptr().add(ho as usize),
-                        hl as usize,
-                        data.needles.as_ptr().add(no as usize),
-                        nl as usize,
-                    )
-                } as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, ops, |f, &(ho, hl, no, nl)| unsafe {
+            f(
+                data.arena.as_ptr().add(ho as usize),
+                hl as usize,
+                data.needles.as_ptr().add(no as usize),
+                nl as usize,
+            )
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
 
@@ -1546,20 +1473,14 @@ fn bench_memccpy(sweep: bool, stats: &mut Stats) {
         ("FLEET hit ('/')", 32usize, i32::from(b'/')),
         ("FLEET miss ('?')", 0usize, i32::from(b'?')),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &(off, len) in replay(&ops) {
-                acc ^= unsafe {
-                    f(
-                        dst_ptr.add(off & 15),
-                        arena.buf.as_ptr().add(off),
-                        stop,
-                        len + n_pad,
-                    )
-                } as usize;
-            }
-            black_box(acc);
-        });
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &ops, |f, &(off, len)| unsafe {
+            f(
+                dst_ptr.add(off & 15),
+                arena.buf.as_ptr().add(off),
+                stop,
+                len + n_pad,
+            )
+        } as usize);
         stats.record_fleet(label, sf_ns, lc_ns);
     }
     let stop = i32::from(b'/');
@@ -1645,12 +1566,8 @@ fn bench_strspn(sweep: bool, stats: &mut Stats) {
             b"0123456789abcdef\0".as_slice(),
         ),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &off in replay(offs) {
-                acc = acc.wrapping_add(unsafe { f(buf.as_ptr().add(off), set.as_ptr()) });
-            }
-            black_box(acc);
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, offs, |f, &off| unsafe {
+            f(buf.as_ptr().add(off), set.as_ptr())
         });
         stats.record_fleet(label, sf_ns, lc_ns);
     }
@@ -1702,12 +1619,8 @@ fn bench_strcspn_like<F: Copy>(
         ("FLEET 4B miss ('?!;=')", b"?!;=\0".as_slice()),
         ("FLEET 12B miss (delims)", b"?!;= \t\r\n<>[]\0".as_slice()),
     ] {
-        let (sf_ns, lc_ns) = measure_pair(FLEET_CALLS, sf, lc, |f| {
-            let mut acc = 0usize;
-            for &off in replay(&arena.offsets) {
-                acc ^= call(f, unsafe { arena.buf.as_ptr().add(off) }, set.as_ptr());
-            }
-            black_box(acc);
+        let (sf_ns, lc_ns) = measure_trace(sf, lc, &arena.offsets, |f, &off| {
+            call(f, unsafe { arena.buf.as_ptr().add(off) }, set.as_ptr())
         });
         stats.record_fleet(label, sf_ns, lc_ns);
     }

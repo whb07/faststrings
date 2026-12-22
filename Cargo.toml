@@ -2,9 +2,10 @@
 name = "faststrings"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 description = "Ultra-fast no_std straight-assembly memory and C-string primitives tuned for production fleet size distributions"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/whb07/faststrings"
 keywords = ["no-std", "string", "memcpy", "simd", "libc"]
 categories = ["no-std", "algorithms"]
 

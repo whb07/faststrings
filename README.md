@@ -20,7 +20,7 @@ faststrings is a Rust library that replaces 23 functions from C's `<string.h>` w
 | 64-bit Arm (`aarch64`) | NEON assembly, plus SVE for small copies |
 | x86-64 Windows and UEFI, and other CPUs | Portable Rust code: correct, but not tuned for speed |
 
-You need Rust 1.88 or later. Nightly is not required.
+You need Rust 1.90 or later. Nightly is not required.
 
 ## Get started in Rust
 
@@ -28,7 +28,7 @@ Add the library to `Cargo.toml`:
 
 ```toml
 [dependencies]
-faststrings = { git = "https://github.com/whb07/faststrings" }
+faststrings = "0.1"
 ```
 
 Then use it in one of three ways.
@@ -48,7 +48,7 @@ assert_eq!(faststrings::find_bytes(b"key=value", b"="), Some(3));
 **2. Speed up your whole program.** Turn on the `c-abi` feature:
 
 ```toml
-faststrings = { git = "https://github.com/whb07/faststrings", features = ["c-abi"] }
+faststrings = { version = "0.1", features = ["c-abi"] }
 ```
 
 Then add this line to `main.rs`:

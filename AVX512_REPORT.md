@@ -92,6 +92,8 @@ Following the strict acceptance bar — **keep an AVX-512 kernel if and only if 
 
 ## 3. 3-Tier `x86_64` Dispatch Architecture
 
+(As submitted. `src/arch/x86_64/mod.rs` is the reference for the current feature sets and dispatch.)
+
 In `src/arch/x86_64/mod.rs`, compilation and runtime dispatch support four cleanly separated modes:
 
 1. **Compile-time `x86-64-v4`** (native `target_feature` gate via `cfg_x86_tier!` when `avx512f + avx512bw + avx512vl + avx512dq + bmi1 + bmi2 + avx2 + sse4.2` are enabled, without `faststrings_force_sse2`): exports `avx512::*` directly (with `memrchr` and `strchrnul` re-exported directly from `avx2::*`) — **zero runtime dispatch overhead**.

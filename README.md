@@ -11,8 +11,8 @@ Safe Rust slice / `CStr` wrappers are provided alongside the raw `extern "C"` en
 
 ### Architecture & Dispatch
 
-- **`x86_64` (System V ABI):** Hand-tuned AVX-512 (`x86-64-v4`: AVX512F/BW/VL/DQ + BMI1/BMI2) and AVX2 (+ SSE4.2) kernels with a baseline SSE2 fallback. Generic builds probe CPUID + XGETBV once (including OS opmask/ZMM state) and dispatch through a zero-frame tail-jump stub (`cmp` + up to three `jcc`, one cache line). Compiling with `-C target-cpu=x86-64-v4` exports the AVX-512 kernels directly, and `-C target-cpu=x86-64-v3` the AVX2 kernels (`native` picks whichever the build machine supports), with zero dispatch overhead. The AVX-512 kernels use only `xmm16`–`zmm31` (no `vzeroupper`), never use masked stores, and only use masked loads inside a single page.
-- **`aarch64`:** Hand-tuned NEON kernels compiled directly with zero runtime dispatch (avoiding Apple Silicon's `ldp q` page-boundary replay cliff). Optional `mte-safe` feature restricts scanning loads to strictly 16-byte-aligned granules for Arm MTE systems.
+- **`x86_64` (System V ABI):** Hand-tuned AVX-512 (`x86-64-v4`: AVX512F/BW/VL/DQ + BMI1/BMI2 + LZCNT) and AVX2 (+ SSE4.2, BMI1, LZCNT) kernels with a baseline SSE2 fallback. Generic builds probe CPUID + XGETBV once (including OS opmask/ZMM state) and dispatch through a zero-frame tail-jump stub (`cmp` + up to three `jcc`, one cache line). Compiling with `-C target-cpu=x86-64-v4` exports the AVX-512 kernels directly, and `-C target-cpu=x86-64-v3` the AVX2 kernels (`native` picks whichever the build machine supports), with zero dispatch overhead. The AVX-512 kernels use only `xmm16`–`zmm31` (no `vzeroupper`), and only use masked loads, and masked stores in `memset`, inside a single page.
+- **`aarch64`:** Hand-tuned NEON kernels compiled directly with zero runtime dispatch (avoiding Apple Silicon's `ldp q` page-boundary replay cliff). On CPUs with SVE, `memcpy` and `memmove` use an SVE path for `0..=32B`, chosen at build time or, on Linux with glibc, once by the loader (ELF IFUNC), so there is no per-call check. Optional `mte-safe` feature restricts scanning loads to strictly 16-byte-aligned granules for Arm MTE systems.
 - **Portable fallback:** Other architectures, Windows `x86_64`, soft-float kernel targets (`-sse2` / `-neon`), Miri, and sanitizer builds automatically route to volatile-safe portable Rust implementations with zero libc calls.
 
 ## Performance
@@ -25,8 +25,8 @@ Measured with `benches/vs_glibc.rs` (`--fleet`, interleaved calls through `black
 | --- | --- | --- | --- | --- |
 | Linux `x86_64` (Xeon 8481C Sapphire Rapids, `-C target-cpu=x86-64-v4`) | glibc 2.39 | **34–38W / 5–9T / 7L** | **1.40–1.41x** | `memmem` miss 10.3x, `strspn` 2B 3.0x, `strcspn`/`strpbrk` 4B 2.8x, `strstr` miss 2.4x, `memccpy` 1.8–2.2x, `memset` + read 1.9x |
 | Linux `x86_64` (Xeon 8481C Sapphire Rapids, generic runtime dispatch) | glibc 2.39 | **30–31W / 8–9T / 10–12L** | **1.32–1.33x** | `memmem` miss 9.9x, `strspn` 2B 2.9x, `strcspn`/`strpbrk` 4B 2.7x, `strstr` miss 2.1x, `memccpy` 1.9–2.1x |
-| Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **38W / 7T / 5L** | **1.35x** | `strstr` miss 4.7x, `strcspn` 2B 3.8x, `memmem` miss 3.3x, `strpbrk` 2B 3.3x, `strstr` hit 2.3x, `memcpy`/`memset` 1.4–1.5x |
-| Linux `x86_64` (Ryzen 9 5950X, generic runtime dispatch) | glibc 2.39 | **37W / 5T / 8L** | **1.32x** | `strstr` miss 4.7x, `strcspn` 2B 3.5x, `memmem` miss 3.3x, `strpbrk` 2B 3.1x, `strstr` hit 2.3x, `memcpy`/`memset` 1.35–1.45x |
+| Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **40W / 9T / 1L** | **1.39x** | `strstr` miss 4.7x, `strcspn` 2B 3.8x, `memmem` miss 3.3x, `strpbrk` 2B 3.3x, `memchr`/`memrchr` hit 2.1x, `memcpy`/`memset` 1.45x |
+| Linux `x86_64` (Ryzen 9 5950X, generic runtime dispatch) | glibc 2.39 | **39W / 8T / 3L** | **1.37x** | `strstr` miss 4.6x, `strcspn` 2B 3.5x, `memmem` miss 3.3x, `strpbrk` 2B 3.1x, `memchr`/`memrchr` hit 2.0x, `memcpy`/`memset` 1.4–1.5x |
 | Linux `aarch64` | glibc 2.41 | **41W / 2T / 0L** | **1.87x** | `strspn` 2B 7.2x, `strstr` miss 6.7x, `memmem` miss 6.1x, `strpbrk` 3.8–4.6x, `strcmp`/`strncmp` 2.3–2.6x |
 | macOS `arm64` (Apple M5) | libSystem | **39W / 0T / 0L** | **3.47x** | `strpbrk` 12B 65x, `memmem` miss 19x, `strrchr` 12–13x, `strstr` miss 11x, `strcpy`/`stpcpy` 2.7–2.8x |
 

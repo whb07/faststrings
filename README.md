@@ -201,4 +201,4 @@ The reasons behind each design choice, with measurements, are in comments beside
 
 ## License
 
-Use faststrings under either the MIT or the Apache-2.0 license, whichever you prefer.
+Use faststrings under either the [MIT](LICENSE-MIT) or the [Apache-2.0](LICENSE-APACHE) license, whichever you prefer.

@@ -6,13 +6,14 @@
 //! upper bits zero), so they require zero `vzeroupper` instructions on exit.
 //!
 //! Memory-access rules shared by every kernel here (measured on Sapphire Rapids and Zen 4):
-//! - No masked stores (`vmovdqu8 [mem]{k}`). A masked store cannot forward to the caller's later
-//!   loads of `dst` (~5 ns per call), and masked-off lanes that touch an unmapped, untouched, or
-//!   read-only page (e.g. copy-on-write after `fork`) take a ~100–160 ns microcode assist.
-//! - Masked loads/compares only inside a window proven to stay on one 4 KiB page
+//! - Masked-off lanes that touch an unmapped, untouched, or read-only page (e.g. copy-on-write after
+//!   `fork`) take a ~100–160 ns microcode assist, and a masked store (`vmovdqu8 [mem]{k}`) cannot
+//!   forward to the caller's later loads of `dst` (~5 ns per call). Only `memset` uses masked
+//!   stores, where removing size-class mispredicts outweighs that (see its docs).
+//! - Masked accesses only inside a window proven to stay on one 4 KiB page
 //!   (`(p ^ (p + w - 1)) & 0x1000`), with an assist-free cold path otherwise; never with `k = 0`
 //!   on a possibly-null pointer.
-//! - Overlapping short stores in `memcpy`/`memset`/the string copies run tail-first /
+//! - Overlapping short stores in `memcpy` and the string copies run tail-first /
 //!   head-last, so a caller's later load of `dst[0..8)` forwards from one store that covers it
 //!   from offset 0. `memmove` stores head-first instead (see `copy_33_512!`).
 
@@ -470,7 +471,7 @@ macro_rules! impl_strcpy_kernel {
 /// copies use a 256B/iter P0/P5-balanced fused scan+copy loop + 256B/iter zero-pad loop whose
 /// `0..=64B` remainder is also plain size-class stores.
 ///
-/// Like every kernel here it uses no masked stores (see the module docs).
+/// It uses no masked stores (see the module docs).
 macro_rules! impl_strncpy_kernel {
     (
         fn_name = $fn_name:ident,

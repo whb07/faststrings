@@ -1,119 +1,203 @@
 # faststrings
 
-A `#![no_std]`, zero-dependency Rust library implementing 23 ISO C `<string.h>`, POSIX, and GNU memory and NUL-terminated string routines in hand-tuned straight assembly (`#[unsafe(naked)]` + `naked_asm!`).
+**Faster `memcpy`, `strlen`, `strstr` and 20 other C memory and string functions, for Rust and C.**
 
-## Implemented Functions
+faststrings is a Rust library that replaces 23 functions from C's `<string.h>` with hand-written assembly. In our benchmarks it averages **1.4 to 1.8 times the speed of glibc on Linux**, across Intel, AMD, Arm server and Apple processors, and **2.6 times the speed of Apple's own library on macOS**.
 
-- **Memory:** `memcpy`, `memmove`, `memccpy`, `memset`, `memcmp`, `memchr`, `memrchr`, `memmem`
-- **C Strings:** `strlen`, `strnlen`, `strchr`, `strchrnul`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strcmp`, `strncmp`, `strcpy`, `stpcpy`, `strncpy`, `stpncpy`
+## Why use it
 
-Safe Rust slice / `CStr` wrappers are provided alongside the raw `extern "C"` entry points, and enabling the `c-abi` feature exports all 23 functions as drop-in `#[no_mangle]` C ABI symbols.
+- **It is fast on the sizes programs really use.** Most calls handle only a few bytes. faststrings is tuned for that mix, not only for large buffers.
+- **You can adopt it without rewriting your code.** Turn on one feature and add one line, and it replaces the standard functions across your whole Rust program. C programs can link to it, or load it with `LD_PRELOAD`.
+- **It picks the best code for the CPU.** One x86-64 build runs on any x86-64 machine and uses AVX2 or AVX-512 when they are available.
+- **It has no dependencies.** It is `no_std` and never calls libc, so it also works in kernels and other bare-metal code.
+- **It is tested hard.** Tests check results against your system's C library, and place buffers against protected memory pages so that a stray read or write into one crashes the test.
 
-### Architecture & Dispatch
+## Is it right for you?
 
-- **`x86_64` (System V ABI):** Hand-tuned AVX-512 (`x86-64-v4`: AVX512F/BW/VL/DQ + BMI1/BMI2 + LZCNT) and AVX2 (+ SSE4.2, BMI1, LZCNT) kernels with a baseline SSE2 fallback. Generic builds probe CPUID + XGETBV once (including OS opmask/ZMM state). On Linux with glibc every routine is an ELF IFUNC that the loader binds to its kernel at startup, so calls carry no dispatch cost; elsewhere (musl, macOS, BSD) they go through a zero-frame tail-jump stub (`cmp` + up to three `jcc`, one cache line). Compiling with `-C target-cpu=x86-64-v4` exports the AVX-512 kernels directly, and `-C target-cpu=x86-64-v3` the AVX2 kernels (`native` picks whichever the build machine supports), with zero dispatch overhead. The AVX-512 kernels use only `xmm16`–`zmm31` (no `vzeroupper`), and only use masked loads, and masked stores in `memset`, inside a single page.
-- **`aarch64`:** Hand-tuned NEON kernels compiled directly with zero runtime dispatch (avoiding Apple Silicon's `ldp q` page-boundary replay cliff). On CPUs with SVE, `memcpy` and `memmove` use an SVE path for `0..=32B`, chosen at build time or, on Linux with glibc, once by the loader (ELF IFUNC), so there is no per-call check. Optional `mte-safe` feature restricts scanning loads to strictly 16-byte-aligned granules for Arm MTE systems.
-- **Portable fallback:** Other architectures, Windows `x86_64`, soft-float kernel targets (`-sse2` / `-neon`), Miri, and sanitizer builds automatically route to volatile-safe portable Rust implementations with zero libc calls.
+| Your platform | What you get |
+| --- | --- |
+| x86-64 Linux, macOS or BSD | AVX-512, AVX2 or SSE2 assembly |
+| 64-bit Arm (`aarch64`) | NEON assembly, plus SVE for small copies |
+| x86-64 Windows and UEFI, and other CPUs | Portable Rust code: correct, but not tuned for speed |
 
-## Performance
+You need Rust 1.88 or later. Nightly is not required.
 
-Kernels are tuned primarily for **mixed-size production fleet traces** (P50 = 8–16B, P80 = 24–32B, P85 = 64–128B, P90 = 128–256B, 10% tail up to 4 KiB) where branch predictors cannot memorize a single size class, while keeping high throughput on large buffers.
+## Get started in Rust
 
-Measured with `benches/vs_glibc.rs` (`--fleet`, interleaved calls through `black_box`ed `extern "C"` function pointers). The Sapphire Rapids and Ryzen rows use the current 50-workload fleet set, which adds "+ read dst" traces for the copying functions; the other rows predate those workloads (43 workloads).
-
-| Platform | Baseline | Fleet Win / Tie / Loss | Fleet Geomean | Notable Fleet Wins |
-| --- | --- | --- | --- | --- |
-| Linux `x86_64` (Xeon 8481C Sapphire Rapids, `-C target-cpu=x86-64-v4`) | glibc 2.39 | **34–38W / 5–9T / 7L** | **1.40–1.41x** | `memmem` miss 10.3x, `strspn` 2B 3.0x, `strcspn`/`strpbrk` 4B 2.8x, `strstr` miss 2.4x, `memccpy` 1.8–2.2x, `memset` + read 1.9x |
-| Linux `x86_64` (Xeon 8481C Sapphire Rapids, generic runtime dispatch) | glibc 2.39 | **30–31W / 8–9T / 10–12L** | **1.32–1.33x** | `memmem` miss 9.9x, `strspn` 2B 2.9x, `strcspn`/`strpbrk` 4B 2.7x, `strstr` miss 2.1x, `memccpy` 1.9–2.1x |
-| Linux `x86_64` (Ryzen 9 5950X, `-C target-cpu=x86-64-v3`) | glibc 2.39 | **40W / 9T / 1L** | **1.39x** | `strstr` miss 4.7x, `strcspn` 2B 3.8x, `memmem` miss 3.3x, `strpbrk` 2B 3.3x, `memchr`/`memrchr` hit 2.1x, `memcpy`/`memset` 1.45x |
-| Linux `x86_64` (Ryzen 9 5950X, generic build) | glibc 2.39 | **40W / 10T / 0L** | **1.40x** | `strstr` miss 4.7x, `strcspn` 2B 4.0x, `strpbrk` 2B 3.5x, `memmem` miss 3.3x, `memchr`/`memrchr` hit 2.1–2.2x, `memcpy`/`memset` 1.4–1.5x |
-| Linux `aarch64` | glibc 2.41 | **41W / 2T / 0L** | **1.87x** | `strspn` 2B 7.2x, `strstr` miss 6.7x, `memmem` miss 6.1x, `strpbrk` 3.8–4.6x, `strcmp`/`strncmp` 2.3–2.6x |
-| macOS `arm64` (Apple M5) | libSystem | **39W / 0T / 0L** | **3.47x** | `strpbrk` 12B 65x, `memmem` miss 19x, `strrchr` 12–13x, `strstr` miss 11x, `strcpy`/`stpcpy` 2.7–2.8x |
-
-Run the benchmark suite yourself (~2s for `--fleet`, ~6s for the full sweep):
-
-```sh
-cargo bench --bench vs_glibc -- --fleet
-# On x86_64 with the AVX2 or AVX-512 kernels chosen at compile time:
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo bench --bench vs_glibc -- --fleet
-RUSTFLAGS="-C target-cpu=x86-64-v4" cargo bench --bench vs_glibc -- --fleet
-```
-
-## Correctness & Safety Assurance
-
-Because hand-written SIMD assembly bypasses Rust's borrow checker, the test suite (`tests/correctness.rs` and `src/arch/x86_64/mod.rs`) enforces strict C/POSIX memory-safety contracts:
-
-- **Differential & canary testing:** Sweeps sizes `0..=4096B`, all relevant alignments (`0..64`), post-NUL decoy bytes, unsigned/high-bit comparisons (`0x7F` vs `0x80`/`0xFF`), non-u8 `int c` truncation (`-1`, `0x100`), overlapping `memmove` shifts, and adversarial periodic inputs that force the $O(n + m)$ Crochemore–Perrin Two-Way fallback in `strstr`/`memmem`. Write operations check surrounding canary bytes on every call.
-- **OS guard pages (`mmap` + `mprotect(PROT_NONE)`):** Places buffers flush-left and flush-right against unmapped `PROT_NONE` pages on both source and destination simultaneously, exercising:
-  - Strictly in-bounds routines (`memcpy`, `memmove`, `memset`, `memcmp`, `memmem`).
-  - Page-safe NUL/stop-byte scans, cold page-cross handoffs, backward page-cross (`memrchr`), asymmetric `strcmp`/`strncmp`, and Two-Way fallback flush against guard pages.
-  - C11/POSIX sequential-stop semantics with oversized bounds up to `usize::MAX` (`memchr`, `memccpy`, `strnlen`, `strncmp`) and C23 zero-length `NULL` / dangling-pointer no-deref guarantees across all 12 bounded routines.
-- **Triple-backend `x86_64` coverage:** Every `cargo test` run directly sweeps the `avx512` (on AVX-512 hosts), `avx2`, and `sse2` kernels against `portable.rs` and exercises every dispatch stub across cold init and each tier, supplemented by dedicated `--cfg faststrings_force_stubs`, `--cfg faststrings_force_sse2`, `-C target-cpu=x86-64-v3`, and `-C target-cpu=x86-64-v4` test passes.
-- **Miri & Sanitizers:** Under `cargo +nightly miri test` and `-Zsanitizer=address` / `hwaddress` / `memory` (detected automatically in `build.rs`), all calls route cleanly to `src/portable.rs`.
-- **Hardening & kernel compatibility:**
-  - Every `x86_64` entry point starts with `endbr64` (Intel CET IBT). AVX2 kernels execute `vzeroupper` on every exit that touches `ymm`; AVX-512 kernels never touch `ymm0`–`ymm15`/`zmm0`–`zmm15`, so they need none.
-  - Every `aarch64` entry point starts with `bti c` (`hint #34`) and never spills `x30` (PAC-RET compatible).
-  - Zero `x86_64` red-zone usage (`-mno-red-zone`-safe for kernel/interrupt contexts) and automatic portable fallback when `sse2`/`neon` are disabled.
-  - Zero libc symbol call-through, verified in release builds by `scripts/check_no_libc.sh`.
-
-```sh
-cargo test --release
-cargo test --release --features mte-safe   # AArch64 16B-aligned-only scans
-cargo test --release --all-features        # Verifies c-abi exports
-scripts/check_no_libc.sh                   # Fails on any libc symbol reference
-```
-
-## Usage from Rust
-
-Add `faststrings` to your `Cargo.toml`:
+Add the library to `Cargo.toml`:
 
 ```toml
 [dependencies]
 faststrings = { git = "https://github.com/whb07/faststrings" }
 ```
 
-Use either the safe slice/`CStr` helpers or the raw `extern "C"` routines:
+Then use it in one of three ways.
+
+**1. Call the safe functions.** They take slices and `CStr`, so you need no `unsafe`:
 
 ```rust
-use core::ffi::CStr;
-
 let mut buf = [0u8; 16];
 faststrings::fill_bytes(&mut buf, b'a');
 
-let hay: &CStr = c"hello/faststrings";
-assert_eq!(faststrings::cstr_len(hay), 17);
-assert_eq!(faststrings::cstr_find_substr(hay, c"fast"), Some(6));
+let path = c"hello/faststrings";
+assert_eq!(faststrings::cstr_len(path), 17);
+assert_eq!(faststrings::cstr_find_substr(path, c"fast"), Some(6));
+assert_eq!(faststrings::find_bytes(b"key=value", b"="), Some(3));
 ```
 
-## Using from C
+**2. Speed up your whole program.** Turn on the `c-abi` feature:
 
-With `--features c-abi`, `faststrings` compiles into a self-contained native object inside `libfaststrings.rlib` with **zero external or libc symbol dependencies**, exporting all 23 standard `<string.h>` / POSIX / GNU names directly (no custom header is required — standard `<string.h>` declarations match).
+```toml
+faststrings = { git = "https://github.com/whb07/faststrings", features = ["c-abi"] }
+```
 
-### Build a static library (`.a`) or `LD_PRELOAD` shared library (`.so`)
+Then add this line to `main.rs`:
+
+```rust
+use faststrings as _;
+```
+
+Your code, the standard library and your Rust dependencies now use faststrings for `memcpy`, `strlen` and the rest.
+
+**3. Call the C-style functions.** All 23 are available with their usual names and pointer arguments, such as `faststrings::memcpy(dst, src, n)`. These are `unsafe`, with the same rules as in C.
+
+## Get started in C
+
+You need no new header, because the functions match the standard `<string.h>` declarations.
+
+Build the library:
 
 ```sh
-# 1. Build with C ABI exports
-#    Optional flags:
-#      x86_64 AVX-512 only (no CPU detection): RUSTFLAGS="-C target-cpu=x86-64-v4"
-#      x86_64 AVX2 only (no CPU detection): RUSTFLAGS="-C target-cpu=x86-64-v3"
-#      AArch64 Arm MTE granule safety:    --features c-abi,mte-safe
 cargo build --release --lib --features c-abi
-
-# 2. Extract the self-contained object file from the rlib
 mkdir -p target/c-abi
 (cd target/c-abi && ar x ../release/libfaststrings.rlib)
+```
 
-# 3a. Package as a static library and link into a C program
+Then link it into your program:
+
+```sh
 ar rcs target/c-abi/libfaststrings.a target/c-abi/*.o
 cc -O2 main.c target/c-abi/libfaststrings.a -o main
+```
 
-# 3b. Or build a shared library for LD_PRELOAD interposition (Linux)
+Or, on Linux, use it with a program you have already built:
+
+```sh
 cc -shared -o target/c-abi/libfaststrings.so target/c-abi/*.o
 LD_PRELOAD=./target/c-abi/libfaststrings.so ./your_binary
 ```
 
-Note: When calling standard functions like `memcpy`/`strlen` from C with `-O2`, compilers may inline constant-size calls as builtins; link-time calls (variable sizes, or with `-fno-builtin`) resolve to `faststrings`.
+C compilers often replace small, fixed-size calls with their own inline code. Those calls do not reach faststrings unless you compile with `-fno-builtin`.
+
+## Functions
+
+| C function | Safe Rust function | | C function | Safe Rust function |
+| --- | --- | --- | --- | --- |
+| `memcpy` | `copy_bytes` | | `strrchr` | `cstr_rfind_byte` |
+| `memmove` | `copy_within_bytes` | | `strstr` | `cstr_find_substr` |
+| `memccpy` | `copy_until_byte` | | `strspn` | `cstr_span` |
+| `memset` | `fill_bytes` | | `strcspn` | `cstr_cspan` |
+| `memcmp` | `compare_bytes` | | `strpbrk` | `cstr_find_any` |
+| `memchr` | `find_byte` | | `strcmp` | `cstr_compare` |
+| `memrchr` | `rfind_byte` | | `strncmp` | `cstr_compare_n` |
+| `memmem` | `find_bytes` | | `strcpy` | C-style only |
+| `strlen` | `cstr_len` | | `stpcpy` | C-style only |
+| `strnlen` | `cstr_len_bounded` | | `strncpy` | C-style only |
+| `strchr` | `cstr_find_byte` | | `stpncpy` | C-style only |
+| `strchrnul` | `cstr_find_byte_or_end` | | | |
+
+## Performance
+
+Each benchmark workload calls one function with a changing mix of sizes, modelled on production use: half the calls are 16 bytes or less, and 10% are larger than 256 bytes. A win means at least 5% faster than the system library, and a loss means more than 2% slower.
+
+| Machine | Compared with | Average speed | Wins | Ties | Losses |
+| --- | --- | --- | --- | --- | --- |
+| Apple M5 Pro, macOS | Apple libSystem | **2.61x** | 45 | 1 | 0 |
+| Apple M5 Pro, Linux in Docker | glibc 2.41 | **1.81x** | 49 | 1 | 0 |
+| Arm Neoverse N3 server, Linux | glibc 2.39 | **1.60x** | 46 | 4 | 0 |
+| Intel Xeon 8481C server (AVX-512), Linux | glibc 2.39 | **1.46x** | 44 | 6 | 0 |
+| AMD EPYC 9B45 server (AVX-512), Linux | glibc 2.39 | **1.43x** | 41 | 8 | 1 |
+| AMD Ryzen 9 5950X (AVX2), Linux | glibc 2.39 | **1.40x** | 40 | 10 | 0 |
+
+Some examples, as a multiple of the system library's speed:
+
+| Workload | M5 Pro, macOS | M5 Pro, Linux | Neoverse N3 | Xeon 8481C | EPYC 9B45 | Ryzen 5950X |
+| --- | --- | --- | --- | --- | --- | --- |
+| `memmem`, no match | 8.4x | 3.9x | 3.4x | 7.5x | 7.2x | 3.3x |
+| `strstr`, no match | 6.4x | 5.1x | 4.0x | 2.1x | 2.0x | 4.7x |
+| `memchr`, match found | 3.4x | 3.7x | 3.0x | 1.4x | 1.3x | 2.1–2.2x |
+| `memset` | 2.2x | 1.3x | 1.3x | 1.2x | 1.1x | 1.4–1.5x |
+| `memcpy` | 1.6x | 1.4x | 1.0x | 1.4x | 1.3x | 1.4–1.5x |
+
+Searches gain the most. Some simple functions only match glibc on some machines, such as `memcpy` on the Neoverse N3.
+
+There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the program reads the memory straight afterwards. `strchrnul` ties there when it finds a match, but single runs ranged from 0.78x to 1.27x, because both libraries switch between two speeds from run to run.
+
+<details>
+<summary>How we measured</summary>
+
+- The averages are geometric means across 50 workloads. On macOS there are 46, because the benchmark compares `memrchr` and `strchrnul` only on Linux.
+- All figures are for the default build, which chooses its x86-64 code when the program starts.
+- Except on the Ryzen, the figures are medians of seven runs. One of the seven runs in Docker was noisy and recorded four losses, all in `strcmp` and `strncmp`. The other six recorded none.
+- The Xeon, EPYC and Neoverse machines are Google Cloud virtual machines (`c3`, `c4d` and `n4a`), with the benchmark pinned to one core.
+- The Xeon figures were taken just before a small change to the AVX-512 `strchrnul`.
+- Building for one CPU level made little difference to the average: 1.43x on the EPYC with `x86-64-v4`, and 1.39x on the Ryzen with `x86-64-v3`.
+- We have not yet measured the current code on older Intel servers (Skylake to Ice Lake), or on Intel chips without AVX-512.
+
+</details>
+
+Measure it on your own machine:
+
+```sh
+cargo bench --bench vs_glibc -- --fleet   # mixed sizes, about 4 seconds
+cargo bench --bench vs_glibc              # adds fixed sizes, about 15 seconds
+```
+
+## Build options
+
+| Option | Use it to |
+| --- | --- |
+| `--features c-abi` | Export all 23 functions under their standard C names |
+| `--features mte-safe` | Run on Arm systems that use the Memory Tagging Extension (MTE) |
+| `RUSTFLAGS="-C target-cpu=x86-64-v3"` | Always use AVX2, with no CPU check. The CPU must support it |
+| `RUSTFLAGS="-C target-cpu=x86-64-v4"` | Always use AVX-512, with no CPU check. The CPU must support it |
+
+## Safety and testing
+
+Rust cannot check assembly for memory errors, so the tests do that work:
+
+- **Correct results:** every function is compared with the system C library, or with a simple reference version, across many sizes, alignments and random inputs.
+- **No stray access:** buffers sit against protected memory pages, and marker bytes around each destination reveal writes outside it.
+- **No worst-case slowdown:** `strstr` and `memmem` switch to a linear-time search when the input is hostile.
+- **No hidden libc calls:** `scripts/check_no_libc.sh` fails if a release build refers to any C library function.
+
+Miri and the address, hardware-address and memory sanitizers work without setup. Under these tools, faststrings switches to its portable Rust code.
+
+Run the checks yourself:
+
+```sh
+cargo test --release
+cargo test --release --features mte-safe
+cargo test --release --all-features
+scripts/check_no_libc.sh
+```
+
+## Technical details
+
+**Choosing the code for the CPU**
+
+- **Linux with glibc:** the loader picks the best x86-64 version of each function once, at startup (ELF IFUNC). Calls then carry no extra dispatch cost. SVE copies on Arm are chosen the same way.
+- **Other x86-64 systems:** a short jump picks the version on each call.
+- **Kernel targets without SSE2 or NEON:** the portable Rust code is used.
+
+**Security and kernel use**
+
+- Every assembly function starts with a valid branch target: `endbr64` for Intel CET, or `bti c` for Arm BTI.
+- The x86-64 code does not use the red zone, so it works in kernels built with `-mno-red-zone`. As with any SIMD code, a kernel must save the vector registers first.
+- `memcpy`, `memmove`, `memset`, `memcmp` and `memmem` never touch a byte outside their buffers. The other functions may read past the end of a string, but never into a memory page that the C rules do not already allow them to reach.
+
+The reasons behind each design choice, with measurements, are in comments beside the code in `src/arch`.
 
 ## License
 
-Dual-licensed under either MIT or Apache-2.0, at your option.
+Use faststrings under either the MIT or the Apache-2.0 license, whichever you prefer.

@@ -7,9 +7,24 @@
 //! - `33..=512B` (shared with `memmove` via `copy_33_512!`): 2x `ymm` for `33..=64B`, then 2x /
 //!   4x / 8x `zmm` for `65..=128B` (P85) / `129..=256B` (P90) / `257..=512B`, with no loop.
 //! - Plain stores only, short ones tail-first / head-last (see the module docs).
-//! - `> 512B`: 64B-aligned-destination 256B/iter `vmovdqu64`/`vmovdqa64` loop with zero-overlap
-//!   exact 128B+64B remainder for 1024B/4096B; for `n >= NT_MEMCPY_THRESHOLD` (derived once from
-//!   CPUID LLC size), switches to a 64B-aligned 256B/iter `vmovntdq` + `sfence` streaming loop.
+//! - `> 512B`: 64B-aligned-destination 256B/iter `vmovdqu64`/`vmovdqa64` loop with a branchless
+//!   256B tail; for `n >= NT_MEMCPY_THRESHOLD` (derived once from CPUID LLC size), switches to a
+//!   64B-aligned 256B/iter `vmovntdq` + `sfence` streaming loop.
+//!
+//! The bulk tail used to branch twice on how much was left, which mispredicts on mixed sizes.
+//! `vs_glibc` "MIXED 257..=1024B", ns per call:
+//!
+//! | CPU            | Old   | New   | glibc 2.39 |
+//! | -------------- | ----- | ----- | ---------- |
+//! | Zen 5          | 12.95 | 10.54 | 10.53      |
+//! | Emerald Rapids | 11.72 | 9.64  | 9.91       |
+//! | Zen 4          | 16.34 | 14.94 | 15.20      |
+//!
+//! - Cost: when the branches are predictable, always storing four vectors is slower. Repeated fixed
+//!   sizes above 512B lose 1-9% at most sizes. The worst is unaligned 576B: 4.85 -> 5.49 on Zen 5,
+//!   4.88 -> 5.59 on Emerald Rapids and 8.10 -> 10.04 on Zen 4.
+//! - Rejected: loading the last 256B after the loop. On the same trace it takes 10.69 on Zen 5, 9.61
+//!   on Emerald Rapids and 15.47 on Zen 4.
 
 use core::arch::naked_asm;
 
@@ -74,6 +89,12 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "lea r8, [rdi + rdx]",
         "lea r9, [rsi + rdx]",
         "vmovdqu64 zmm16, zmmword ptr [rsi]",
+        // Load the last 256 bytes up front (in bounds, `n > 512`), as `memmove` does, so the tail
+        // stores do not wait for loads issued only after the loop exit resolves.
+        "vmovdqu64 zmm20, zmmword ptr [r9 - 256]",
+        "vmovdqu64 zmm21, zmmword ptr [r9 - 192]",
+        "vmovdqu64 zmm22, zmmword ptr [r9 - 128]",
+        "vmovdqu64 zmm23, zmmword ptr [r9 - 64]",
         "vmovdqu64 zmmword ptr [rdi], zmm16",
         "sub rsi, rdi",
         "add rdi, 64",
@@ -95,21 +116,12 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "add rdi, 256",
         "sub rcx, 256",
         "ja 51b",
-        // Remaining `rem = rcx + 256` in `1..=256` (`192` for aligned 1024/4096B -> zero overlap!).
-        "add rcx, 128",
-        "jle 53f",
-        "vmovdqu64 zmm16, zmmword ptr [rsi]",
-        "vmovdqu64 zmm17, zmmword ptr [rsi + 64]",
-        "vmovdqa64 zmmword ptr [rdi], zmm16",
-        "vmovdqa64 zmmword ptr [rdi + 64], zmm17",
-        "sub rcx, 64",
-        "jle 54f",
-        "53:",
-        "vmovdqu64 zmm16, zmmword ptr [r9 - 128]",
-        "vmovdqu64 zmmword ptr [r8 - 128], zmm16",
-        "54:",
-        "vmovdqu64 zmm17, zmmword ptr [r9 - 64]",
-        "vmovdqu64 zmmword ptr [r8 - 64], zmm17",
+        // 1..=256 bytes left: always store the last 256 bytes. Branching on how many of the four
+        // vectors are needed mispredicts on mixed sizes.
+        "vmovdqu64 zmmword ptr [r8 - 256], zmm20",
+        "vmovdqu64 zmmword ptr [r8 - 192], zmm21",
+        "vmovdqu64 zmmword ptr [r8 - 128], zmm22",
+        "vmovdqu64 zmmword ptr [r8 - 64], zmm23",
         "ret",
         // Non-temporal path (`rdx >= NT_MEMCPY_THRESHOLD`, or `rcx == 0` cold init).
         ".p2align 4",

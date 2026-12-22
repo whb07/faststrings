@@ -142,6 +142,7 @@ There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the 
 - On the EPYC, `strchrnul` ties when it finds a match, but single runs ranged from 0.78x to 1.27x: both libraries switch between two speeds from run to run.
 - The Xeon, EPYC and Neoverse machines are Google Cloud virtual machines (`c3`, `c4d` and `n4a`), with the benchmark pinned to one core.
 - The Xeon figures were taken just before small changes to the AVX-512 `strchrnul`, `memchr` and `memrchr`.
+- The Xeon and EPYC figures predate version 0.1.1, which made the AVX-512 `memcpy` about 2% faster on this mix.
 - Building for one CPU level made little difference to the average: 1.43x on the EPYC with `x86-64-v4`, and 1.39x on the Ryzen with `x86-64-v3`.
 - We have not yet measured the current code on older Intel servers (Skylake to Ice Lake), or on Intel chips without AVX-512.
 

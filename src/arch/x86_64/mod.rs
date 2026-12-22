@@ -10,9 +10,13 @@
 //! - When compiled with `--cfg faststrings_force_sse2`: exports the baseline SSE2
 //!   naked-assembly kernels directly (used to verify the fallback path in CI/tests).
 //! - Generic `x86_64` builds: detect AVX-512 (`x86-64-v4`) and AVX2 + SSE4.2 + BMI1 + LZCNT (with
-//!   OSXSAVE/XGETBV) once via CPUID, cache the tier in a relaxed `AtomicI8` (`2` = AVX-512, `1` = AVX2,
-//!   `-1` = SSE2), and dispatch via a zero-frame `#[unsafe(naked)]` tail-jump stub (one byte
-//!   compare plus up to three conditional jumps) on the hot path, with 32-byte section alignment.
+//!   OSXSAVE/XGETBV) once via CPUID and cache the tier in a byte (`2` = AVX-512, `1` = AVX2,
+//!   `-1` = SSE2):
+//!   - Linux with glibc: every routine is an ELF IFUNC, bound to its kernel once by the loader, so
+//!     calls carry no dispatch cost.
+//!   - Elsewhere (musl has no IFUNC support), or with `--cfg faststrings_force_stubs`: every routine
+//!     is a zero-frame `#[unsafe(naked)]` tail-jump stub (one byte compare plus up to three
+//!     conditional jumps).
 
 // Centralize native `target_feature` tier predicates so compile-time gating tracks `rustc`'s
 // actual enabled features (including `cargo rustc -- -C target-feature=...` and non-Cargo builds).
@@ -293,9 +297,8 @@ pub use backend::{
 cfg_x86_tier! {
 generic =>
 mod dispatch {
-    use core::arch::x86_64::{__cpuid, __cpuid_count};
-    use core::arch::{asm, naked_asm};
-    use core::sync::atomic::{AtomicI8, Ordering};
+    use core::arch::naked_asm;
+    use core::sync::atomic::AtomicI8;
 
     use super::{avx2, avx512, sse2};
 
@@ -303,74 +306,83 @@ mod dispatch {
     /// `1` = AVX2 + SSE4.2 + BMI1 + LZCNT + OS YMM state, `-1` = SSE2 fallback.
     static CPU_TIER: AtomicI8 = AtomicI8::new(0);
 
-    #[cold]
-    #[inline(never)]
-    #[allow(unused_unsafe)]
-    pub(super) fn probe_cpu_tier() -> i8 {
-        // ECX bit 20 = SSE4.2 (`vpcmpistri`), bit 27 = OSXSAVE, bit 28 = AVX.
-        const SSE42_OSXSAVE_AVX: u32 = (1 << 20) | (1 << 27) | (1 << 28);
-        const XCR0_SSE_AVX: u32 = 0x6;
-        // XMM (1) + YMM (2) + opmask (5) + ZMM_Hi256 (6) + Hi16_ZMM (7).
-        const XCR0_AVX512: u32 = 0xE6;
-        // BMI1 (3) + AVX2 (5).
-        const AVX2_BMI1_EBX: u32 = (1 << 3) | (1 << 5);
-        // CPUID.8000_0001h:ECX bit 5. Without it `lzcnt` silently executes as `bsr`.
-        const LZCNT_BIT: u32 = 1 << 5;
-        // On top of the AVX2 tier: BMI2 (8) + AVX512F (16) + AVX512DQ (17) + AVX512BW (30) + AVX512VL (31).
-        const AVX512_EBX: u32 = (1 << 8) | (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31);
-
-        // SAFETY: CPUID is architecturally guaranteed on all x86_64 CPUs.
-        if unsafe { __cpuid(0) }.eax < 7 {
-            return -1;
-        }
-        if (unsafe { __cpuid(1) }.ecx & SSE42_OSXSAVE_AVX) != SSE42_OSXSAVE_AVX {
-            return -1;
-        }
-        // XGETBV(0): verify OS saves XMM/YMM (and optionally opmask/ZMM) state.
-        let xcr0_lo: u32;
-        // SAFETY: OSXSAVE is set in CPUID.1:ECX[27], so XGETBV(0) is valid.
-        unsafe {
-            asm!(
-                "xgetbv",
-                in("ecx") 0u32,
-                lateout("eax") xcr0_lo,
-                lateout("edx") _,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        if (xcr0_lo & XCR0_SSE_AVX) != XCR0_SSE_AVX {
-            return -1;
-        }
-        let ebx7 = unsafe { __cpuid_count(7, 0) }.ebx;
-        if (ebx7 & AVX2_BMI1_EBX) != AVX2_BMI1_EBX {
-            return -1;
-        }
-        if unsafe { __cpuid(0x8000_0000) }.eax < 0x8000_0001
-            || (unsafe { __cpuid(0x8000_0001) }.ecx & LZCNT_BIT) == 0
-        {
-            return -1;
-        }
-        if (xcr0_lo & XCR0_AVX512) == XCR0_AVX512 && (ebx7 & AVX512_EBX) == AVX512_EBX {
-            2
-        } else {
-            1
-        }
+    /// Detects the tier (`2`, `1` or `-1`, see [`CPU_TIER`]) via CPUID and XGETBV.
+    ///
+    /// Assembly because IFUNC resolvers call it while the loader is still applying relocations (and,
+    /// in static executables, before TLS exists), where compiler-inserted calls or stack-protector
+    /// reads would crash. Clobbers only `rax`, `rcx`, `rdx`, `r8`, `r9`, `r10` and flags, which the
+    /// dispatch stubs rely on, and needs no stack alignment.
+    #[unsafe(naked)]
+    pub(super) extern "C" fn probe_cpu_tier() -> i8 {
+        naked_asm!(
+            "endbr64",
+            "mov r8, rbx", // CPUID overwrites callee-saved `rbx`.
+            "xor eax, eax",
+            "cpuid",
+            "cmp eax, 7",
+            "jb 8f",
+            "mov eax, 1",
+            "cpuid",
+            "not ecx",
+            "test ecx, {sse42_osxsave_avx}",
+            "jnz 8f",
+            // OSXSAVE is set, so XGETBV(0) is valid: which register state does the OS save?
+            "xor ecx, ecx",
+            "xgetbv",
+            "mov r9d, eax",
+            "not r9d",
+            "test r9d, {xcr0_avx}",
+            "jnz 8f",
+            "mov eax, 7",
+            "xor ecx, ecx",
+            "cpuid",
+            "mov r10d, ebx",
+            "not r10d",
+            "test r10d, {avx2_bmi1}",
+            "jnz 8f",
+            "mov eax, 0x80000000",
+            "cpuid",
+            "cmp eax, 0x80000001",
+            "jb 8f",
+            "mov eax, 0x80000001",
+            "cpuid",
+            "test ecx, {lzcnt}",
+            "jz 8f",
+            "mov eax, 1",
+            "test r9d, {xcr0_avx512}",
+            "jnz 9f",
+            "test r10d, {avx512}",
+            "jnz 9f",
+            "mov eax, 2",
+            "jmp 9f",
+            "8:",
+            "mov eax, -1",
+            "9:",
+            "mov rbx, r8",
+            "ret",
+            // CPUID.1:ECX: SSE4.2 (20, `vpcmpistri`), OSXSAVE (27), AVX (28).
+            sse42_osxsave_avx = const (1u32 << 20) | (1 << 27) | (1 << 28),
+            // XCR0: XMM (1) + YMM (2).
+            xcr0_avx = const 0x6u32,
+            // XCR0: the above + opmask (5) + ZMM_Hi256 (6) + Hi16_ZMM (7).
+            xcr0_avx512 = const 0xE6u32,
+            // CPUID.7.0:EBX: BMI1 (3) + AVX2 (5).
+            avx2_bmi1 = const (1u32 << 3) | (1 << 5),
+            // CPUID.7.0:EBX: BMI2 (8) + AVX512F (16) + AVX512DQ (17) + AVX512BW (30) + AVX512VL (31).
+            avx512 = const (1u32 << 8) | (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31),
+            // CPUID.8000_0001h:ECX: LZCNT (5). Without it `lzcnt` silently executes as `bsr`.
+            lzcnt = const 1u32 << 5,
+        )
     }
 
-    /// One-time cold path of every stub: probe once and publish the tier (the stub re-reads it).
-    #[cold]
-    #[inline(never)]
-    extern "C" fn detect_cpu_tier() {
-        CPU_TIER.store(probe_cpu_tier(), Ordering::Relaxed);
-    }
-
-    // Zero-frame runtime dispatch stubs (all <= 64B, fitting in one cache line), bound to a tier
-    // byte (`$state`) and its one-time `$detect` function.
-    // `cmp state, 1; jg avx512; je avx2; jae sse2`: a single byte compare separates all four
-    // states (`2` -> `jg`, `1` -> `je`, `-1`/`0xff` -> `jae` since unsigned `255 >= 1`, `0` ->
-    // falls through with `CF=1` to one-time `detect`).
+    /// Zero-frame runtime dispatch stub (<= 64B, within one cache line), bound to a tier byte.
+    ///
+    /// `cmp state, 1; jg avx512; je avx2; jae sse2`: a single byte compare separates all four
+    /// states (`2` -> `jg`, `1` -> `je`, `-1`/`0xff` -> `jae` since unsigned `255 >= 1`, `0` ->
+    /// falls through with `CF=1` to the one-time probe, which leaves `rdi` and `rsi` alone).
+    #[cfg(any(test, faststrings_force_stubs, not(all(target_os = "linux", target_env = "gnu"))))]
     macro_rules! dispatch_stub {
-        ($state:path, $detect:path; $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
+        ($state:path; $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
             $(#[$meta])*
             #[unsafe(naked)]
             pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
@@ -381,75 +393,109 @@ mod dispatch {
                     "jg {avx512_fn}",
                     "je {avx2_fn}",
                     "jae {sse2_fn}",
-                    "push rdi",
-                    "push rsi",
                     "push rdx",
                     "push rcx",
-                    "sub rsp, 8",
-                    "call {detect}",
-                    "add rsp, 8",
+                    "call {probe}",
+                    "mov byte ptr [rip + {state}], al",
                     "pop rcx",
                     "pop rdx",
-                    "pop rsi",
-                    "pop rdi",
                     "jmp 0b",
                     ".p2align 5",
                     state = sym $state,
                     avx512_fn = sym avx512::$name,
                     avx2_fn = sym avx2::$name,
                     sse2_fn = sym sse2::$name,
-                    detect = sym $detect,
+                    probe = sym probe_cpu_tier,
                 )
             }
         };
     }
 
-    /// Expands one stub per exported routine, bound to the given tier byte and detect function.
-    macro_rules! dispatch_stubs {
-        ($state:path, $detect:path) => {
-            dispatch_stub!($state, $detect; memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!($state, $detect; memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
-            dispatch_stub!($state, $detect; memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!($state, $detect; memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
-            dispatch_stub!($state, $detect; #[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-            dispatch_stub!($state, $detect; #[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-            dispatch_stub!($state, $detect; #[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-            dispatch_stub!($state, $detect; #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
-            dispatch_stub!($state, $detect; #[must_use] strlen(_s: *const u8) -> usize);
-            dispatch_stub!($state, $detect; #[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
-            dispatch_stub!($state, $detect; #[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
-            dispatch_stub!($state, $detect; #[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
-            dispatch_stub!($state, $detect; #[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
-            dispatch_stub!($state, $detect; #[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
-            dispatch_stub!($state, $detect; #[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
-            dispatch_stub!($state, $detect; #[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-            dispatch_stub!($state, $detect; strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-            dispatch_stub!($state, $detect; stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-            dispatch_stub!($state, $detect; strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!($state, $detect; stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            dispatch_stub!($state, $detect; #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
-            dispatch_stub!($state, $detect; #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
-            dispatch_stub!($state, $detect; #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
+    /// ELF IFUNC: the body is not the routine but its resolver, which the dynamic loader (or static
+    /// glibc startup) runs once while applying relocations. It returns the kernel's address, and
+    /// every call goes straight there. The first resolver to run probes the CPU for all of them.
+    ///
+    /// rustc emits `.type <symbol>, @function` for a naked function; the assembler merges the
+    /// resolver's `.type` directive into `STT_GNU_IFUNC`. Only PC-relative addresses are allowed
+    /// here, because other relocations may not have been applied yet.
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(faststrings_force_stubs)))]
+    macro_rules! ifunc_resolver {
+        ($state:path; $(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
+            $(#[$meta])*
+            #[unsafe(naked)]
+            pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
+                naked_asm!(
+                    "endbr64",
+                    ".type {this}, @gnu_indirect_function",
+                    "mov al, byte ptr [rip + {state}]",
+                    "test al, al",
+                    "jnz 2f",
+                    "call {probe}",
+                    "mov byte ptr [rip + {state}], al",
+                    "2:",
+                    "cmp al, 1",
+                    "lea rax, [rip + {sse2_fn}]",
+                    "lea rcx, [rip + {avx2_fn}]",
+                    "lea rdx, [rip + {avx512_fn}]",
+                    "cmove rax, rcx",
+                    "cmovg rax, rdx",
+                    "ret",
+                    this = sym $name,
+                    state = sym $state,
+                    avx512_fn = sym avx512::$name,
+                    avx2_fn = sym avx2::$name,
+                    sse2_fn = sym sse2::$name,
+                    probe = sym probe_cpu_tier,
+                )
+            }
         };
     }
 
-    dispatch_stubs!(CPU_TIER, detect_cpu_tier);
+    /// Expands `$define` (`dispatch_stub` or `ifunc_resolver`) once per exported routine, bound to
+    /// the given tier byte.
+    macro_rules! dispatched_routines {
+        ($define:ident, $state:path) => {
+            $define!($state; memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            $define!($state; memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
+            $define!($state; memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            $define!($state; memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
+            $define!($state; #[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+            $define!($state; #[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+            $define!($state; #[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+            $define!($state; #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
+            $define!($state; #[must_use] strlen(_s: *const u8) -> usize);
+            $define!($state; #[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
+            $define!($state; #[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
+            $define!($state; #[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
+            $define!($state; #[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
+            $define!($state; #[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
+            $define!($state; #[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
+            $define!($state; #[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+            $define!($state; strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+            $define!($state; stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+            $define!($state; strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            $define!($state; stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+            $define!($state; #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
+            $define!($state; #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
+            $define!($state; #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
+        };
+    }
 
-    /// Test-only copies of the stubs bound to their own tier byte, so tests can force every tier
-    /// and cold init without touching the process-wide `CPU_TIER` that every other test (and,
-    /// under `c-abi`, the test harness itself) dispatches through.
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(faststrings_force_stubs)))]
+    dispatched_routines!(ifunc_resolver, CPU_TIER);
+    #[cfg(any(faststrings_force_stubs, not(all(target_os = "linux", target_env = "gnu"))))]
+    dispatched_routines!(dispatch_stub, CPU_TIER);
+
+    /// Test-only stubs bound to their own tier byte, so tests can force every tier and cold init
+    /// without touching the process-wide `CPU_TIER` (and cover the stubs in IFUNC builds too).
     #[cfg(test)]
     pub(super) mod test_stubs {
         use core::arch::naked_asm;
         use core::sync::atomic::{AtomicI8, Ordering};
 
-        use super::{avx2, avx512, sse2};
+        use super::{avx2, avx512, probe_cpu_tier, sse2};
 
         static TEST_TIER: AtomicI8 = AtomicI8::new(0);
-
-        extern "C" fn detect() {
-            TEST_TIER.store(super::probe_cpu_tier(), Ordering::Relaxed);
-        }
 
         pub(crate) fn set_tier(tier: i8) {
             TEST_TIER.store(tier, Ordering::Relaxed);
@@ -459,7 +505,7 @@ mod dispatch {
             TEST_TIER.load(Ordering::Relaxed)
         }
 
-        dispatch_stubs!(TEST_TIER, detect);
+        dispatched_routines!(dispatch_stub, TEST_TIER);
     }
 }
 }
@@ -977,6 +1023,22 @@ mod tests {
 
     cfg_x86_tier! {
         generic =>
+        /// The hand-written probe must agree with `std`'s own CPUID + XGETBV detection.
+        #[test]
+        fn probe_matches_std_feature_detection() {
+            use std::is_x86_feature_detected as has;
+
+            let avx2 = has!("avx2") && has!("sse4.2") && has!("bmi1") && has!("lzcnt");
+            let avx512 = avx2
+                && has!("avx512f")
+                && has!("avx512bw")
+                && has!("avx512vl")
+                && has!("avx512dq")
+                && has!("bmi2");
+            let expected = if avx512 { 2 } else if avx2 { 1 } else { -1 };
+            assert_eq!(super::dispatch::probe_cpu_tier(), expected);
+        }
+
         /// Runs the full backend sweeps through test copies of the dispatch stubs (bound to their
         /// own tier byte, so the process-wide `CPU_TIER` is never touched): warm at every
         /// reachable tier, where calls must never re-run detection, then cold, where every call

@@ -33,7 +33,7 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "csel x4, x3, x4, hs", // max(a & 0xfff, b & 0xfff)
         "cmp x4, #0xfc0",
         "b.hi 80f",
-        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~73% of fleet) —
+        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B —
         // fall-through + branchless `idx < n` clamp!
         "ldr q0, [x0]",
         "ldr q1, [x1]",

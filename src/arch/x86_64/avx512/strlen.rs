@@ -20,7 +20,7 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..63 (~78% of fleet calls), zero `vzeroupper`.
+        // Tier 1: bytes 0..63, zero `vzeroupper`.
         "vpcmpeqb k0, zmm16, zmmword ptr [rdi]",
         "kmovq rax, k0",
         "test rax, rax",

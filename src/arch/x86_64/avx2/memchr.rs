@@ -29,7 +29,7 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~73% of fleet calls) — falls straight through on hit!
+        // Tier 1: bytes 0..31 — falls straight through on hit!
         "vpcmpeqb ymm1, ymm0, ymmword ptr [rdi]",
         "vpmovmskb eax, ymm1",
         "test eax, eax",

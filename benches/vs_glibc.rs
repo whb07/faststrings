@@ -1,5 +1,4 @@
-//! Apples-to-apples benchmark (~15s full suite, ~4s `--fleet`)
-//! comparing `faststrings` against system libc (`glibc` on Linux, `libSystem` on macOS) across:
+//! Benchmarks `faststrings` against system libc (`glibc` on Linux, `libSystem` on macOS) across:
 //! 1. Realistic mixed-size fleet traces sampled from the empirical P50/P80/P85/P90/tail curve and
 //!    replayed in a non-repeating order (stresses branch predictor & icache with varied sizes and
 //!    alignments).

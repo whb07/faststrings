@@ -4,8 +4,10 @@
 //! detected by `build.rs` as `cfg(faststrings_sanitizer)`) to [`crate::portable`] so Miri
 //! and `ASan` work cleanly out of the box on both stable and nightly Rust.
 //!
-//! "Fleet" percentages and P50/P80/P85/P90 in kernel comments refer to the size distribution of
-//! `sample_fleet_size` in `benches/vs_glibc.rs`.
+//! "Fleet" in kernel comments is the size distribution the benchmark samples (`sample_fleet_size` in
+//! `benches/vs_glibc.rs`): 50% of calls are at most 16B, 73% below 32B, 75% at most 32B, 78% below
+//! 64B, 85% at most 128B and 90% at most 256B. P50, P80, P85 and P90 name the classes `8..=16B`,
+//! `24..=32B`, `64..=128B` and `128..=256B`.
 
 /// Final template piece of every naked kernel: raises the alignment of the kernel's own
 /// function section (`.text.<symbol>`) to 64 bytes, so its entry instruction (`endbr64` /

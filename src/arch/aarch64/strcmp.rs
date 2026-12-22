@@ -30,7 +30,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "csel x4, x3, x2, lo", // max(a & 0xfff, b & 0xfff)
         "cmp x4, #0xfc0",
         "b.hi 80f",
-        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~73% of fleet) —
+        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B —
         // falls straight through on diff/NUL!
         // `orn(cmeq(a, 0), cmeq(a, b))` == `(a == 0) | (a != b)` in 2 NEON cycles!
         "ldr q0, [x0]",

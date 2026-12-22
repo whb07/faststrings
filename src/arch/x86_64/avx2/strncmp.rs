@@ -34,7 +34,7 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "cmovb eax, ecx",
         "cmp eax, 0xf80",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~73% of fleet calls) — fall-through + branchless bound clamp!
+        // Tier 1: bytes 0..31 — fall-through + branchless bound clamp!
         "vmovdqu ymm1, ymmword ptr [rdi]",
         "vpcmpeqb ymm2, ymm1, ymmword ptr [rsi]",
         "vpcmpeqb ymm3, ymm1, ymm0",

@@ -24,7 +24,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "and ecx, 0xfff",
         "cmp ecx, 0xfe0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~73% of fleet calls) — falls straight through on hit!
+        // Tier 1: bytes 0..31 — falls straight through on hit!
         "vpcmpeqb ymm1, ymm0, ymmword ptr [rdi]",
         "vpmovmskb eax, ymm1",
         "test eax, eax",

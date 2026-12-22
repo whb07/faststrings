@@ -22,7 +22,7 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "and x2, x0, #0xfff",
         "cmp x2, #0xfc0",
         "b.hi 80f",
-        // Tier 1: One-shot 32-byte unaligned NEON scan covering ALL 0..31B (~73% of fleet)
+        // Tier 1: One-shot 32-byte unaligned NEON scan covering ALL 0..31B
         // with ZERO internal branches between 0..15 and 16..31.
         "ldr q0, [x0]",
         "ldr q1, [x0, #16]",

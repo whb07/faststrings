@@ -131,7 +131,7 @@ Some examples, as a multiple of the system library's speed:
 
 Searches gain the most. Some simple functions only match glibc on some machines, such as `memcpy` on the Neoverse N3.
 
-There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the program reads the memory straight afterwards. `strchrnul` ties there when it finds a match, but single runs ranged from 0.78x to 1.27x, because both libraries switch between two speeds from run to run.
+There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the program reads the memory straight afterwards.
 
 <details>
 <summary>How we measured</summary>
@@ -139,6 +139,7 @@ There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the 
 - The averages are geometric means across 50 workloads. On macOS there are 46, because the benchmark compares `memrchr` and `strchrnul` only on Linux.
 - All figures are for the default build, which chooses its x86-64 code when the program starts.
 - Except on the Ryzen, the figures are medians of seven runs. One of the seven runs in Docker was noisy and recorded four losses, all in `strcmp` and `strncmp`. The other six recorded none.
+- On the EPYC, `strchrnul` ties when it finds a match, but single runs ranged from 0.78x to 1.27x: both libraries switch between two speeds from run to run.
 - The Xeon, EPYC and Neoverse machines are Google Cloud virtual machines (`c3`, `c4d` and `n4a`), with the benchmark pinned to one core.
 - The Xeon figures were taken just before small changes to the AVX-512 `strchrnul`, `memchr` and `memrchr`.
 - Building for one CPU level made little difference to the average: 1.43x on the EPYC with `x86-64-v4`, and 1.39x on the Ryzen with `x86-64-v3`.

@@ -28,7 +28,7 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "or eax, ecx",
         "test eax, 0x1000",
         "jne 80f",
-        // Tier 1: bytes 0..31 (~73% of fleet calls) — 32B YMM + single-mask `inc` + branchless clamp.
+        // Tier 1: bytes 0..31 — 32B YMM + single-mask `inc` + branchless clamp.
         "vmovdqu64 ymm16, ymmword ptr [rdi]",
         "vptestmb k2, ymm16, ymm16",
         "vpcmpeqb k1{{k2}}, ymm16, ymmword ptr [rsi]",

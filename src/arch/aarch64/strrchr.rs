@@ -26,7 +26,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "movi v28.16b, #0x33",
         "cmp x2, #0xfc0",
         "b.hi 80f",
-        // Tier 1: One-shot 32-byte unaligned branchless NEON scan covering ALL 0..31B (~73% of fleet).
+        // Tier 1: One-shot 32-byte unaligned branchless NEON scan covering ALL 0..31B.
         "ldr q1, [x0]",
         "ldr q2, [x0, #16]",
         "cmeq v3.16b, v1.16b, #0",

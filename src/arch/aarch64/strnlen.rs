@@ -25,7 +25,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "and x2, x0, #0xfff",
         "cmp x2, #0xfc0",
         "b.hi 80f",
-        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~73% of fleet).
+        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B.
         "ldr q0, [x0]",
         "ldr q1, [x0, #16]",
         "cmeq v2.16b, v0.16b, #0",

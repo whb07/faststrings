@@ -29,7 +29,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "cmovb eax, ecx",
         "cmp eax, 0xf80",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~73% of fleet calls) — falls straight through on diff/NUL!
+        // Tier 1: bytes 0..31 — falls straight through on diff/NUL!
         "vmovdqu ymm1, ymmword ptr [rdi]",
         "vpcmpeqb ymm2, ymm1, ymmword ptr [rsi]",
         "vpcmpeqb ymm3, ymm1, ymm0",

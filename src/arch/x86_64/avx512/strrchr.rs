@@ -22,7 +22,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..63 (~78% of fleet calls), zero `vzeroupper`.
+        // Tier 1: bytes 0..63, zero `vzeroupper`.
         "vmovdqu64 zmm17, zmmword ptr [rdi]",
         "vpcmpeqb k2, zmm17, zmm16",
         "vpcmpeqb k1, zmm17, zmm22",

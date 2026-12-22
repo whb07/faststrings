@@ -12,8 +12,7 @@ categories = ["no-std", "algorithms"]
 default = []
 # Export C ABI drop-in symbols for all 23 `<string.h>` / POSIX / GNU routines.
 c-abi = []
-# On AArch64, restrict the scans of all string routines, memchr, memrchr and memccpy to
-# 16-byte-aligned loads so they never cross an Arm MTE 16-byte memory tagging granule.
+# AArch64: scan with 16-byte-aligned loads only, for Arm MTE. See the crate docs.
 mte-safe = []
 
 [dependencies]

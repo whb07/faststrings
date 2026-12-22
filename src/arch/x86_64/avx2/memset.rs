@@ -22,7 +22,7 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "mov rax, rdi",
         "cmp rdx, 32",
         "ja 20f",
-        // <= 32 bytes (~75% of fleet calls): 100% GPR, zero YMM, zero `vzeroupper`.
+        // <= 32 bytes: 100% GPR, zero YMM, zero `vzeroupper`.
         "movzx ecx, sil",
         "movabs r8, 0x0101010101010101",
         "imul rcx, r8",

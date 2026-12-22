@@ -4,7 +4,10 @@
 //! - `n == 0` returns null immediately without dereferencing `s`.
 //! - Tier 1 (last 32B): one-shot page-safe 32B EVEX reverse scan (`((s + n - 1) & 0xfe0) != 0`)
 //!   with branchless `bsr` + `cmovb` bounds clamp — resolves ALL hits in the last 32 bytes
-//!   regardless of `n` with zero size-class branches and zero 64B cache-line splits.
+//!   regardless of `n` with zero size-class branches and zero 64B cache-line splits. Entry to `ret`
+//!   fits in one 64B cache line (63 bytes) because the page-cross branch goes through the stub at
+//!   `81:`. At 67 bytes a fleet hit cost a cycle more on Zen 5 (2.44 vs 2.20 ns, averaged over six
+//!   placements). In `vs_glibc` builds: 2.21 -> 2.17 (v4 2.36 -> 2.21). Misses are level.
 //! - Tier 2 (`33..=256B`): strictly in-bounds 32B (`33..=64B`), parallel 2x 64B (`65..=128B`),
 //!   and parallel 4x 64B (`129..=256B`) ZMM checks (no loop below 257B).
 //! - Tier 3 (`> 256B`): 64B-aligned 256B/iter reverse 4x `vpcmpeqb k1..k4` + `2x korq` +
@@ -26,7 +29,7 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "vpbroadcastb zmm16, esi",
         "lea eax, [r8 - 1]",
         "test eax, 0xfe0",
-        "je 80f",
+        "je 81f",
         // Tier 1: one-shot 32B reverse scan resolving EVERY hit in `[n - 32 .. n)` (any `n`)
         // with zero size-class branches and branchless `< s` clamp for `n < 32`.
         "vpcmpeqb k0, ymm16, ymmword ptr [r8 - 32]",
@@ -39,6 +42,8 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "cmp rax, rdi",
         "cmovb rax, rcx",
         "ret",
+        "81:",
+        "jmp 80f",
         "18:",
         "xor eax, eax",
         "ret",

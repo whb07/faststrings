@@ -3,7 +3,8 @@
 //! Uses `#[unsafe(naked)]` with `ymm16`, `zmm16..zmm21`, and `k0..k6` only (zero `vzeroupper`):
 //! - Tier 1 (`0..31B`, ~73% of fleet): exact `((a ^ (a+31)) | (b ^ (b+31))) & 0x1000` page
 //!   check (halves cold rate and 64B cache-line splits vs 64B ZMM) + single-mask `vptestmb` +
-//!   `vpcmpeqb{k2}` + `kmovd` + `inc` (1 Port 0 opmask op instead of 3).
+//!   `vpcmpeqb{k2}` + `kmovd` + `inc` (1 Port 0 opmask op instead of 3). Entry to `ret` is 68 bytes;
+//!   fitting it in one 64B cache line, which helps `memchr`, changed nothing on Zen 5.
 //! - Tier 2 (`32..287B`): one exact page check, then one fused 256B check resolved without branches.
 //! - Tier 3 (`>= 288B`): aligns `a` forward to 256B (`256 | 4096`) and runs a 256B/iter
 //!   masked-`vpcmpeqb` + `vpminub` + `vptestmb k0{k4}` + `kortestq` loop. At a page edge one

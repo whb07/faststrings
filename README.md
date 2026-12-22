@@ -140,7 +140,7 @@ There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the 
 - All figures are for the default build, which chooses its x86-64 code when the program starts.
 - Except on the Ryzen, the figures are medians of seven runs. One of the seven runs in Docker was noisy and recorded four losses, all in `strcmp` and `strncmp`. The other six recorded none.
 - The Xeon, EPYC and Neoverse machines are Google Cloud virtual machines (`c3`, `c4d` and `n4a`), with the benchmark pinned to one core.
-- The Xeon figures were taken just before a small change to the AVX-512 `strchrnul`.
+- The Xeon figures were taken just before small changes to the AVX-512 `strchrnul`, `memchr` and `memrchr`.
 - Building for one CPU level made little difference to the average: 1.43x on the EPYC with `x86-64-v4`, and 1.39x on the Ryzen with `x86-64-v3`.
 - We have not yet measured the current code on older Intel servers (Skylake to Ice Lake), or on Intel chips without AVX-512.
 

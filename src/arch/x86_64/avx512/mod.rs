@@ -1,4 +1,4 @@
-//! `x86_64` AVX-512 (`x86-64-v4`: AVX512F + AVX512BW + AVX512VL + AVX512DQ + BMI1 + BMI2)
+//! `x86_64` AVX-512 (`x86-64-v4`: AVX512F + AVX512BW + AVX512VL + AVX512DQ + BMI1 + BMI2 + LZCNT)
 //! straight-assembly (`#[unsafe(naked)]`) kernels.
 //!
 //! All kernels avoid `ymm0..15`/`zmm0..15` entirely (using `xmm16..zmm31` and opmask registers
@@ -60,6 +60,61 @@ macro_rules! nt_fill_zmm {
             "vmovdqu64 zmmword ptr [r8 - 64], zmm16\n",
             "76:\n",
             "ret",
+        )
+    };
+}
+
+/// Tier 3 of `strchr` / `strchrnul` (label `20:`): 256B/iter from the 256B-aligned `rcx`
+/// (`256 | 4096`, strictly page-safe) until a byte equals `zmm16` or NUL, then resolves the first one
+/// without branches into its offset `rax` from `rcx`.
+///
+/// Uses local labels `20..=21`; clobbers `rdx`, `zmm17..20`, `zmm22..23`, `k0..k4`.
+macro_rules! strchr_loop_256 {
+    () => {
+        concat!(
+            // P0/P5-balanced, zero `korq`.
+            ".p2align 5\n",
+            "20:\n",
+            "vmovdqa64 zmm17, zmmword ptr [rcx]\n",
+            "vmovdqa64 zmm18, zmmword ptr [rcx + 64]\n",
+            "vmovdqa64 zmm19, zmmword ptr [rcx + 128]\n",
+            "vmovdqa64 zmm20, zmmword ptr [rcx + 192]\n",
+            "vpcmpneqb k1, zmm17, zmm16\n",
+            "vpxorq zmm22, zmm16, zmm18\n",
+            "vpxorq zmm23, zmm16, zmm19\n",
+            "vpcmpneqb k4{{k1}}, zmm20, zmm16\n",
+            "vpminub zmm18, zmm18, zmm17\n",
+            "vpminub zmm19, zmm23, zmm19\n",
+            "vpminub zmm18, zmm22, zmm18\n",
+            "vpminub zmm20, zmm20, zmm19\n",
+            "vpminub zmm20, zmm20, zmm18\n",
+            "vptestmb k0{{k4}}, zmm20, zmm20\n",
+            "kortestq k0, k0\n",
+            "jnc 21f\n",
+            "add rcx, 256\n",
+            "jmp 20b\n",
+            // First hit/NUL in the 256B block at `rcx` (zero re-loads).
+            ".p2align 4\n",
+            "21:\n",
+            "vptestmb k2{{k1}}, zmm17, zmm17\n",
+            "vptestnmb k1, zmm18, zmm18\n",
+            "vptestnmb k3, zmm19, zmm19\n",
+            "kmovq rax, k0\n",
+            "not rax\n",
+            "tzcnt rdx, rax\n",
+            "add edx, 192\n",
+            "kmovq rax, k3\n",
+            "tzcnt rax, rax\n",
+            "lea eax, [rax + 128]\n",
+            "cmovc eax, edx\n",
+            "kmovq rdx, k1\n",
+            "tzcnt rdx, rdx\n",
+            "lea edx, [rdx + 64]\n",
+            "cmovc edx, eax\n",
+            "kmovq rax, k2\n",
+            "not rax\n",
+            "tzcnt rax, rax\n",
+            "cmovc eax, edx\n",
         )
     };
 }

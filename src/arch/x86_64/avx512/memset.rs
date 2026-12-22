@@ -7,8 +7,8 @@
 //! classes are few and have no size branch inside them:
 //! - `1..=128B` (~85% of fleet): two masked `zmm16` stores of the first and last `min(n, 64)` bytes.
 //!   The first `min(n, 64)` bytes and `dst` share a page here (checked), so masked-off lanes never
-//!   touch another page and cannot take a microcode assist. Near a page end, a cold path uses plain
-//!   stores by size class.
+//!   touch another page and cannot take a microcode assist. Near a page end it tail-calls
+//!   `avx2::memset`, which has no masked stores.
 //! - `n == 0` shares the `> 128B` branch and returns without touching `dst`.
 //! - `129..=256B`: 4x overlapping `vmovdqu64 zmm16`.
 //! - `> 256B`: 64B head, 64B-aligned 256B/iter loop, then always four 64B stores for the last
@@ -39,16 +39,18 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "ja 60f",
         // 1..=128 bytes: `k1` = low `min(n, 64)` bits (`bzhi` keeps all 64 bits for an index >= 64).
         // Tail lane at `max(n - 64, 0)`, which repeats the head lane for `n <= 64`.
-        "mov r8, -1",
-        "bzhi r8, r8, rdx",
-        "kmovq k1, r8",
+        "mov r9, -1",
+        "bzhi r9, r9, rdx",
+        "kmovq k1, r9",
         "xor ecx, ecx",
-        "mov r9, rdx",
-        "sub r9, 64",
-        "cmovb r9, rcx",
-        "vmovdqu8 zmmword ptr [rdi + r9]{{k1}}, zmm16",
+        "sub r8, 63",
+        "cmovb r8, rcx",
+        "vmovdqu8 zmmword ptr [rdi + r8]{{k1}}, zmm16",
         "vmovdqu8 zmmword ptr [rdi]{{k1}}, zmm16",
         "ret",
+        // Cold: the 64B window at `dst` crosses a 4 KiB page.
+        "60:",
+        "jmp {avx2_memset}",
         // 0 or > 128 bytes.
         ".p2align 6",
         "30:",
@@ -100,46 +102,6 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
         "vmovdqu64 zmmword ptr [r10], zmm16",
         "vmovdqu64 zmmword ptr [r8], zmm16",
         "ret",
-        // Cold: 1..=128 bytes with `dst` in the last 63 bytes of a page. Plain stores only.
-        ".p2align 4",
-        "60:",
-        "cmp rdx, 64",
-        "jbe 61f",
-        "vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm16",
-        "vmovdqu64 zmmword ptr [rdi], zmm16",
-        "ret",
-        "61:",
-        "cmp rdx, 32",
-        "jb 62f",
-        "vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16",
-        "vmovdqu64 ymmword ptr [rdi], ymm16",
-        "ret",
-        "62:",
-        "cmp rdx, 16",
-        "jb 63f",
-        "vmovdqu64 xmmword ptr [rdi + rdx - 16], xmm16",
-        "vmovdqu64 xmmword ptr [rdi], xmm16",
-        "ret",
-        "63:",
-        "vmovq rcx, xmm16",
-        "cmp rdx, 8",
-        "jb 64f",
-        "mov qword ptr [rdi + rdx - 8], rcx",
-        "mov qword ptr [rdi], rcx",
-        "ret",
-        "64:",
-        "cmp rdx, 4",
-        "jb 65f",
-        "mov dword ptr [rdi + rdx - 4], ecx",
-        "mov dword ptr [rdi], ecx",
-        "ret",
-        "65:",
-        "mov r8, rdx",
-        "shr r8, 1",
-        "mov byte ptr [rdi + rdx - 1], cl",
-        "mov byte ptr [rdi + r8], cl",
-        "mov byte ptr [rdi], cl",
-        "ret",
         // Non-temporal path (`rdx >= NT_MEMSET_THRESHOLD`, or `rcx == 0` cold init).
         ".p2align 4",
         "70:",
@@ -155,6 +117,7 @@ pub unsafe extern "C" fn memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8 {
             retry = "50b",
         ),
         kernel_section_align!(),
+        avx2_memset = sym super::super::avx2::memset,
         nt_thresh = sym super::super::cache::NT_MEMSET_THRESHOLD,
         init_nt = sym super::super::cache::init_nt_thresholds,
     )

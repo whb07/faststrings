@@ -4,76 +4,75 @@
 //! - When compiled with AVX-512 (`-C target-cpu=x86-64-v4` or `native`) and
 //!   `not(faststrings_force_sse2)`: exports all 23 AVX-512 kernels directly with zero
 //!   runtime dispatch overhead.
-//! - When compiled with AVX2 + SSE4.2 (`-C target-cpu=x86-64-v3`) without compile-time AVX-512
-//!   and `not(faststrings_force_sse2)`: exports the AVX2 naked-assembly kernels directly
-//!   with zero runtime dispatch overhead.
+//! - When compiled with AVX2 + SSE4.2 + BMI1 + LZCNT (`-C target-cpu=x86-64-v3`) without
+//!   compile-time AVX-512 and `not(faststrings_force_sse2)`: exports the AVX2 naked-assembly
+//!   kernels directly with zero runtime dispatch overhead.
 //! - When compiled with `--cfg faststrings_force_sse2`: exports the baseline SSE2
 //!   naked-assembly kernels directly (used to verify the fallback path in CI/tests).
-//! - Generic `x86_64` builds: detect AVX-512 (`x86-64-v4`) and AVX2 + SSE4.2 + OSXSAVE/XGETBV
-//!   once via CPUID, cache the tier in a relaxed `AtomicI8` (`2` = AVX-512, `1` = AVX2,
+//! - Generic `x86_64` builds: detect AVX-512 (`x86-64-v4`) and AVX2 + SSE4.2 + BMI1 + LZCNT (with
+//!   OSXSAVE/XGETBV) once via CPUID, cache the tier in a relaxed `AtomicI8` (`2` = AVX-512, `1` = AVX2,
 //!   `-1` = SSE2), and dispatch via a zero-frame `#[unsafe(naked)]` tail-jump stub (one byte
 //!   compare plus up to three conditional jumps) on the hot path, with 32-byte section alignment.
 
 // Centralize native `target_feature` tier predicates so compile-time gating tracks `rustc`'s
 // actual enabled features (including `cargo rustc -- -C target-feature=...` and non-Cargo builds).
-// The `x86-64-v4` feature set is spelled once here and threaded through the `@arm` rules.
+// Tiers are cumulative: the first list is the AVX2 tier, the second what the AVX-512 tier
+// (`x86-64-v4`) adds to it. Each list is spelled once here and threaded through the `@arm` rules;
+// `dispatch::probe_cpu_tier` checks the same two sets at run time.
 macro_rules! cfg_x86_tier {
     ($tier:ident => $($item:item)*) => {
         cfg_x86_tier!(@arm $tier (
+            target_feature = "avx2",
+            target_feature = "sse4.2",
+            target_feature = "bmi1",
+            target_feature = "lzcnt"
+        ) (
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vl",
             target_feature = "avx512dq",
-            target_feature = "bmi1",
-            target_feature = "bmi2",
-            target_feature = "avx2",
-            target_feature = "sse4.2"
+            target_feature = "bmi2"
         ) $($item)*);
     };
-    (@arm mod_avx2 $v4:tt $($item:item)*) => {
+    (@arm mod_avx2 $avx2:tt $avx512:tt $($item:item)*) => {
         $(
             #[cfg(not(faststrings_force_sse2))]
-            #[cfg_attr(all(not(test), all $v4), allow(dead_code, unused_imports))]
+            #[cfg_attr(all(not(test), all $avx2, all $avx512), allow(dead_code, unused_imports))]
             $item
         )*
     };
-    (@arm avx512 $v4:tt $($item:item)*) => {
-        $(#[cfg(all(not(faststrings_force_sse2), all $v4))] $item)*
+    (@arm avx512 $avx2:tt $avx512:tt $($item:item)*) => {
+        $(#[cfg(all(not(faststrings_force_sse2), all $avx2, all $avx512))] $item)*
     };
-    (@arm avx2_only $v4:tt $($item:item)*) => {
+    (@arm avx2_only $avx2:tt $avx512:tt $($item:item)*) => {
+        $(
+            #[cfg(all(not(faststrings_force_sse2), all $avx2, not(all $avx512)))]
+            $item
+        )*
+    };
+    (@arm generic $avx2:tt $avx512:tt $($item:item)*) => {
         $(
             #[cfg(all(
                 not(faststrings_force_sse2),
-                target_feature = "avx2",
-                target_feature = "sse4.2",
-                not(all $v4),
+                not(all $avx2),
             ))]
             $item
         )*
     };
-    (@arm generic $v4:tt $($item:item)*) => {
+    (@arm has_avx512 $avx2:tt $avx512:tt $($item:item)*) => {
         $(
             #[cfg(all(
                 not(faststrings_force_sse2),
-                not(all(target_feature = "avx2", target_feature = "sse4.2")),
+                any(not(all $avx2), all $avx512),
             ))]
             $item
         )*
     };
-    (@arm has_avx512 $v4:tt $($item:item)*) => {
-        $(
-            #[cfg(all(
-                not(faststrings_force_sse2),
-                any(not(all(target_feature = "avx2", target_feature = "sse4.2")), all $v4),
-            ))]
-            $item
-        )*
-    };
-    (@arm has_sse2 $v4:tt $($item:item)*) => {
+    (@arm has_sse2 $avx2:tt $avx512:tt $($item:item)*) => {
         $(
             #[cfg(any(
                 faststrings_force_sse2,
-                not(all(target_feature = "avx2", target_feature = "sse4.2")),
+                not(all $avx2),
             ))]
             $item
         )*
@@ -301,7 +300,7 @@ mod dispatch {
     use super::{avx2, avx512, sse2};
 
     /// `0` = uninitialized, `2` = AVX-512 (`x86-64-v4`) + OS ZMM/opmask state,
-    /// `1` = AVX2 + SSE4.2 + OS YMM state, `-1` = SSE2 fallback.
+    /// `1` = AVX2 + SSE4.2 + BMI1 + LZCNT + OS YMM state, `-1` = SSE2 fallback.
     static CPU_TIER: AtomicI8 = AtomicI8::new(0);
 
     #[cold]
@@ -313,10 +312,12 @@ mod dispatch {
         const XCR0_SSE_AVX: u32 = 0x6;
         // XMM (1) + YMM (2) + opmask (5) + ZMM_Hi256 (6) + Hi16_ZMM (7).
         const XCR0_AVX512: u32 = 0xE6;
-        const AVX2_BIT: u32 = 1 << 5;
-        // BMI1 (3) + AVX2 (5) + BMI2 (8) + AVX512F (16) + AVX512DQ (17) + AVX512BW (30) + AVX512VL (31).
-        const AVX512_V4_EBX: u32 =
-            (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31);
+        // BMI1 (3) + AVX2 (5).
+        const AVX2_BMI1_EBX: u32 = (1 << 3) | (1 << 5);
+        // CPUID.8000_0001h:ECX bit 5. Without it `lzcnt` silently executes as `bsr`.
+        const LZCNT_BIT: u32 = 1 << 5;
+        // On top of the AVX2 tier: BMI2 (8) + AVX512F (16) + AVX512DQ (17) + AVX512BW (30) + AVX512VL (31).
+        const AVX512_EBX: u32 = (1 << 8) | (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31);
 
         // SAFETY: CPUID is architecturally guaranteed on all x86_64 CPUs.
         if unsafe { __cpuid(0) }.eax < 7 {
@@ -341,10 +342,15 @@ mod dispatch {
             return -1;
         }
         let ebx7 = unsafe { __cpuid_count(7, 0) }.ebx;
-        if (ebx7 & AVX2_BIT) == 0 {
+        if (ebx7 & AVX2_BMI1_EBX) != AVX2_BMI1_EBX {
             return -1;
         }
-        if (xcr0_lo & XCR0_AVX512) == XCR0_AVX512 && (ebx7 & AVX512_V4_EBX) == AVX512_V4_EBX {
+        if unsafe { __cpuid(0x8000_0000) }.eax < 0x8000_0001
+            || (unsafe { __cpuid(0x8000_0001) }.ecx & LZCNT_BIT) == 0
+        {
+            return -1;
+        }
+        if (xcr0_lo & XCR0_AVX512) == XCR0_AVX512 && (ebx7 & AVX512_EBX) == AVX512_EBX {
             2
         } else {
             1

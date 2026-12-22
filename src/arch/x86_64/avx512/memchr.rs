@@ -1,11 +1,13 @@
 //! `x86_64` AVX-512 `memchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
 //!
-//! Uses `#[unsafe(naked)]` with `zmm16` and `k0..k6` only (zero `vzeroupper` needed):
+//! Uses `#[unsafe(naked)]` with `ymm16`/`zmm16` and `k0..k6` only (zero `vzeroupper` needed):
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `s`.
 //! - Direct GPR `vpbroadcastb zmm16, esi`.
-//! - Tier 1 (`0..63B`, ~82% of fleet): fall-through one-shot unaligned 64B `vpcmpeqb k0` +
-//!   `tzcnt` clamped to `n`.
+//! - Tier 1 (`0..31B`): one unaligned 32B `vpcmpeqb`, tested for a match before any size check. A
+//!   match at or past `n` becomes null with a `cmov`. (A 64B window almost always splits a cache
+//!   line: fleet hit 4.2 vs 2.9 ns on Emerald Rapids.)
+//! - Tier 2 (`32..63B`): second 32B compare, then the first size check.
 //! - Tier 2.5 (`64..319B`, P85/P90): 64B-aligned 4x 64B sequential checks with remaining budget.
 //! - Tier 3 (`>= 320B`): 256B-aligned 256B/iter 4x `vpcmpeqb k1..k4` + `2x korq` + `kortestq`
 //!   loop (`256 | 4096`, strictly page-safe, wrap-free up to `usize::MAX`).
@@ -25,22 +27,29 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..63 (~82% of fleet calls) — single branch covers BOTH hit>=n AND miss<=64!
-        "vpcmpeqb k0, zmm16, zmmword ptr [rdi]",
-        "kmovq rax, k0",
-        "tzcnt rcx, rax",
-        "cmp rdx, rcx",
-        "jbe 18f",
-        "test rax, rax",
+        // Tier 1: match first, size second.
+        "vpcmpeqb k0, ymm16, ymmword ptr [rdi]",
+        "kmovd eax, k0",
+        "test eax, eax",
         "je 10f",
-        "lea rax, [rdi + rcx]",
+        "tzcnt eax, eax",
+        "xor ecx, ecx",
+        "cmp rax, rdx",
+        "lea rax, [rdi + rax]",
+        "cmovae rax, rcx",
         "ret",
         "18:",
         "xor eax, eax",
         "ret",
-        // Tier 2.5: no hit in `[0..64)` and `rdx > 64` is already proven!
+        // No match in `[0..32)` (`[0..64)` is page-safe).
         ".p2align 4",
         "10:",
+        "vpcmpeqb k0, ymm16, ymmword ptr [rdi + 32]",
+        "kmovd eax, k0",
+        "test eax, eax",
+        "jne 16f",
+        "cmp rdx, 64",
+        "jbe 18b",
         // Align `rcx` to 64B inside `[rdi + 1 .. rdi + 64]`; compute wrap-free remaining budget
         // `r10 = (rdi + rdx) - rcx >= 1` (exact mod 2^64 up to `usize::MAX`).
         "lea rcx, [rdi + 64]",
@@ -146,6 +155,14 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "test rax, rax",
         "jne 29b",
         "jmp 19b",
+        ".p2align 4",
+        "16:",
+        "tzcnt eax, eax",
+        "add eax, 32",
+        "cmp rax, rdx",
+        "jae 19b",
+        "add rax, rdi",
+        "ret",
         // Cold page-cross path: `(s & 0xfff) > 0xfc0` (`n >= 1`).
         ".p2align 4",
         "80:",

@@ -110,6 +110,166 @@ macro_rules! nt_copy_ymm {
     };
 }
 
+/// Shared AVX2 `strchr` / `strchrnul` kernel generator: scans for the first byte that is
+/// `(c as u8)` or NUL.
+///
+/// - Tier 1 (`0..31B`, ~75% of fleet): one unaligned 32B check.
+/// - Tier 2 (`32..127B`): one fused unaligned check resolved without branches (a branch per 32B
+///   chunk mispredicts on mixed lengths).
+/// - Tier 3 (`>= 128B`): 128B-aligned 128B/iter `vpminub` loop (`128 | 4096`, strictly page-safe)
+///   with a branchless resolver.
+///
+/// `$ret_rdi` / `$ret_rcx` turn the hit offset `rax` from `rdi` / `rcx` into the return value: just
+/// the pointer for `strchrnul`; `strchr` reads the byte back and returns null if it is not `c`.
+macro_rules! impl_strchr_kernel {
+    (
+        fn_name = $fn_name:ident,
+        ret_rdi = $ret_rdi:literal,
+        ret_rcx = $ret_rcx:literal,
+    ) => {
+        #[must_use]
+        #[unsafe(naked)]
+        #[allow(clippy::too_many_lines)]
+        pub unsafe extern "C" fn $fn_name(_s: *const u8, _c: i32) -> *const u8 {
+            core::arch::naked_asm!(
+                "endbr64",
+                "vmovd xmm0, esi",
+                "vpbroadcastb ymm0, xmm0",
+                "vpxor xmm1, xmm1, xmm1",
+                "mov ecx, edi",
+                "and ecx, 0xfff",
+                "cmp ecx, 0xfe0",
+                "ja 80f",
+                // Tier 1: bytes 0..31.
+                "vmovdqu ymm2, ymmword ptr [rdi]",
+                "vpcmpeqb ymm3, ymm2, ymm0",
+                "vpcmpeqb ymm2, ymm2, ymm1",
+                "vpor ymm2, ymm2, ymm3",
+                "vpmovmskb eax, ymm2",
+                "test eax, eax",
+                "je 10f",
+                "17:",
+                "tzcnt eax, eax",
+                $ret_rdi,
+                "vzeroupper",
+                "ret",
+                // Tier 2: bytes 32..127 in one check (page-safe up to page offset `0xf80`).
+                ".p2align 4",
+                "10:",
+                "cmp ecx, 0xf80",
+                "ja 80f",
+                "vmovdqu ymm2, ymmword ptr [rdi + 32]",
+                "vpcmpeqb ymm3, ymm2, ymm0",
+                "vpcmpeqb ymm2, ymm2, ymm1",
+                "vpor ymm2, ymm2, ymm3",
+                "vpmovmskb eax, ymm2",
+                "vmovdqu ymm4, ymmword ptr [rdi + 64]",
+                "vpcmpeqb ymm5, ymm4, ymm0",
+                "vpcmpeqb ymm4, ymm4, ymm1",
+                "vpor ymm4, ymm4, ymm5",
+                "vpmovmskb ecx, ymm4",
+                "vmovdqu ymm6, ymmword ptr [rdi + 96]",
+                "vpcmpeqb ymm7, ymm6, ymm0",
+                "vpcmpeqb ymm6, ymm6, ymm1",
+                "vpor ymm6, ymm6, ymm7",
+                "vpmovmskb edx, ymm6",
+                "shl rcx, 32",
+                "or rax, rcx",
+                "mov rcx, rax",
+                "or rcx, rdx",
+                "je 40f",
+                "tzcnt rdx, rdx",
+                "add edx, 96",
+                "tzcnt rax, rax",
+                "lea eax, [rax + 32]",
+                "cmovc eax, edx",
+                $ret_rdi,
+                "vzeroupper",
+                "ret",
+                // Tier 3: everything before the aligned `rcx` is proven clear.
+                ".p2align 4",
+                "40:",
+                "lea rcx, [rdi + 128]",
+                "and rcx, -128",
+                ".p2align 5",
+                "41:",
+                "vmovdqa ymm2, ymmword ptr [rcx]",
+                "vmovdqa ymm3, ymmword ptr [rcx + 32]",
+                "vmovdqa ymm4, ymmword ptr [rcx + 64]",
+                "vmovdqa ymm5, ymmword ptr [rcx + 96]",
+                "vpxor ymm6, ymm2, ymm0",
+                "vpminub ymm2, ymm2, ymm6",
+                "vpxor ymm7, ymm3, ymm0",
+                "vpminub ymm3, ymm3, ymm7",
+                "vpxor ymm8, ymm4, ymm0",
+                "vpminub ymm4, ymm4, ymm8",
+                "vpxor ymm9, ymm5, ymm0",
+                "vpminub ymm5, ymm5, ymm9",
+                "vpminub ymm3, ymm3, ymm2",
+                "vpminub ymm5, ymm5, ymm4",
+                "vpminub ymm6, ymm3, ymm5",
+                "vpcmpeqb ymm6, ymm6, ymm1",
+                "vpmovmskb edx, ymm6",
+                "sub rcx, -128",
+                "test edx, edx",
+                "je 41b",
+                // First hit in the 128B block at `rcx`. `edx` has the hits of all four vectors, so it is
+                // exact for the last one when the first three are clear.
+                "add rcx, -128",
+                "vpcmpeqb ymm2, ymm2, ymm1",
+                "vpcmpeqb ymm3, ymm3, ymm1",
+                "vpcmpeqb ymm4, ymm4, ymm1",
+                "vpmovmskb eax, ymm2",
+                "vpmovmskb r8d, ymm3",
+                "vpmovmskb r10d, ymm4",
+                "shl r8, 32",
+                "or rax, r8",
+                "shl rdx, 32",
+                "or rdx, r10",
+                "tzcnt r9, rdx",
+                "add r9d, 64",
+                "tzcnt rax, rax",
+                "cmovc eax, r9d",
+                $ret_rcx,
+                "vzeroupper",
+                "ret",
+                // Cold: a window would cross a 4 KiB page. 32B-aligned steps until 128B-aligned.
+                ".p2align 4",
+                "80:",
+                "mov r8, rdi",
+                "and r8, -32",
+                "mov ecx, edi",
+                "and ecx, 31",
+                "vmovdqu ymm2, ymmword ptr [r8]",
+                "vpcmpeqb ymm3, ymm2, ymm0",
+                "vpcmpeqb ymm2, ymm2, ymm1",
+                "vpor ymm2, ymm2, ymm3",
+                "vpmovmskb eax, ymm2",
+                "shr eax, cl",
+                "test eax, eax",
+                "jne 17b",
+                "mov rcx, r8",
+                "81:",
+                "add rcx, 32",
+                "test cl, 127",
+                "je 41b",
+                "vmovdqu ymm2, ymmword ptr [rcx]",
+                "vpcmpeqb ymm3, ymm2, ymm0",
+                "vpcmpeqb ymm2, ymm2, ymm1",
+                "vpor ymm2, ymm2, ymm3",
+                "vpmovmskb eax, ymm2",
+                "test eax, eax",
+                "je 81b",
+                "tzcnt eax, eax",
+                $ret_rcx,
+                "vzeroupper",
+                "ret",
+                kernel_section_align!(),
+            )
+        }
+    };
+}
+
 /// Shared AVX2 `strncpy` / `stpncpy` kernel generator.
 ///
 /// Both routines execute the exact same hybrid truncated / `ZERO_MASK` + 64B/128B `vpminub`

@@ -3,12 +3,14 @@
 //! Uses `#[unsafe(naked)]`:
 //! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `s`.
-//! - `1..=32B` (~75% of fleet calls): one-shot page-safe 32B reverse AVX2 scan
-//!   (`((s + n - 1) & 0xfff) >= 31`) with `shr` + `bsr` and ZERO size-class branches!
-//! - `33..=128B` (P85): straight-line reverse 32B AVX2 checks.
-//! - `> 128B`: 32B-aligned 128B/iter reverse 4x-unrolled `vpcmpeqb` + `vpor` loop + head tail.
-//! - Cold page-cross path (`((s + n - 1) & 0xfff) < 31`) aligns down to 32B and never crosses
-//!   a 4 KiB page boundary before `s`.
+//! - Tier 1: the last 32 bytes whatever `n` is, tested for a match before any size check, so hits near
+//!   the end never depend on a size branch. A match below `s` (only possible for `n < 32`) becomes
+//!   null with a `cmov`.
+//! - `33..=128B` (P85): straight-line reverse 32B checks.
+//! - `> 128B`: 32B-aligned 128B/iter reverse `vpcmpeqb` + `vpor` loop + head tail.
+//! - Cold page-cross path (`((s + n - 1) & 0xfff) < 31`) aligns down to 32B and never crosses a 4 KiB
+//!   page boundary before `s`.
+//! - `lzcnt`, not `bsr`: `bsr` takes ~0.9 ns on Zen 3.
 
 use core::arch::naked_asm;
 
@@ -27,19 +29,17 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "and eax, 0xfff",
         "cmp eax, 31",
         "jb 80f",
-        // Tier 1: one-shot 32B reverse scan covering ALL 1..=32B (~75% of fleet) with ZERO size branches!
+        // Tier 1: `[end - 32, end)`, match first and size second.
         "vpcmpeqb ymm1, ymm0, ymmword ptr [r8 - 32]",
         "vpmovmskb eax, ymm1",
-        "cmp rdx, 32",
-        "ja 20f",
-        "mov ecx, 32",
-        "sub ecx, edx",
-        "shr eax, cl",
-        "17:",
         "test eax, eax",
-        "je 19f",
-        "bsr eax, eax",
-        "add rax, rdi",
+        "je 20f",
+        "lzcnt eax, eax",
+        "xor ecx, ecx",
+        "sub r8, rax",
+        "cmp rax, rdx",
+        "lea rax, [r8 - 1]",
+        "cmovae rax, rcx",
         "vzeroupper",
         "ret",
         "19:",
@@ -49,11 +49,11 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "18:",
         "xor eax, eax",
         "ret",
-        // > 32 bytes (`eax` already holds the `[n - 32 .. n)` match mask).
+        // No match in the last 32 bytes.
         ".p2align 4",
         "20:",
-        "test eax, eax",
-        "jne 31f",
+        "cmp rdx, 32",
+        "jbe 19b",
         "cmp rdx, 64",
         "ja 21f",
         // 33..=64 bytes: check head `[0..32)`.
@@ -153,27 +153,26 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "35:",
         "add rcx, 32",
         "34:",
-        "bsr eax, eax",
+        "lzcnt eax, eax",
+        "xor eax, 31",
         "add rax, rcx",
         "vzeroupper",
         "ret",
         "30:",
-        "bsr eax, eax",
+        "lzcnt eax, eax",
+        "xor eax, 31",
         "add rax, rdi",
         "vzeroupper",
         "ret",
-        "31:",
-        "bsr eax, eax",
-        "lea rax, [r8 + rax - 32]",
-        "vzeroupper",
-        "ret",
         "32:",
-        "bsr eax, eax",
+        "lzcnt eax, eax",
+        "xor eax, 31",
         "lea rax, [rdi + rax + 32]",
         "vzeroupper",
         "ret",
         "33:",
-        "bsr eax, eax",
+        "lzcnt eax, eax",
+        "xor eax, 31",
         "add rax, r9",
         "vzeroupper",
         "ret",
@@ -209,7 +208,9 @@ pub unsafe extern "C" fn memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8
         "mov ecx, edi",
         "and ecx, 31",
         "shr eax, cl",
-        "jmp 17b",
+        "test eax, eax",
+        "jne 30b",
+        "jmp 19b",
         kernel_section_align!(),
     )
 }

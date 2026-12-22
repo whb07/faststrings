@@ -1,8 +1,7 @@
-//! `AArch64` `memccpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `memccpy`.
 //!
 //! Uses `#[unsafe(naked)]` with single `ldr q` loads (zero `ldp q` Apple Silicon cliff)
 //! and strictly forward, C11/POSIX sequential-stop semantics:
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - `n == 0` returns null immediately without dereferencing `dst` or `src`.
 //! - Never writes a single byte past the stop byte `c` (on hit) or past `dst + n` (on miss),
 //!   and never faults on unmapped pages past `c` even when `n = usize::MAX`.

@@ -1,7 +1,6 @@
-//! `x86_64` AVX-512 `memchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `memchr`.
 //!
 //! Uses `#[unsafe(naked)]` with `ymm16`/`zmm16` and `k0..k6` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `s`.
 //! - Direct GPR `vpbroadcastb zmm16, esi`.
 //! - Tier 1 (`0..31B`): one unaligned 32B `vpcmpeqb`, tested for a match before any size check. A

@@ -1,5 +1,5 @@
 //! `x86_64` AVX-512 `strspn` — delegates shared `vpcmpistri` + ZMM nibble-LUT engine to
-//! [`super::impl_spn_body!`] and supplies the accept-polarity `0..=4`-byte Tier 1 scans.
+//! `super::impl_spn_body!` and supplies the accept-polarity `0..=4`-byte Tier 1 scans.
 //!
 //! Uses `xmm1` (128-bit `vpcmpistri`, upper bits zero), `xmm16..zmm29`, and `k0..k4`
 //! (zero `vzeroupper` needed).

@@ -113,7 +113,7 @@ macro_rules! nt_copy_ymm {
 /// Shared AVX2 `strchr` / `strchrnul` kernel generator: scans for the first byte that is
 /// `(c as u8)` or NUL.
 ///
-/// - Tier 1 (`0..31B`, ~75% of fleet): one unaligned 32B check.
+/// - Tier 1 (`0..31B`, ~73% of fleet): one unaligned 32B check.
 /// - Tier 2 (`32..127B`): one fused unaligned check resolved without branches (a branch per 32B
 ///   chunk mispredicts on mixed lengths).
 /// - Tier 3 (`>= 128B`): 128B-aligned 128B/iter `vpminub` loop (`128 | 4096`, strictly page-safe)

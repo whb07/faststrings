@@ -1,9 +1,8 @@
-//! `x86_64` AVX-512 `strnlen` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `strnlen`.
 //!
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm20` and `k0..k3` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `maxlen == 0` returns `0` immediately without dereferencing `s`.
-//! - Tier 1 (`0..63B`, ~79% of fleet): one-shot unaligned 64B `vpcmpeqb k0` + `tzcnt`
+//! - Tier 1 (`0..63B`, ~78% of fleet): one-shot unaligned 64B `vpcmpeqb k0` + `tzcnt`
 //!   branchlessly clamped to `maxlen`.
 //! - Tier 2 (`64..255B`): one fused unaligned 192B check resolved without branches (a branch per 64B
 //!   chunk mispredicts on mixed lengths).

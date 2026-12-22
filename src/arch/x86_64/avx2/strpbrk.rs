@@ -2,9 +2,8 @@
 //! and arbitrary 256-byte accept sets.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `len(accept) == 0`: returns null immediately without touching `s` or vector registers.
-//! - `len(accept) == 1`: direct tail-jump to [`super::strchr`].
+//! - `len(accept) == 1`: direct tail-jump to `super::strchr`.
 //! - `len(accept) == 2..=4`: zero-table 32B/iter AVX2 `vpcmpeqb` + `vpor` scan.
 //! - `len(accept) == 5..=16`: zero-setup 2x-unrolled `vpcmpistri` (128-bit XMM, no `vzeroupper`)
 //!   for the first 512 bytes, seamlessly upgrading to the 64B/iter AVX2 `vpshufb` + `vptest` loop.

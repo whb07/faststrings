@@ -1,7 +1,6 @@
-//! `AArch64` `memcmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `memcmp`.
 //!
 //! Uses `#[unsafe(naked)]` with:
-//! - `hint #34` (`bti c`) at entry for Linux BTI compatibility.
 //! - `8..=15B` (P50): 4 `ldr x` uops + branchless `csel`/`rev`.
 //! - `16..=32B` (P80 SSO): 4 `ldp x` uops with early first-16B check and inline tail compare.
 //! - `33..=64B` & `65..=128B` (P85): straight-line NEON `ldr q` + `eor` + `umaxp` skipping

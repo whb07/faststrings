@@ -1,8 +1,7 @@
-//! `x86_64` AVX-512 `strlen` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `strlen`.
 //!
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm20` and `k0..k2` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Tier 1 (`0..63B`, ~82% of fleet): one-shot unaligned 64B `vpcmpeqb k0` + `tzcnt`.
+//! - Tier 1 (`0..63B`, ~78% of fleet): one-shot unaligned 64B `vpcmpeqb k0` + `tzcnt`.
 //! - Tier 2.5 (`64..319B`, P85/P90): 64B-aligned 4x 64B direct checks (zero `vpminub` latency),
 //!   then branchless 256B alignment.
 //! - Tier 3 (`>= 320B`): 256B-aligned 256B/iter P0/P5-balanced folded-load `2x vpminub` +
@@ -21,7 +20,7 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..63 (~82% of fleet calls), zero `vzeroupper`.
+        // Tier 1: bytes 0..63 (~78% of fleet calls), zero `vzeroupper`.
         "vpcmpeqb k0, zmm16, zmmword ptr [rdi]",
         "kmovq rax, k0",
         "test rax, rax",

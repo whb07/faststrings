@@ -1,7 +1,6 @@
-//! `x86_64` AVX2 `strncpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `strncpy`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns `dst` immediately without dereferencing `dst` or `src`.
 //! - Tier 1 (`1..=32B`, ~75% of fleet): one-shot page-safe 32B scan splitting on `first_nul < n`:
 //!   - Truncated (`first_nul >= n`): zero-dependency branchless `8..=32B` 4x GPR copy.

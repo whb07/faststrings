@@ -1,9 +1,8 @@
-//! `x86_64` AVX2 `stpcpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `stpcpy`.
 //!
-//! Identical copy architecture to [`super::strcpy`], returning `dst + strlen(src)` (pointer
+//! Identical copy architecture to `super::strcpy`, returning `dst + strlen(src)` (pointer
 //! to the terminating NUL byte) instead of `dst`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Tier 1 (`0..31B`, ~75-80% of fleet): one-shot unaligned 32B scan with branchless
+//! - Tier 1 (`0..31B`, ~73% of fleet): one-shot unaligned 32B scan with branchless
 //!   `8..=32B` 4x 8-byte GPR copy.
 //! - Tier 2 (`32..63B`): unaligned 32B scan with overlapping 32B tail copy.
 //! - Tier 2.5 (`64..191B` P85): 64B-aligned 4x 32B scan+copy, then branchless 128B alignment.
@@ -21,7 +20,7 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "and ecx, 0xfff",
         "cmp ecx, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls); also re-entered from cold `80:` at a
+        // Tier 1: bytes 0..31 (~73% of fleet calls); also re-entered from cold `80:` at a
         // 4 KiB page boundary so page-edge large strings reach 128B/iter Tier 3.
         "4:",
         "vmovdqu ymm1, ymmword ptr [rsi]",

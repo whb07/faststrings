@@ -1,8 +1,7 @@
-//! `x86_64` AVX-512 `strcmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `strcmp`.
 //!
 //! Uses `#[unsafe(naked)]` with `ymm16`, `zmm16..zmm21`, and `k0..k6` only (zero `vzeroupper`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Tier 1 (`0..31B`, ~75-80% of fleet): exact `((a ^ (a+31)) | (b ^ (b+31))) & 0x1000` page
+//! - Tier 1 (`0..31B`, ~73% of fleet): exact `((a ^ (a+31)) | (b ^ (b+31))) & 0x1000` page
 //!   check (halves cold rate and 64B cache-line splits vs 64B ZMM) + single-mask `vptestmb` +
 //!   `vpcmpeqb{k2}` + `kmovd` + `inc` (1 Port 0 opmask op instead of 3).
 //! - Tier 2 (`32..287B`): one exact page check, then one fused 256B check resolved without branches.
@@ -27,7 +26,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "or eax, ecx",
         "test eax, 0x1000",
         "jne 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls) — 32B YMM halves 64B splits & cold rate,
+        // Tier 1: bytes 0..31 (~73% of fleet calls) — 32B YMM halves 64B splits & cold rate,
         // single Port 0 `kmovd` + `inc` (sets ZF iff all 32 bytes equal & non-NUL, and places
         // lowest 0-bit at lowest 1-bit for `tzcnt`).
         "vmovdqu64 ymm16, ymmword ptr [rdi]",

@@ -1,9 +1,8 @@
-//! `x86_64` AVX-512 `strrchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `strrchr`.
 //!
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm27` and `k0..k7` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - Direct GPR `vpbroadcastb zmm16, esi`.
-//! - Tier 1 (`0..63B`, ~82% of fleet): one-shot 64B scan with BMI1 `blsmsk` + `bsr` + `cmove`.
+//! - Tier 1 (`0..63B`, ~78% of fleet): one-shot 64B scan with BMI1 `blsmsk` + `bsr` + `cmove`.
 //! - Tier 2.5 (`64..319B`, P85/P90): 64B-aligned 4x 64B NUL-only checks with deferred `eq(c)`,
 //!   then branchless 256B alignment.
 //! - Tier 3 (`>= 320B`): 256B-aligned two-state 256B/iter loop saving the last matching 256B
@@ -23,7 +22,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..63 (~82% of fleet calls), zero `vzeroupper`.
+        // Tier 1: bytes 0..63 (~78% of fleet calls), zero `vzeroupper`.
         "vmovdqu64 zmm17, zmmword ptr [rdi]",
         "vpcmpeqb k2, zmm17, zmm16",
         "vpcmpeqb k1, zmm17, zmm22",

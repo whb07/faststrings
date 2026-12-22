@@ -1,9 +1,8 @@
-//! `AArch64` `strstr` tuned for P50..P90 fleet distributions and large scans.
+//! `AArch64` `strstr`.
 //!
 //! Uses `#[unsafe(naked)]` with single `ldr q` loads (avoiding the Apple Silicon 4 KiB
 //! page-boundary `ldp q` cliff):
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
-//! - `needle == ""` returns `haystack` immediately; 1-byte needle tail-calls [`super::strchr`].
+//! - `needle == ""` returns `haystack` immediately; 1-byte needle tail-calls `super::strchr`.
 //! - Default mode (`nlen >= 2`):
 //!   - Fast inline NEON needle-length scan (fall-through 1 `ldr q` for `nlen <= 15`).
 //!   - Page-safe Tier 1 one-shot 32B first+last byte NEON prefilter for `(h & 0xfff) + span <= 0xfc0`

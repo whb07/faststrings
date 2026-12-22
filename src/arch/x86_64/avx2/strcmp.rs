@@ -1,10 +1,9 @@
-//! `x86_64` AVX2 `strcmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `strcmp`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - Exact `max(a & 0xfff, b & 0xfff) <= 0xf80` page check (0% false positives vs `a | b`),
 //!   proving all 128 bytes `[0..128)` safe up front with zero mid-path realignment or re-check.
-//! - Tier 1 (`0..31B`, ~75-80% of fleet): fall-through one-shot unaligned 32B check (zero
+//! - Tier 1 (`0..31B`, ~73% of fleet): fall-through one-shot unaligned 32B check (zero
 //!   taken branches on hit).
 //! - Tier 2..2.5 (`32..127B`): 3x sequential unaligned 32B checks with dedicated offset exits.
 //! - Tier 3 (`>= 128B`): aligns `a` forward into `[+1..+128]` on a 128B boundary so `a` loads
@@ -30,7 +29,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "cmovb eax, ecx",
         "cmp eax, 0xf80",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls) — falls straight through on diff/NUL!
+        // Tier 1: bytes 0..31 (~73% of fleet calls) — falls straight through on diff/NUL!
         "vmovdqu ymm1, ymmword ptr [rdi]",
         "vpcmpeqb ymm2, ymm1, ymmword ptr [rsi]",
         "vpcmpeqb ymm3, ymm1, ymm0",

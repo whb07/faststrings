@@ -1,8 +1,7 @@
-//! `x86_64` AVX2 `memcpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `memcpy`.
 //!
 //! Uses `#[unsafe(naked)]` with pure GPR branchless small copies and explicit AVX2 loops
 //! (never `rep movsb`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `8..=32B` (~65% of fleet calls): 0 taken branches, branchless 4x 8-byte GPR copy,
 //!   zero YMM usage (no `vzeroupper` needed).
 //! - `33..=64B`: 2x `vmovdqu ymm`.

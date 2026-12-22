@@ -1,9 +1,8 @@
-//! `AArch64` `memcpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `memcpy`.
 //!
 //! Uses `#[unsafe(naked)]` for direct `ret` on every tier, tail-first / head-last overlapping
 //! short stores (clean store-to-load forwarding on subsequent reads of `dst[0..8)`), and zero
-//! `ldp q` loads (avoiding the Apple Silicon 4 KiB page-boundary `ldp q` replay cliff). Starts
-//! with `hint #34` (`bti c`) for Linux BTI compatibility.
+//! `ldp q` loads (avoiding the Apple Silicon 4 KiB page-boundary `ldp q` replay cliff).
 //!
 //! Two kernels, because the cores disagree on what a size-class branch costs:
 //! - **Outside Apple cores** (tuned on Neoverse N3, where one mispredict costs ~6 ns, more than a

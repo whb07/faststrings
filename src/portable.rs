@@ -411,7 +411,6 @@ mod tests {
         assert_eq!(&dst[..17], s);
         assert_eq!(dst[17], 0xAA);
 
-        // New routines: memmove, memchr, memrchr, strcmp, strncmp, strnlen, strchrnul.
         let mut ov = *b"0123456789abcdef";
         unsafe {
             assert_eq!(

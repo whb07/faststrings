@@ -1,14 +1,13 @@
-//! `AArch64` `memchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `memchr`.
 //!
 //! Uses `#[unsafe(naked)]` with single `ldr q` loads (avoiding the Apple Silicon 4 KiB
 //! page-boundary `ldp q` replay cliff) and strictly forward, page-safe, remaining-budget
 //! scanning (full C11 §7.24.5.1 / POSIX compliance: stops as soon as `c` is found without
 //! faulting on unmapped pages past the match, and never wraps on huge `n` including
 //! `usize::MAX`):
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - Default mode:
 //!   - `n == 0` returns null immediately without dereferencing `s`.
-//!   - Tier 1 (`0..15B`, ~95% of fleet hits / ~60% of fleet misses): one-shot unaligned 16B NEON
+//!   - Tier 1 (`0..15B`: nearly all fleet hits, half of fleet misses): one-shot unaligned 16B NEON
 //!     scan in 4 vector ops with branchless `offset < n` clamp and zero taken branches on hit.
 //!   - Tier 2 (`16..63B` P80/P85, already verified page-safe by the `0xfc0` check): one 16B
 //!     step for `16..31B`, then a parallel 2x 16B check for `32..63B`. Per `apple_else!`, Apple
@@ -36,8 +35,8 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "and x3, x0, #0xfff",
         "cmp x3, #0xfc0",
         "b.hi 80f",
-        // Tier 1: one-shot 16B unaligned NEON scan covering ALL 0..15B (~95% of fleet hits,
-        // ~60% of fleet misses) in 4 vector ops (dup + cmeq + shrn + fmov), 100% alignment-free.
+        // Tier 1: one-shot 16B unaligned NEON scan covering ALL 0..15B (nearly all fleet
+        // hits, half of fleet misses) in 4 vector ops (dup + cmeq + shrn + fmov), 100% alignment-free.
         "ldr q1, [x0]",
         "cmeq v1.16b, v1.16b, v0.16b",
         "shrn v1.8b, v1.8h, #4",

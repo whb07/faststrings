@@ -1,9 +1,8 @@
 //! `x86_64` AVX2 `memmem` tuned for short/medium/long needles with `O(n + m)` worst-case.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `nlen == 0` returns `haystack` without dereferencing; `nlen > hlen` returns null.
-//! - `nlen == 1` tail-jumps directly to [`super::memchr`].
+//! - `nlen == 1` tail-jumps directly to `super::memchr`.
 //! - `nlen >= 2`: selects two probe bytes (`needle[0]` and a distinct byte from
 //!   `{needle[nlen - 1], needle[nlen / 2], needle[1]}` when available):
 //!   - `span < 16`: scalar 2-byte prefilter (no `ymm`, no `vzeroupper`).

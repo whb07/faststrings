@@ -8,7 +8,7 @@
 //!   compile-time AVX-512 and `not(faststrings_force_sse2)`: exports the AVX2 naked-assembly
 //!   kernels directly with zero runtime dispatch overhead.
 //! - When compiled with `--cfg faststrings_force_sse2`: exports the baseline SSE2
-//!   naked-assembly kernels directly (used to verify the fallback path in CI/tests).
+//!   naked-assembly kernels directly (used to test the fallback path).
 //! - Generic `x86_64` builds: detect AVX-512 (`x86-64-v4`) and AVX2 + SSE4.2 + BMI1 + LZCNT (with
 //!   OSXSAVE/XGETBV) once via CPUID and cache the tier in a byte (`2` = AVX-512, `1` = AVX2,
 //!   `-1` = SSE2):

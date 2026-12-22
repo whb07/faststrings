@@ -1,8 +1,7 @@
-//! `x86_64` AVX2 `strrchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `strrchr`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Tier 1 (`0..31B`, ~75% of fleet): matches below the NUL with `blsmsk`, then `lzcnt` + `cmovc`
+//! - Tier 1 (`0..31B`, ~73% of fleet): matches below the NUL with `blsmsk`, then `lzcnt` + `cmovc`
 //!   (zero hit/miss branch misprediction; `bsr` takes ~0.9 ns on Zen 3).
 //! - Tier 2 (`32..127B`): one fused NUL check. Without a match in `0..128` it returns null at once,
 //!   otherwise it resolves 128-bit masks without branches.
@@ -25,7 +24,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "and edx, 0xfff",
         "cmp edx, 0xfe0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls).
+        // Tier 1: bytes 0..31 (~73% of fleet calls).
         "vmovdqu ymm2, ymmword ptr [rdi]",
         "vpcmpeqb ymm3, ymm2, ymm0",
         "vpcmpeqb ymm2, ymm2, ymm1",

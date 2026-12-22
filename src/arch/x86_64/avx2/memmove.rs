@@ -1,7 +1,6 @@
-//! `x86_64` AVX2 `memmove` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `memmove`.
 //!
 //! Uses `#[unsafe(naked)]` (never `rep movsb`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `0..=256B` (~90% of fleet calls): loads all source registers before any store, making
 //!   every small/medium tier inherently overlap-safe with ZERO overlap branch!
 //!   - `<= 32B`: 100% pure GPR (zero YMM, zero `vzeroupper`).

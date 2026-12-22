@@ -1,11 +1,10 @@
-//! `AArch64` `strnlen` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `strnlen`.
 //!
 //! Uses `#[unsafe(naked)]` with single `ldr q` loads (avoiding the Apple Silicon 4 KiB
 //! page-boundary `ldp q` replay cliff):
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - Default mode:
 //!   - `maxlen == 0` returns `0` immediately without dereferencing `s`.
-//!   - Tier 1 (`0..31B`, ~75-80% of fleet): one-shot unaligned 32B NEON scan with branchless
+//!   - Tier 1 (`0..31B`, ~73% of fleet): one-shot unaligned 32B NEON scan with branchless
 //!     `min(nul_idx, maxlen)` clamp and zero internal branch between `0..15` and `16..31`.
 //!   - Tier 2 (`32..63B` P85): unaligned 32B NEON fast path (already verified page-safe!).
 //!   - Tier 3 (`>= 64B`): cache-line-aligned 64B/iter NEON `ldr q` + `umin`/`uminv` loop
@@ -26,7 +25,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "and x2, x0, #0xfff",
         "cmp x2, #0xfc0",
         "b.hi 80f",
-        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~75-80% of fleet).
+        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~73% of fleet).
         "ldr q0, [x0]",
         "ldr q1, [x0, #16]",
         "cmeq v2.16b, v0.16b, #0",

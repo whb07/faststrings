@@ -1,8 +1,7 @@
-//! `x86_64` AVX2 `strcpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `strcpy`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Tier 1 (`0..31B`, ~75-80% of fleet): one-shot unaligned 32B scan with branchless
+//! - Tier 1 (`0..31B`, ~73% of fleet): one-shot unaligned 32B scan with branchless
 //!   `8..=32B` (len `7..=31`) 4x 8-byte GPR copy — zero size-class branch mispredictions
 //!   across P50 & P80!
 //! - Tier 2 (`32..63B`): unaligned 32B scan with 2-instruction overlapping 32B tail copy.
@@ -22,7 +21,7 @@ pub unsafe extern "C" fn strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
         "and ecx, 0xfff",
         "cmp ecx, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls); also re-entered from cold `80:` at a
+        // Tier 1: bytes 0..31 (~73% of fleet calls); also re-entered from cold `80:` at a
         // 4 KiB page boundary so page-edge large strings reach 128B/iter Tier 3.
         "4:",
         "vmovdqu ymm1, ymmword ptr [rsi]",

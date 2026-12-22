@@ -1053,8 +1053,8 @@ fn test_strchr_strrchr_multi_occurrence_and_state_transitions() {
             buf[al + len] = 0;
             buf[al + len + 1..al + len + 65].fill(b'/');
 
-            // Candidate positions spanning Tier 1 (0..31), Tier 2 (32..63), Tier 2.5 (64..191),
-            // and Tier 3 (192..520) so State 1 -> State 2 and State 2 best-block updates are hit.
+            // Candidate positions in every tier of every backend, so State 1 -> State 2 and State 2
+            // best-block updates are hit.
             let spots: Vec<usize> = [
                 0,
                 15,
@@ -1821,7 +1821,7 @@ fn test_strstr_and_memmem_exhaustive() {
     let mut adv_h = vec![b'a'; adv_hlen + 1];
     adv_h[adv_hlen] = 0;
     let periodic_needles: Vec<Vec<u8>> = vec![
-        [vec![b'a'; 19], vec![b'b'], vec![b'a'; 19]].concat(), // same first & last -> forces FP budget!
+        [vec![b'a'; 19], vec![b'b'], vec![b'a'; 19]].concat(), // same first & last -> trips the debt pointer
         [vec![b'a'; 31], vec![b'b'], vec![b'a'; 31]].concat(),
         [vec![b'a'; 40], vec![b'b']].concat(),
         b"aaabaaaa".to_vec(),

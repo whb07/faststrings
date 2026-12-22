@@ -1,7 +1,7 @@
-//! `x86_64` AVX-512 `memset` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `memset`.
 //!
 //! Uses `#[unsafe(naked)]` with GPRs, `k1` and `zmm16` only (zero `vzeroupper` needed, never
-//! `rep stosb`). Starts with `endbr64` for Intel CET IBT compatibility.
+//! `rep stosb`).
 //!
 //! A mispredicted size class costs ~9 ns on Emerald Rapids, several times a short fill, so the
 //! classes are few and have no size branch inside them:

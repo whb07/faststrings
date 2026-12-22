@@ -1,9 +1,4 @@
-//! `AArch64` `strcspn` tuned for small charsets (`0..=4B`) and arbitrary 256-bit charsets.
-//!
-//! Uses `#[unsafe(naked)]` via [`super::impl_strcspn_kernel!`]:
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility and uses zero `ldp q` loads.
-//! - Empty reject set tail-calls [`super::strlen`].
-//! - Supports both default page-safe NEON and `--features mte-safe` 16B-aligned-only loads.
+//! `AArch64` `strcspn` — delegates to shared `super::impl_strcspn_kernel!`.
 
 impl_strcspn_kernel!(
     fn_name = strcspn,

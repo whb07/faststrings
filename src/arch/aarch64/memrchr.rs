@@ -1,8 +1,7 @@
-//! `AArch64` `memrchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `memrchr`.
 //!
 //! Uses `#[unsafe(naked)]` with single `ldr q` loads (avoiding the Apple Silicon 4 KiB
 //! page-boundary `ldp q` replay cliff):
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - Default mode:
 //!   - `n == 0` returns null immediately without dereferencing `s`.
 //!   - Tier 1 (last 16B): one-shot 16B reverse NEON scan of `[end - 16 .. end)` in 4 vector ops

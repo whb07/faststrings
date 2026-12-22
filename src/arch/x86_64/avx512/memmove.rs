@@ -1,7 +1,6 @@
-//! `x86_64` AVX-512 `memmove` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `memmove`.
 //!
 //! Uses `#[unsafe(naked)]` with `xmm16..zmm24` only (zero `vzeroupper` needed, never `rep movsb`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `0..=512B`: plain load-all-then-store-all tiers (overlap-safe with no overlap branch),
 //!   storing head-first (see `copy_33_512!`):
 //!   - `0..=15B`: pure GPR (2x qword / 2x dword / 3x byte).

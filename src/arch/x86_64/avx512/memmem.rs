@@ -1,9 +1,8 @@
 //! `x86_64` AVX-512 `memmem` tuned for short/medium/long needles with `O(n + m)` worst-case.
 //!
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm17`, `zmm20..zmm22`, `zmm24`, and `k1..k7` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `nlen == 0` returns `haystack` without dereferencing; `nlen > hlen` returns null.
-//! - `nlen == 1` tail-jumps directly to [`super::memchr`].
+//! - `nlen == 1` tail-jumps directly to `super::memchr`.
 //! - `nlen <= 64`: preloads needle into `zmm24` with fault-suppressed `vmovdqu8 zmm24{k7}{z}`
 //!   for 1-instruction `vpcmpnequb k4{k7}` verification (zero size branches, strictly in-bounds!).
 //! - `span <= 64`: one-shot fault-suppressed masked ZMM 2-byte prefilter (no scalar loop).

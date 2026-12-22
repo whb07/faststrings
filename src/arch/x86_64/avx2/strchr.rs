@@ -1,6 +1,4 @@
-//! `x86_64` AVX2 `strchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
-//!
-//! Uses `#[unsafe(naked)]` via the shared `impl_strchr_kernel!` generator in `avx2/mod.rs`.
+//! `x86_64` AVX2 `strchr` — delegates to shared `super::impl_strchr_kernel!`.
 
 impl_strchr_kernel!(
     fn_name = strchr,

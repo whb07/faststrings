@@ -12,14 +12,15 @@
 //!   `memset`, `memcmp`, `memchr`, `memrchr`, `memmem`, `strlen`, `strnlen`, `strchr`,
 //!   `strchrnul`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strcmp`, `strncmp`,
 //!   `strcpy`, `stpcpy`, `strncpy`, `stpncpy`).
-//! - `mte-safe`: on `AArch64`, restrict NUL-terminated string scans to 16-byte-aligned-only
-//!   loads so scans never cross an Arm MTE 16-byte memory tagging granule.
+//! - `mte-safe`: on `AArch64`, restrict the scans of every routine that may over-read (all string
+//!   routines, `memchr`, `memrchr` and `memccpy`) to 16-byte-aligned loads, so they never cross an
+//!   Arm MTE 16-byte memory tagging granule.
 //!
 //! # Hardening & Sanitizers
 //!
-//! - All `AArch64` assembly entry points begin with `hint #34` (`bti c`) for Linux BTI
-//!   compatibility (a free NOP on Apple Silicon / ARMv8.0–8.4).
-//! - Under Miri (`#[cfg(miri)]`) and `AddressSanitizer` (`-Zsanitizer=address`),
+//! - All assembly entry points begin with `hint #34` (`bti c`, Linux BTI) on `AArch64` and
+//!   `endbr64` (Intel CET IBT) on `x86_64`.
+//! - Under Miri (`#[cfg(miri)]`) and sanitizers (`-Zsanitizer=address`, `hwaddress` or `memory`),
 //!   all routines automatically route to the portable Rust fallbacks so sanitizer and
 //!   interpreter runs work cleanly out of the box.
 

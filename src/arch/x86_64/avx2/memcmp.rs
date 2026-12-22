@@ -1,7 +1,6 @@
-//! `x86_64` AVX2 `memcmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `memcmp`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `8..=32B` (~65% of fleet calls): four 8-byte lanes; `cmovne` picks the offset of the first
 //!   differing one, `bswap` + `seta`/`sbb` order it. No size or equal/diff branches, strictly
 //!   in-bounds, zero YMM.

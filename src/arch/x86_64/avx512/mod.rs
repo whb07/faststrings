@@ -78,7 +78,7 @@ macro_rules! nt_fill_zmm {
 /// Shared AVX-512 `strchr` / `strchrnul` kernel generator: scans for the first byte that is
 /// `(c as u8)` or NUL. Uses `zmm16..24` and `k0..k4` only (zero `vzeroupper` needed).
 ///
-/// - Tier 1 (`0..31B`, ~75% of fleet): one unaligned 32B EVEX check (a 64B one almost always splits
+/// - Tier 1 (`0..31B`, ~73% of fleet): one unaligned 32B EVEX check (a 64B one almost always splits
 ///   a cache line).
 /// - Tier 2 (`32..287B`): one fused unaligned check resolved without branches. Stepping to a 256B
 ///   boundary first costs a mispredict per call, because the alignment of `s` is random.
@@ -470,7 +470,7 @@ macro_rules! impl_strcpy_kernel {
                 "and ecx, 0xfff",
                 "cmp ecx, 0xfc0",
                 "ja 80f",
-                // Tier 1: bytes 0..31 (~75% of fleet), also re-entered from the cold path at a
+                // Tier 1: bytes 0..31 (~73% of fleet), also re-entered from the cold path at a
                 // 4 KiB boundary, so Tiers 2..3 always start from a proven NUL-free 32B head.
                 // `[rsi..rsi+64)` is proven within one 4 KiB page for Tiers 1 and 2.
                 "5:",

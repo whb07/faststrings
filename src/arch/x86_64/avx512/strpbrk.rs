@@ -1,5 +1,5 @@
 //! `x86_64` AVX-512 `strpbrk` — delegates shared stop-polarity `vpcmpistri`, ZMM nibble-LUT,
-//! and 2..=4-byte ZMM engines to [`super::impl_strcspn_kernel!`].
+//! and 2..=4-byte ZMM engines to `super::impl_strcspn_kernel!`.
 //!
 //! Uses `xmm1` (128-bit `vpcmpistri`, upper bits zero), `xmm16..zmm29`, and `k0..k4`
 //! (zero `vzeroupper` needed).

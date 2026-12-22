@@ -223,8 +223,9 @@ unsafe fn strstr_loop<const PERIODIC: bool>(
 
 /// Exact `O(hlen + nlen)` Two-Way search for `needle[0..nlen]` inside `hay[0..hlen]`.
 ///
-/// Called both directly from [`crate::portable::memmem`] and via `extern "C"` tail-call
-/// from SIMD kernels when the false-positive budget is exhausted.
+/// Called directly from [`crate::portable::memmem`], and via `extern "C"` tail-call from the SSE2
+/// `memmem` (always) and the other SIMD kernels (once their debt pointer catches up with the scan,
+/// see [`DEBT_SLACK`]).
 ///
 /// # Safety
 ///

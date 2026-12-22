@@ -1,7 +1,6 @@
-//! `x86_64` AVX-512 `memcmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `memcmp`.
 //!
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm20` and `k0..k3` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `1..=128B` (~85% of fleet): two masked, fault-suppressed 64B lanes over the first and last
 //!   `min(n, 64)` bytes. No size branch and no equal/diff branch: a mispredict costs ~9 ns on Emerald
 //!   Rapids, several times the compare itself. If either 64B head window crosses a 4 KiB page, it

@@ -1,8 +1,7 @@
-//! `x86_64` AVX2 `strlen` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `strlen`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Tier 1 (`0..63B`, ~79% of fleet): two 32B compares behind one branch. A 32B window is ~0.4 ns
+//! - Tier 1 (`0..63B`, ~78% of fleet): two 32B compares behind one branch. A 32B window is ~0.4 ns
 //!   faster on repeated short lengths but mispredicts more on mixed ones (Zen 3 fleet: 8.5 vs
 //!   8.3 ns).
 //! - Tier 2 (`64..191B`): one fused unaligned check resolved without branches (a branch per 32B

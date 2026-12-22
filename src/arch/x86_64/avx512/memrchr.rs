@@ -1,7 +1,6 @@
-//! `x86_64` AVX-512 `memrchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `memrchr`.
 //!
 //! Uses `#[unsafe(naked)]` with `ymm16`, `zmm16`, and `k0..k6` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `s`.
 //! - Tier 1 (last 32B): one-shot page-safe 32B EVEX reverse scan (`((s + n - 1) & 0xfe0) != 0`)
 //!   with branchless `bsr` + `cmovb` bounds clamp — resolves ALL hits in the last 32 bytes

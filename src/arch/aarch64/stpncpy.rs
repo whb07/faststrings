@@ -1,9 +1,4 @@
-//! `AArch64` `stpncpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
-//!
-//! Uses `#[unsafe(naked)]` via [`super::impl_strncpy_kernel!`]:
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility and uses zero `ldp q` loads.
-//! - Returns pointer to the first written NUL byte, or `dst + n` if truncated.
-//! - Supports both default page-safe NEON and `--features mte-safe` 16B-aligned-only loads.
+//! `AArch64` `stpncpy` — delegates to shared `super::impl_strncpy_kernel!`.
 
 impl_strncpy_kernel!(
     fn_name = stpncpy,

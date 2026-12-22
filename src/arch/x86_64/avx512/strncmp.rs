@@ -1,9 +1,8 @@
-//! `x86_64` AVX-512 `strncmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `strncmp`.
 //!
 //! Uses `#[unsafe(naked)]` with `ymm16`, `zmm16..zmm21`, and `k0..k5` only (zero `vzeroupper`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - Zero-length (`n == 0`) returns `0` immediately without dereferencing `a` or `b`.
-//! - Tier 1 (`0..31B`, ~75-80% of fleet): exact `((a ^ (a+31)) | (b ^ (b+31))) & 0x1000` page
+//! - Tier 1 (`0..31B`, ~73% of fleet): exact `((a ^ (a+31)) | (b ^ (b+31))) & 0x1000` page
 //!   check (halves cold rate and 64B splits) + single-mask `vptestmb` + `vpcmpeqb{k2}` + `kmovd` +
 //!   `inc` + branchless `n` clamp.
 //! - Tier 2..2.5 (`32..255B`): single exact 256B page check, then `+32` (32B YMM) + `+64/+128/+192`
@@ -29,7 +28,7 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "or eax, ecx",
         "test eax, 0x1000",
         "jne 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls) — 32B YMM + single-mask `inc` + branchless clamp.
+        // Tier 1: bytes 0..31 (~73% of fleet calls) — 32B YMM + single-mask `inc` + branchless clamp.
         "vmovdqu64 ymm16, ymmword ptr [rdi]",
         "vptestmb k2, ymm16, ymm16",
         "vpcmpeqb k1{{k2}}, ymm16, ymmword ptr [rsi]",

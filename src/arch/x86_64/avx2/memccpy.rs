@@ -1,8 +1,6 @@
-//! `x86_64` AVX2 single-pass `memccpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B,
-//! P90=128..256B.
+//! `x86_64` AVX2 single-pass `memccpy`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `dst` or `src` or touching `ymm`.
 //! - Tier 1 (`1..=32B`, ~75% of fleet): one-shot page-safe 32B scan feeding a single-branch
 //!   branchless `8..=32B` 4x GPR copy (writes strictly `[dst, dst + min(pos + 1, n))`).

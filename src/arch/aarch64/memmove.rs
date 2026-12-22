@@ -1,8 +1,7 @@
-//! `AArch64` `memmove` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `memmove`.
 //!
 //! Uses `#[unsafe(naked)]` with zero `ldp q` loads (avoiding the Apple Silicon 4 KiB
-//! page-boundary `ldp q` replay cliff). Starts with `hint #34` (`bti c`) for Linux BTI
-//! compatibility.
+//! page-boundary `ldp q` replay cliff).
 //!
 //! `0..=256B` (~90% of fleet calls) loads ALL source bytes into caller-saved registers before
 //! issuing any store, so it is overlap-safe without a direction branch. `> 256B` picks a forward or

@@ -1,12 +1,11 @@
-//! `AArch64` `strcmp` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `strcmp`.
 //!
 //! Uses `#[unsafe(naked)]` with single `ldr q` loads (avoiding the Apple Silicon 4 KiB
 //! page-boundary `ldp q` replay cliff):
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - Default mode:
 //!   - Exact `max(a & 0xfff, b & 0xfff) <= 0xfc0` entry check (0% false positives vs `a | b`),
 //!     proving all 64 bytes `[0..64)` page-safe up front.
-//!   - Tier 1 (`0..31B`, ~75-80% of fleet): fall-through one-shot 32B NEON `cmeq` + `orn` scan
+//!   - Tier 1 (`0..31B`, ~73% of fleet): fall-through one-shot 32B NEON `cmeq` + `orn` scan
 //!     (2-cycle NEON critical path, zero taken branches on diff/NUL).
 //!   - Tier 2 (`32..63B`): unaligned 32B NEON check falling straight through into Tier 3.
 //!   - Tier 3 (`>= 64B`): aligns `a` forward to 64B (`64 | 4096`), streams 64B/iter via
@@ -31,7 +30,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "csel x4, x3, x2, lo", // max(a & 0xfff, b & 0xfff)
         "cmp x4, #0xfc0",
         "b.hi 80f",
-        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~75-80% of fleet) —
+        // Tier 1: one-shot 32B unaligned NEON scan covering ALL 0..31B (~73% of fleet) —
         // falls straight through on diff/NUL!
         // `orn(cmeq(a, 0), cmeq(a, b))` == `(a == 0) | (a != b)` in 2 NEON cycles!
         "ldr q0, [x0]",

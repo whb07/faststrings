@@ -1,10 +1,9 @@
-//! `AArch64` `memmem` tuned for P50..P90 fleet distributions and large scans.
+//! `AArch64` `memmem`.
 //!
 //! Uses `#[unsafe(naked)]` with single `ldr q` loads (zero `ldp q` Apple Silicon cliff)
 //! and strictly in-bounds reads (`[haystack, haystack + hlen)`, inherently MTE-safe):
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - `nlen == 0` returns `haystack` immediately; `hlen < nlen` returns null; `nlen == 1`
-//!   tail-calls [`super::memchr`].
+//!   tail-calls `super::memchr`.
 //! - `nlen >= 2`:
 //!   - `1 <= rem <= 7` (`rem = hlen - nlen + 1`): fused 2-byte `ccmp` scalar prefilter.
 //!   - `8 <= rem <= 15`: 1-shot parallel 2x8B NEON prefilter (`d0..d3`).

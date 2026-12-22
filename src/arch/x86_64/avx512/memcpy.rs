@@ -1,7 +1,6 @@
-//! `x86_64` AVX-512 `memcpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX-512 `memcpy`.
 //!
 //! Uses `#[unsafe(naked)]` with GPRs and `ymm16..zmm23` only (zero `vzeroupper` needed, never `rep movsb`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns immediately without touching either pointer.
 //! - `1..=32B` (~75% of fleet): branchless 4x 8-byte GPR copy for `8..=32B` (plus `1..=7B`
 //!   size classes), stored tail-first / head-last.

@@ -1,7 +1,6 @@
 //! `AArch64` `strspn` tuned for small charsets (`0..=4B`) and arbitrary 256-bit charsets.
 //!
-//! Uses `#[unsafe(naked)]` via [`super::impl_spn_body!`]:
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility and uses zero `ldp q` loads.
+//! Uses `#[unsafe(naked)]` via `super::impl_spn_body!`:
 //! - Tier 0 (`accept == ""`): returns `0` in 2 instructions.
 //! - Tier 1a (`1..=2B` set, e.g. `" \t"`): 2x NEON `cmeq` + `orr` per 16B (`32B/iter` aligned).
 //! - Tier 1b (`3..=4B` set, e.g. `" \t\r\n"`): 4x NEON `cmeq` + `orr` per 16B (`32B/iter` aligned).

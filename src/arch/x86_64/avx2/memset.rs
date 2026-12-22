@@ -1,8 +1,7 @@
-//! `x86_64` AVX2 `memset` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `memset`.
 //!
 //! Uses `#[unsafe(naked)]` with pure GPR small fills and explicit AVX2 loops
 //! (never `rep stosb`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `<= 32B` (~75% of fleet calls): 100% GPR (`imul` splat), branchless 4x 8-byte stores
 //!   for `8..=32B`, zero SIMD / zero `vzeroupper`.
 //! - `33..=64B`: 2x `vmovdqu ymm`.

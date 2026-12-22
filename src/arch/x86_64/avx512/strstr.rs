@@ -3,8 +3,7 @@
 //!
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm18`, `zmm24`, `xmm25`, and `k0..k4`, `k7` only (zero
 //! `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - Empty needle returns `haystack`; 1-byte needle tail-jumps to [`super::strchr`].
+//! - Empty needle returns `haystack`; 1-byte needle tail-jumps to `super::strchr`.
 //! - Multi-byte needle (`nlen >= 2`): preloads `needle[0..nlen]` into `zmm24` with exact
 //!   `k7 = bzhi(-1, nlen)` verify mask when `nlen <= 63` (page-safe), or its first 64 bytes with
 //!   `k7` all ones for a longer needle, and picks two distinct probe bytes `(b0, b1)` at
@@ -14,8 +13,8 @@
 //!   and `[cand..cand+nlen)` all stay strictly inside the same 4 KiB page!).
 //! - The page-edge chunk (`(p & 0xfff) == 0xfc0`) and the cold page-cross entry apply the second
 //!   probe from the block's own `b1` mask shifted down by `off` (top `off` lanes, whose `b1` byte
-//!   lies in the next block, count as candidates), so a run of `needle[0]` at a page edge no
-//!   no longer charges a false positive per lane, and no load ever touches the next page.
+//!   lies in the next block, count as candidates), so a run of `needle[0]` at a page edge
+//!   does not charge a false positive per lane, and no load ever touches the next page.
 //! - Candidate verification executes a single fault-suppressed `vpcmpnequb k3{k7}` (for a
 //!   needle longer than 63 bytes, of its first 64 bytes, then a scalar loop for the rest) when
 //!   the candidate's whole 64B window stays on its page (else a scalar loop, so masked-off lanes

@@ -3,6 +3,9 @@
 //! Routes `#[cfg(miri)]` and sanitizer builds (`-Zsanitizer=address`/`hwaddress`/`memory`,
 //! detected by `build.rs` as `cfg(faststrings_sanitizer)`) to [`crate::portable`] so Miri
 //! and `ASan` work cleanly out of the box on both stable and nightly Rust.
+//!
+//! "Fleet" percentages and P50/P80/P85/P90 in kernel comments refer to the size distribution of
+//! `sample_fleet_size` in `benches/vs_glibc.rs`.
 
 /// Final template piece of every naked kernel: raises the alignment of the kernel's own
 /// function section (`.text.<symbol>`) to 64 bytes, so its entry instruction (`endbr64` /

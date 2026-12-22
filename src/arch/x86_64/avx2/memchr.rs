@@ -1,11 +1,10 @@
-//! `x86_64` AVX2 `memchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `memchr`.
 //!
 //! Uses `#[unsafe(naked)]` with strictly forward, page-safe, remaining-budget scanning
 //! (full C11 §7.24.5.1 / POSIX compliance: stops as soon as `c` is found without faulting
 //! on unmapped pages past the match, and never wraps on huge `n` including `usize::MAX`):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `s`.
-//! - Tier 1 (`0..31B`, ~75-80% of fleet): fall-through one-shot unaligned 32B `vpcmpeqb` +
+//! - Tier 1 (`0..31B`, ~73% of fleet): fall-through one-shot unaligned 32B `vpcmpeqb` +
 //!   `vpmovmskb` + `tzcnt` clamped to `n` (zero taken branches on hit).
 //! - Tier 2 (`32..63B`): unaligned 32B `vpcmpeqb` (already proven page-safe by `0xfc0`).
 //! - Tier 2.5 (`64..191B` P85): 64B-aligned sequential 4x 32B checks with remaining budget.
@@ -30,7 +29,7 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls) — falls straight through on hit!
+        // Tier 1: bytes 0..31 (~73% of fleet calls) — falls straight through on hit!
         "vpcmpeqb ymm1, ymm0, ymmword ptr [rdi]",
         "vpmovmskb eax, ymm1",
         "test eax, eax",

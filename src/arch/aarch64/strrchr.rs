@@ -1,11 +1,10 @@
-//! `AArch64` `strrchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `strrchr`.
 //!
 //! Uses `#[unsafe(naked)]` with `bit #0x33` nibble encoding, `addp` reductions,
 //! single `ldr q` loads (avoiding the Apple Silicon 4 KiB page-boundary `ldp q` cliff),
 //! GPR-resolved `32..63B` fallback, and two-state 64B/iter NEON loops:
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
 //! - Default mode:
-//!   - One-shot unaligned 32B NEON scan covers ALL `0..31B` (~75-80% of fleet calls).
+//!   - One-shot unaligned 32B NEON scan covers ALL `0..31B` (~73% of fleet calls).
 //!   - Single-stage `bit #0x33` + `shrn` `32..63B` fast path with fall-through exit and
 //!     pure-GPR fallback to Tier 1!
 //!   - State 1 (no match yet): 64B/iter `cmeq` + `cmhs` + `addp` skip loop with instant miss exit.
@@ -27,7 +26,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "movi v28.16b, #0x33",
         "cmp x2, #0xfc0",
         "b.hi 80f",
-        // Tier 1: One-shot 32-byte unaligned branchless NEON scan covering ALL 0..31B (~75-80%).
+        // Tier 1: One-shot 32-byte unaligned branchless NEON scan covering ALL 0..31B (~73% of fleet).
         "ldr q1, [x0]",
         "ldr q2, [x0, #16]",
         "cmeq v3.16b, v1.16b, #0",
@@ -43,7 +42,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "orr x5, x3, x4",
         "tst x5, #0xcccccccccccccccc",
         "b.eq 10f", // No NUL in 0..31B!
-        // Fast 0..15B exit (P50 = 50% of calls).
+        // Fast 0..15B exit (~46% of fleet calls).
         "ands x7, x3, #0xcccccccccccccccc",
         "b.eq 5f",
         "sub x7, x7, #1",
@@ -54,7 +53,7 @@ pub unsafe extern "C" fn strrchr(_s: *const u8, _c: i32) -> *const u8 {
         "sub x9, x9, x6, lsr #2",
         "csel x0, x9, xzr, ne",
         "ret",
-        // 16..31B exit (P80 = 25% of calls): z0 == 0 and z1 != 0.
+        // 16..31B exit (~28% of fleet calls): z0 == 0 and z1 != 0.
         "5:",
         "and x8, x4, #0xcccccccccccccccc",
         "sub x8, x8, #1",

@@ -1,4 +1,4 @@
-//! `x86_64` AVX-512 `stpncpy` — delegates to shared [`super::impl_strncpy_kernel!`].
+//! `x86_64` AVX-512 `stpncpy` — delegates to shared `super::impl_strncpy_kernel!`.
 
 impl_strncpy_kernel!(
     fn_name = stpncpy,

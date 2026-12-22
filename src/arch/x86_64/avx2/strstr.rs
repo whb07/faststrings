@@ -2,9 +2,8 @@
 //! verification, and `O(n + m)` worst-case.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - Empty needle (`needle[0] == 0`) returns `haystack` immediately; 1-byte needle tail-jumps
-//!   directly to [`super::strchr`].
+//!   directly to `super::strchr`.
 //! - Multi-byte needle (`nlen >= 2`): selects `b0 = needle[0]` and a distinct second byte `b1`
 //!   at `off` in `1..=15` (if one exists within the first 16 bytes of `needle`).
 //! - When `needle[0..16)` is page-safe and contains the terminating NUL (`nlen` in `2..=15`),

@@ -1,11 +1,9 @@
-//! `x86_64` AVX-512 single-pass `memccpy` tuned for P50=8..16B, P80=24..32B, P85=64..128B,
-//! P90=128..256B.
+//! `x86_64` AVX-512 single-pass `memccpy`.
 //!
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm20` and `k0..k6` only (zero `vzeroupper` needed):
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `dst` or `src`.
 //! - Direct GPR `vpbroadcastb zmm16, edx`.
-//! - Tier 1 (`1..=64B`, ~82% of fleet): one 64B scan, branchless `tzcnt` + `cmovb` copy length
+//! - Tier 1 (`1..=64B`, ~77% of fleet): one 64B scan, branchless `tzcnt` + `cmovb` copy length
 //!   `min(pos + 1, n)`, then an exact-length copy (branchless 4x GPR for `8..=32B`, 2x EVEX
 //!   `ymm` for `33..=64B`) re-read from the page-safe source window.
 //! - Tier 2.5 / 3 (`> 64B`): aligns `rsi` to 64B (`64 | 4096`), fuses 64B and 256B/iter
@@ -37,7 +35,7 @@ pub unsafe extern "C" fn memccpy(
         "kmovq r8, k0",
         "cmp rcx, 64",
         "ja 20f",
-        // 1..=64 bytes (~82% of fleet): branchless hit vs miss, `rcx = min(pos + 1, n)`.
+        // 1..=64 bytes (~77% of fleet): branchless hit vs miss, `rcx = min(pos + 1, n)`.
         "1:",
         "tzcnt r9, r8",
         "lea r10, [r9 + 1]",

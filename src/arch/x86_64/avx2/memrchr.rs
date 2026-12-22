@@ -1,7 +1,6 @@
-//! `x86_64` AVX2 `memrchr` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `memrchr`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `n == 0` returns null immediately without dereferencing `s`.
 //! - Tier 1: the last 32 bytes whatever `n` is, tested for a match before any size check, so hits near
 //!   the end never depend on a size branch. A match below `s` (only possible for `n < 32`) becomes

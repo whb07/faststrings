@@ -2,8 +2,7 @@
 //! and arbitrary 256-byte reject sets.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
-//! - `len(reject) == 0`: direct tail-jump to [`super::strlen`].
+//! - `len(reject) == 0`: direct tail-jump to `super::strlen`.
 //! - `len(reject) == 1..=4`: zero-table 32B/iter AVX2 `vpcmpeqb` + `vpor` scan.
 //! - `len(reject) == 5..=16`: zero-setup 2x-unrolled `vpcmpistri` (128-bit XMM, no `vzeroupper`)
 //!   for the first 512 bytes, seamlessly upgrading to the 64B/iter AVX2 `vpshufb` + `vptest` loop.

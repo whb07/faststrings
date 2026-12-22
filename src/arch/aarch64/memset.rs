@@ -1,11 +1,11 @@
-//! `AArch64` `memset` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `AArch64` `memset`.
 //!
 //! Uses `#[unsafe(naked)]` with branch-entropy minimization, flat branch hierarchy, and
-//! tail-first / head-last overlapping short stores (so a caller's read of `dst[0..8)` right
-//! after `memset` forwards cleanly from one store on both Neoverse N3 and Apple Silicon):
-//! - Starts with `hint #34` (`bti c`) for Linux BTI compatibility.
-//! - `8..=32B` (~65% of fleet calls): 0 taken branches, branchless 4x `str d0` (tail-first / head-last).
-//! - `65..=128B` (P85): 1 taken branch, 4x `stp q0, q0` (tail-first / head-last).
+//! overlapping short stores ordered so that none lands on `dst[0..8)` after the store at `dst` (a
+//! caller's read of `dst[0..8)` right after `memset` then forwards cleanly from one store on both
+//! Neoverse N3 and Apple Silicon):
+//! - `8..=32B` (~65% of fleet calls): 0 taken branches, branchless 4x `str d0`, `[dst]` last.
+//! - `65..=128B` (P85): 1 taken branch, 4x `stp q0, q0`, `[dst]` last.
 //! - `33..=64B`: 2 taken branches, 4x `str q0` (`[end - 32]` first, the only store that can
 //!   overlap `dst[0..8)`, then ascending; Neoverse N3: 64B unaligned 1.48 vs 1.77 ns head-last).
 //! - `129..=192B` (P90): 3 taken branches, 6x `stp q0, q0`; `193..=256B`: 4 taken branches, 8x `stp q0, q0`.

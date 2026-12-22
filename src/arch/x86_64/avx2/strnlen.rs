@@ -1,9 +1,8 @@
-//! `x86_64` AVX2 `strnlen` tuned for P50=8..16B, P80=24..32B, P85=64..128B, P90=128..256B.
+//! `x86_64` AVX2 `strnlen`.
 //!
 //! Uses `#[unsafe(naked)]`:
-//! - Starts with `endbr64` for Intel CET IBT compatibility.
 //! - `maxlen == 0` returns `0` immediately without dereferencing `s`.
-//! - Tier 1 (`0..31B`, ~75-80% of fleet): fall-through one-shot unaligned 32B `vpcmpeqb` +
+//! - Tier 1 (`0..31B`, ~73% of fleet): fall-through one-shot unaligned 32B `vpcmpeqb` +
 //!   `vpmovmskb` + `tzcnt` branchlessly clamped to `maxlen` (zero taken branches on hit).
 //! - Tier 2 (`32..127B`): one fused unaligned 96B check resolved without branches (a branch per
 //!   32B chunk mispredicts on mixed lengths).
@@ -25,7 +24,7 @@ pub unsafe extern "C" fn strnlen(_s: *const u8, _maxlen: usize) -> usize {
         "and ecx, 0xfff",
         "cmp ecx, 0xfe0",
         "ja 80f",
-        // Tier 1: bytes 0..31 (~75-80% of fleet calls) — falls straight through on hit!
+        // Tier 1: bytes 0..31 (~73% of fleet calls) — falls straight through on hit!
         "vpcmpeqb ymm1, ymm0, ymmword ptr [rdi]",
         "vpmovmskb eax, ymm1",
         "test eax, eax",

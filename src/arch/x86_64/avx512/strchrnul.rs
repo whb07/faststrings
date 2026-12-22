@@ -2,10 +2,7 @@
 
 impl_strchr_kernel!(
     fn_name = strchrnul,
-    off = "eax",
-    mask = "ecx",
-    page_cross = "16f",
-    page_cross_stub = "16:\njmp 80f",
+    entry = one_line,
     ret_rdi = "add rax, rdi",
     ret_rcx = "add rax, rcx",
 );

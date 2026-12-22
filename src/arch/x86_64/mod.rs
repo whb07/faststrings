@@ -951,6 +951,25 @@ mod tests {
 
     cfg_x86_tier! {
         has_avx512 =>
+        /// Guards the "Short paths" rule in the `avx512` module docs, which no other test would
+        /// notice breaking. Only reads code bytes, so it runs on any host.
+        #[test]
+        fn short_paths_fit_one_cache_line() {
+            const RET: u8 = 0xC3;
+            for (name, entry, ret_at) in [
+                ("strchrnul", super::avx512::strchrnul as *const (), 63),
+                ("memchr", super::avx512::memchr as *const (), 60),
+                ("memrchr", super::avx512::memrchr as *const (), 62),
+            ] {
+                assert_eq!(entry.addr() % 64, 0, "{name} must start on a cache line");
+                assert_eq!(
+                    unsafe { entry.cast::<u8>().add(ret_at).read() },
+                    RET,
+                    "{name}: the short path's `ret` moved from byte {ret_at}; keep it below 64"
+                );
+            }
+        }
+
         #[test]
         fn avx512_backend_matches_portable() {
             if host_tier() < 2 {

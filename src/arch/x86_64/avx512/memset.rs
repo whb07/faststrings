@@ -18,6 +18,7 @@
 //!
 //! The cost of masked stores is that they do not store-forward: reading back a fresh `<= 64B` fill
 //! takes ~10 ns instead of ~4.5 ns (glibc's `memset` has the same property).
+//! On Zen 5 the "+ read dst" fleet trace is the one that loses to glibc: 7.55 vs 7.18 ns.
 
 use core::arch::naked_asm;
 

@@ -21,12 +21,28 @@
 //!   64B store takes ~10 ns instead of ~4.7 ns. Using 4x `ymm` stores for `65..=128B` copies avoids
 //!   that but costs ~0.67 ns per call, so they stay `zmm`.
 //!
+//! Short paths: kernels start on a 64B cache line (`kernel_section_align!`), and on Zen 5 a short
+//! path whose `ret` ends in a second line costs about a cycle per call. Two ways to save bytes:
+//! `page_cross_stub!` (4 bytes), and `eax` for the page offset (`and`/`cmp` with an immediate are a
+//! byte shorter). This fits `strchrnul`, `memchr` and `memrchr` in one line, which the
+//! `short_paths_fit_one_cache_line` test checks. `strcmp` gained nothing from it and `strchr`
+//! cannot fit. Not measured on Intel.
+//!
 //! Tried and rejected on Sapphire Rapids: VEX `ymm` short paths (with `vzeroupper`) in front of the
 //! EVEX `zmm` loops, for `strchr`, `strchrnul`, `memrchr`, `strcmp` and `strncmp`. All five got
 //! slower at `32..256B`.
 //!
 //! Not benchmarked on Skylake-SP, Cascade Lake or Ice Lake, which lower their clocks for 512-bit
 //! code; generic builds still select these kernels there.
+
+/// Jump to the cold path at `80:`, placed right after a kernel's short path under the same label.
+/// Numeric labels bind to the nearest definition, so the kernel's page-cross branch to `80f` reaches
+/// this stub in its 2-byte form instead of the far cold path in its 6-byte form.
+macro_rules! page_cross_stub {
+    () => {
+        "80:\njmp 80f"
+    };
+}
 
 /// 64B cache-line-aligned 256B/iter AVX-512 non-temporal fill (`zmm16` -> `[rdi, rdi + rdx)`),
 /// shared by `memset` and `impl_strncpy_kernel!` (`strncpy`/`stpncpy` zero-pad).
@@ -88,23 +104,30 @@ macro_rules! nt_fill_zmm {
 /// `$ret_rdi` / `$ret_rcx` turn the hit offset `rax` from `rdi` / `rcx` into the return value: just
 /// the pointer for `strchrnul`; `strchr` reads the byte back and returns null if it is not `c`.
 ///
-/// `$off` / `$mask` hold the page offset and the Tier 1 match mask (`eax` and `ecx`, either way
-/// round); `$page_cross` is the label of the cold path, or of `$page_cross_stub`, which jumps to it.
-/// `strchrnul` picks them so that entry to `ret` is exactly 64 bytes, one cache line: `and`/`cmp`
-/// with an immediate are a byte shorter on `eax`, and a stub in reach makes the branch 2 bytes.
-/// Ending 6 bytes into a second line cost a cycle per call on Zen 5 (2.04 vs 1.81 ns; glibc 1.81),
-/// and the same code moved 16 bytes forward costs it again. `strchr` cannot fit (74 bytes); the
-/// `strchrnul` choices only made its misses 0.1-0.2 ns slower.
+/// `entry = one_line` (`strchrnul`) makes entry to `ret` exactly 64 bytes, one cache line (see the
+/// module docs). At 70 bytes a fleet hit cost a cycle more on Zen 5 (2.04 vs 1.81 ns; glibc 1.81),
+/// and the same code moved 16 bytes forward costs it again. In `vs_glibc`, both this and glibc's
+/// version switch between two speeds from run to run: 1.58 -> 1.43 (glibc 1.42) in the fast one,
+/// 2.07 -> 1.82 (glibc 1.82) in the slow one, so compare many runs. `entry = plain` is for `strchr`,
+/// which needs 74 bytes; `one_line` only made its misses 0.1-0.2 ns slower.
 macro_rules! impl_strchr_kernel {
     (
         fn_name = $fn_name:ident,
-        off = $off:literal,
-        mask = $mask:literal,
-        page_cross = $page_cross:literal,
-        page_cross_stub = $page_cross_stub:literal,
+        entry = one_line,
         ret_rdi = $ret_rdi:literal,
         ret_rcx = $ret_rcx:literal,
     ) => {
+        impl_strchr_kernel!(@ $fn_name, "eax", "ecx", page_cross_stub!(), $ret_rdi, $ret_rcx);
+    };
+    (
+        fn_name = $fn_name:ident,
+        entry = plain,
+        ret_rdi = $ret_rdi:literal,
+        ret_rcx = $ret_rcx:literal,
+    ) => {
+        impl_strchr_kernel!(@ $fn_name, "ecx", "eax", "", $ret_rdi, $ret_rcx);
+    };
+    (@ $fn_name:ident, $off:literal, $mask:literal, $stub:expr, $ret_rdi:literal, $ret_rcx:literal) => {
         #[must_use]
         #[unsafe(naked)]
         #[allow(clippy::too_many_lines)]
@@ -115,7 +138,7 @@ macro_rules! impl_strchr_kernel {
                 concat!("mov ", $off, ", edi"),
                 concat!("and ", $off, ", 0xfff"),
                 concat!("cmp ", $off, ", 0xfe0"),
-                concat!("ja ", $page_cross),
+                "ja 80f",
                 "vmovdqu64 ymm17, ymmword ptr [rdi]",
                 "vpxorq ymm18, ymm16, ymm17",
                 "vpminub ymm18, ymm17, ymm18",
@@ -127,7 +150,7 @@ macro_rules! impl_strchr_kernel {
                 concat!("tzcnt eax, ", $mask),
                 $ret_rdi,
                 "ret",
-                $page_cross_stub,
+                $stub,
                 // Tier 2: page-safe up to page offset `0xee0`.
                 ".p2align 4",
                 "10:",
@@ -483,7 +506,7 @@ macro_rules! impl_strcpy_kernel {
                 "and ecx, 0xfff",
                 "cmp ecx, 0xfc0",
                 "ja 80f",
-                // Tier 1: bytes 0..31 (~73% of fleet), also re-entered from the cold path at a
+                // Tier 1: bytes 0..31, also re-entered from the cold path at a
                 // 4 KiB boundary, so Tiers 2..3 always start from a proven NUL-free 32B head.
                 // `[rsi..rsi+64)` is proven within one 4 KiB page for Tiers 1 and 2.
                 "5:",

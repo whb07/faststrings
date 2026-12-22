@@ -4,7 +4,7 @@
 //! - Tier 1 (`0..31B`, ~73% of fleet): exact `((a ^ (a+31)) | (b ^ (b+31))) & 0x1000` page
 //!   check (halves cold rate and 64B cache-line splits vs 64B ZMM) + single-mask `vptestmb` +
 //!   `vpcmpeqb{k2}` + `kmovd` + `inc` (1 Port 0 opmask op instead of 3). Entry to `ret` is 68 bytes;
-//!   fitting it in one 64B cache line, which helps `memchr`, changed nothing on Zen 5.
+//!   fitting it in one cache line (see the module docs) changed nothing on Zen 5.
 //! - Tier 2 (`32..287B`): one exact page check, then one fused 256B check resolved without branches.
 //! - Tier 3 (`>= 288B`): aligns `a` forward to 256B (`256 | 4096`) and runs a 256B/iter
 //!   masked-`vpcmpeqb` + `vpminub` + `vptestmb k0{k4}` + `kortestq` loop. At a page edge one
@@ -27,7 +27,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         "or eax, ecx",
         "test eax, 0x1000",
         "jne 80f",
-        // Tier 1: bytes 0..31 (~73% of fleet calls) — 32B YMM halves 64B splits & cold rate,
+        // Tier 1: bytes 0..31 — 32B YMM halves 64B splits & cold rate,
         // single Port 0 `kmovd` + `inc` (sets ZF iff all 32 bytes equal & non-NUL, and places
         // lowest 0-bit at lowest 1-bit for `tzcnt`).
         "vmovdqu64 ymm16, ymmword ptr [rdi]",

@@ -13,16 +13,25 @@
 //! - Plain stores only (see the module docs): no lane ever touches memory past `c`.
 //!
 //! Tier 1 used to test `n > 64` before looking for a match, which mispredicts when `n` varies but
-//! the match is early. Measured on Zen 5 (EPYC 9B45), mixed sizes, ns per call:
-//! - Match in the first 8B, `n = len + 32`: 7.9 -> 6.1 (glibc 8.0). No match: 11.2 -> 10.4.
-//! - NUL-terminated copy: `n` fixed at 256 or 4096 unchanged; 30% cut short by `n` 16.5 -> 14.2;
-//!   `n = len + 32` 11.3 -> 12.3, because there `n > 64` gave the length class away.
-//! - Fixed sizes: about one cycle (0.2 ns) slower at some sizes in `64..=256B`, level elsewhere.
-//! - Sapphire Rapids agrees: match 11.3 -> 8.6 (glibc 11.8), no match 15.0 -> 13.9, 30% cut short
-//!   22.1 -> 19.0, `n = len + 32` 15.0 -> 16.4; fixed 64B miss 2.8 -> 3.4.
+//! the match is early. Mixed sizes, ns per call, old -> new:
+//!
+//! | Trace                                     | Zen 5        | Sapphire Rapids |
+//! | ----------------------------------------- | ------------ | --------------- |
+//! | match in the first 8B, `n = len + 32`     | 7.9 -> 6.1   | 11.1 -> 8.5     |
+//! | no match                                  | 11.2 -> 10.4 | 14.9 -> 13.8    |
+//! | NUL-terminated copy, 30% cut short by `n` | 16.5 -> 14.2 | 22.1 -> 19.0    |
+//! | NUL-terminated copy, `n` fixed at 256     | 10.8 -> 10.6 | 14.5 -> 14.4    |
+//! | NUL-terminated copy, `n = len + 32`       | 11.3 -> 12.3 | 15.0 -> 16.4    |
+//!
+//! - The last trace got slower because `n > 64` used to give the length class away.
+//! - Fixed sizes: about 0.2 ns slower at some sizes in `64..=256B` (64B miss on Sapphire Rapids:
+//!   2.8 -> 3.4), level elsewhere.
 //! - Rejected: always computing `min(pos + 1, n)` and testing the result (`65` = keep scanning).
-//!   Its size branches wait for the scan, so a miss costs 12.4. A 32B scan before the 64B one saves
-//!   another 0.25 on matches in the first 8B but loses 0.2-0.4 on most other traces.
+//!   Its size branches wait for the scan, so a miss costs 12.4 on Zen 5.
+//! - Rejected: a 32B scan before the 64B one. It saves 0.25 on matches in the first 8B but loses
+//!   0.2-0.4 on most other traces.
+//! - Rejected: `eax` for the page offset. It keeps the first match branch in the first cache line,
+//!   but most traces got 0.0-0.5 slower on Zen 5.
 
 use core::arch::naked_asm;
 
@@ -173,10 +182,9 @@ pub unsafe extern "C" fn memccpy(
         "vmovdqu64 zmmword ptr [rsi + r9], zmm19",
         "add rsi, 64",
         "kmovq r8, k4",
-        // The hit block is re-read from memory at `rsi` by the exact-length copy below.
+        // Match at `tzcnt(r8)` in the 64B block at `rsi`: `90:` re-reads and copies `pos + 1` bytes.
         "40:",
         "lea rdi, [rsi + r9]",
-        // Hit at `tzcnt(r8)` inside the page-safe 64B source block at `rsi`: copy `pos + 1` bytes.
         "tzcnt rcx, r8",
         "lea rax, [rdi + rcx + 1]",
         "inc rcx",

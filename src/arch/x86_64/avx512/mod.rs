@@ -16,6 +16,17 @@
 //! - Overlapping short stores in `memcpy` and the string copies run tail-first /
 //!   head-last, so a caller's later load of `dst[0..8)` forwards from one store that covers it
 //!   from offset 0. `memmove` stores head-first instead (see `copy_33_512!`).
+//! - On Sapphire Rapids a 512-bit store forwards only to loads within its low 32 bytes (a 256-bit
+//!   store forwards to any 8-byte-aligned load inside it), so reading bytes `32..64` of a fresh
+//!   64B store takes ~10 ns instead of ~4.7 ns. Using 4x `ymm` stores for `65..=128B` copies avoids
+//!   that but costs ~0.67 ns per call, so they stay `zmm`.
+//!
+//! Tried and rejected on Sapphire Rapids: VEX `ymm` short paths (with `vzeroupper`) in front of the
+//! EVEX `zmm` loops, for `strchr`, `strchrnul`, `memrchr`, `strcmp` and `strncmp`. All five got
+//! slower at `32..256B`.
+//!
+//! Not benchmarked on Skylake-SP, Cascade Lake or Ice Lake, which lower their clocks for 512-bit
+//! code; generic builds still select these kernels there.
 
 /// 64B cache-line-aligned 256B/iter AVX-512 non-temporal fill (`zmm16` -> `[rdi, rdi + rdx)`),
 /// shared by `memset` and `impl_strncpy_kernel!` (`strncpy`/`stpncpy` zero-pad).

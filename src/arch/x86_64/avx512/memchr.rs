@@ -5,7 +5,10 @@
 //! - Direct GPR `vpbroadcastb zmm16, esi`.
 //! - Tier 1 (`0..31B`): one unaligned 32B `vpcmpeqb`, tested for a match before any size check. A
 //!   match at or past `n` becomes null with a `cmov`. (A 64B window almost always splits a cache
-//!   line: fleet hit 4.2 vs 2.9 ns on Emerald Rapids.)
+//!   line: fleet hit 4.2 vs 2.9 ns on Emerald Rapids.) Entry to `ret` fits in one 64B cache line
+//!   (61 bytes) because the page-cross branch goes through the stub at `81:`. At 65 bytes a fleet
+//!   hit cost a cycle more on Zen 5 (2.51 vs 2.26 ns, misses level, averaged over six placements).
+//!   In `vs_glibc` builds: hit 2.21 -> 2.09 (v4 2.42 -> 2.19), miss 6.53 -> 6.69 (v4 6.97 -> 7.05).
 //! - Tier 2 (`32..63B`): second 32B compare, then the first size check.
 //! - Tier 2.5 (`64..319B`, P85/P90): 64B-aligned 4x 64B sequential checks with remaining budget.
 //! - Tier 3 (`>= 320B`): 256B-aligned 256B/iter 4x `vpcmpeqb k1..k4` + `2x korq` + `kortestq`
@@ -25,7 +28,7 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "mov eax, edi",
         "and eax, 0xfff",
         "cmp eax, 0xfc0",
-        "ja 80f",
+        "ja 81f",
         // Tier 1: match first, size second.
         "vpcmpeqb k0, ymm16, ymmword ptr [rdi]",
         "kmovd eax, k0",
@@ -37,6 +40,8 @@ pub unsafe extern "C" fn memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8 
         "lea rax, [rdi + rax]",
         "cmovae rax, rcx",
         "ret",
+        "81:",
+        "jmp 80f",
         "18:",
         "xor eax, eax",
         "ret",

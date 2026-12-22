@@ -410,6 +410,142 @@ macro_rules! sve_copy_0_32 {
     };
 }
 
+/// NEON `0..=32B` copy for `memcpy` / `memmove` (`x0` = dst, `x1` = src, `x2` = n; returns). Plain
+/// stores, so a read of the fresh copy store-forwards, and all loads precede all stores.
+///
+/// `8..=32B` (~65% of fleet) has no size branch: 8B lanes at 0, k, n-8-k and n-8 with
+/// k = (n >> 4) * 8, i.e. 0 below 16B, 8 for `16..=31B` and 16 at 32B (where the two middle lanes just
+/// swap). Halfword lanes would merge `4..=7B` with `2..=3B`, but stall a 4B read of `dst`.
+///
+/// The argument picks the store order below 8B, as in the x86 AVX-512 `copy_33_512!`: `head_last` for
+/// `memcpy`, `head_first` for `memmove`.
+#[cfg(not(target_vendor = "apple"))]
+#[allow(unused_macros)] // unused in builds that compile only the SVE kernel
+macro_rules! neon_copy_0_32 {
+    (head_last) => {
+        neon_copy_0_32!(@
+            "str w10, [x0, x4]\n",
+            "str w9, [x0]\n";
+            "strb w11, [x0, x4]\n",
+            "strb w10, [x0, x6]\n",
+            "strb w9, [x0]\n"
+        )
+    };
+    (head_first) => {
+        neon_copy_0_32!(@
+            "str w9, [x0]\n",
+            "str w10, [x0, x4]\n";
+            "strb w9, [x0]\n",
+            "strb w10, [x0, x6]\n",
+            "strb w11, [x0, x4]\n"
+        )
+    };
+    (@ $($store_w:literal),+; $($store_b:literal),+) => {
+        concat!(
+            "cmp x2, #8\n",
+            "b.lo 11f\n",
+            "lsr x6, x2, #4\n",
+            "sub x4, x2, #8\n",
+            "sub x5, x4, x6, lsl #3\n",
+            "ldr x9, [x1]\n",
+            "ldr x10, [x1, x6, lsl #3]\n",
+            "ldr x11, [x1, x5]\n",
+            "ldr x12, [x1, x4]\n",
+            "str x12, [x0, x4]\n",
+            "str x11, [x0, x5]\n",
+            "str x10, [x0, x6, lsl #3]\n",
+            "str x9, [x0]\n",
+            "ret\n",
+            // 4..=7 bytes.
+            ".p2align 4\n",
+            "11:\n",
+            "tbz w2, #2, 12f\n",
+            "sub x4, x2, #4\n",
+            "ldr w9, [x1]\n",
+            "ldr w10, [x1, x4]\n",
+            $($store_w,)+
+            "ret\n",
+            // 0..=3 bytes.
+            "12:\n",
+            "cbz x2, 13f\n",
+            "lsr x6, x2, #1\n",
+            "sub x4, x2, #1\n",
+            "ldrb w9, [x1]\n",
+            "ldrb w10, [x1, x6]\n",
+            "ldrb w11, [x1, x4]\n",
+            $($store_b,)+
+            "13:\n",
+            "ret\n",
+        )
+    };
+}
+
+/// `33..=128B` copy without a size branch, for `memcpy` / `memmove` (label `20:`; `x0` = dst,
+/// `x1` = src, `x2` = n; returns): 32B lanes at 0, k, n-32-k and n-32 with k = (n >> 1) & 0x60, i.e.
+/// 0 below 64B, 32 for `64..=127B` and 64 at 128B. All loads precede all stores.
+#[cfg(not(target_vendor = "apple"))]
+macro_rules! neon_copy_33_128 {
+    () => {
+        concat!(
+            ".p2align 4\n",
+            "20:\n",
+            "add x4, x1, x2\n",
+            "add x5, x0, x2\n",
+            "lsr x6, x2, #1\n",
+            "and x6, x6, #0x60\n",
+            "add x7, x1, x6\n",
+            "add x8, x0, x6\n",
+            "sub x9, x4, x6\n",
+            "sub x10, x5, x6\n",
+            "ldr q0, [x1]\n",
+            "ldr q1, [x1, #16]\n",
+            "ldr q2, [x7]\n",
+            "ldr q3, [x7, #16]\n",
+            "ldur q4, [x9, #-32]\n",
+            "ldur q5, [x9, #-16]\n",
+            "ldur q6, [x4, #-32]\n",
+            "ldur q7, [x4, #-16]\n",
+            "stp q6, q7, [x5, #-32]\n",
+            "stp q4, q5, [x10, #-32]\n",
+            "stp q2, q3, [x8]\n",
+            "stp q0, q1, [x0]\n",
+            "ret\n",
+        )
+    };
+}
+
+/// Emits items only in builds that choose their `memcpy` / `memmove` kernel this way (see
+/// [`select_sve_or_neon!`]). Exactly one tier matches every build.
+#[cfg(not(target_vendor = "apple"))]
+macro_rules! cfg_sve_tier {
+    (sve => $($item:item)*) => {
+        $(
+            #[cfg(all(target_feature = "sve", not(faststrings_force_neon)))]
+            $item
+        )*
+    };
+    (ifunc => $($item:item)*) => {
+        $(
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                not(target_feature = "sve"),
+                not(faststrings_force_neon)
+            ))]
+            $item
+        )*
+    };
+    (neon => $($item:item)*) => {
+        $(
+            #[cfg(any(
+                faststrings_force_neon,
+                not(any(target_feature = "sve", all(target_os = "linux", target_env = "gnu")))
+            ))]
+            $item
+        )*
+    };
+}
+
 /// Defines a public routine that uses its SVE kernel where the CPU has SVE and its NEON kernel
 /// elsewhere, without a per-call check:
 /// - `target_feature = "sve"` at compile time: the SVE kernel is the routine.
@@ -426,41 +562,20 @@ macro_rules! select_sve_or_neon {
     (
         $(#[$attr:meta])*
         fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;
-        neon: $neon_macro:ident => $neon:ident,
-        sve: $sve_macro:ident => $sve:ident,
+        kernel: $kernel:ident,
+        neon: $neon:ident, $neon_store_order:ident,
+        sve: $sve:ident,
     ) => {
-        #[cfg(all(target_feature = "sve", not(faststrings_force_neon)))]
-        $sve_macro!($(#[$attr])* pub fn $name, [sve_copy_0_32!()]);
+        cfg_sve_tier! { sve =>
+            $kernel! { $(#[$attr])* pub fn $name, sve_copy_0_32!() }
+        }
+        cfg_sve_tier! { neon =>
+            $kernel! { $(#[$attr])* pub fn $name, neon_copy_0_32!($neon_store_order) }
+        }
+        cfg_sve_tier! { ifunc =>
+            $kernel! { fn $sve, sve_copy_0_32!() }
+            $kernel! { fn $neon, neon_copy_0_32!($neon_store_order) }
 
-        #[cfg(any(
-            faststrings_force_neon,
-            all(
-                not(target_feature = "sve"),
-                not(all(target_os = "linux", target_env = "gnu"))
-            )
-        ))]
-        $neon_macro!(pub fn $name);
-
-        #[cfg(all(
-            target_os = "linux",
-            target_env = "gnu",
-            not(target_feature = "sve"),
-            not(faststrings_force_neon)
-        ))]
-        $neon_macro!(fn $neon);
-        #[cfg(all(
-            target_os = "linux",
-            target_env = "gnu",
-            not(target_feature = "sve"),
-            not(faststrings_force_neon)
-        ))]
-        $sve_macro!(fn $sve, [sve_copy_0_32!()]);
-        #[cfg(all(
-            target_os = "linux",
-            target_env = "gnu",
-            not(target_feature = "sve"),
-            not(faststrings_force_neon)
-        ))]
         $(#[$attr])*
         #[unsafe(naked)]
         pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
@@ -480,6 +595,7 @@ macro_rules! select_sve_or_neon {
                 sve = sym $sve,
                 neon = sym $neon,
             )
+        }
         }
     };
 }
@@ -1737,10 +1853,18 @@ macro_rules! impl_strcspn_kernel {
 /// `$resolve_hit` runs immediately before each `ret` with `x0` pointing at the first byte equal
 /// to `(c as u8)` or NUL (`strchr` checks `[x0] == (w1 & 0xff)` and zeros `x0` on NUL mismatch;
 /// `strchrnul` leaves `""` to return `x0` directly).
-macro_rules! impl_strchr_kernel {
+///
+/// The first check differs by core and comes in as three pieces that belong together:
+/// - `tier1`: scans from `x0`, branches to `10:` on a miss, and leaves the hit's 16B block in `x0` and
+///   its nibble syndrome in `x3`. `cmhs(cmeq(b, c), b)` is 0xFF iff `(b == c) || (b == 0)`.
+/// - `tier2_first` / `tier2_first_hit`: the `16..31B` step, for a 16B `tier1`.
+macro_rules! impl_strchr_body {
     (
         fn_name = $fn_name:ident,
         resolve_hit = $resolve_hit:literal,
+        tier1 = [$($tier1:literal),+ $(,)?],
+        tier2_first = [$($tier2_first:literal),* $(,)?],
+        tier2_first_hit = [$($tier2_first_hit:literal),* $(,)?],
     ) => {
         #[cfg(not(feature = "mte-safe"))]
         #[must_use]
@@ -1753,30 +1877,18 @@ macro_rules! impl_strchr_kernel {
                 "and x2, x0, #0xfff",
                 "cmp x2, #0xfc0",
                 "b.hi 80f",
-                // Tier 1: one-shot 16B unaligned NEON scan covering ALL 0..15B (~95% of fleet hits,
-                // ~55% of fleet misses) in 5 vector ops (`dup` + `cmeq` + `cmhs` + `shrn` + `fmov`).
-                // `cmhs(cmeq(b, c), b)` is 0xFF iff `(b == c) || (b == 0)`.
-                "ldr q1, [x0]",
-                "cmeq v3.16b, v1.16b, v0.16b",
-                "cmhs v1.16b, v3.16b, v1.16b",
-                "shrn v1.8b, v1.8h, #4",
-                "fmov x3, d1",
-                "cbz x3, 10f",
+                // Tier 1.
+                $($tier1,)+
                 "rbit x3, x3",
                 "clz x3, x3",
                 "add x0, x0, x3, lsr #2",
                 $resolve_hit,
                 "ret",
-                // Tier 2a..2c: bytes 16..63 (already verified page-safe by `0xfc0` check!) — three
+                // Tier 2: the rest of bytes 16..63 (already verified page-safe by `0xfc0` check!) in
                 // fall-through 16B steps into Tier 3 with zero taken branch on >= 64B strings.
                 ".p2align 4",
                 "10:",
-                "ldr q1, [x0, #16]",
-                "cmeq v3.16b, v1.16b, v0.16b",
-                "cmhs v1.16b, v3.16b, v1.16b",
-                "shrn v1.8b, v1.8h, #4",
-                "fmov x3, d1",
-                "cbnz x3, 13f",
+                $($tier2_first,)*
                 "ldr q1, [x0, #32]",
                 "cmeq v3.16b, v1.16b, v0.16b",
                 "cmhs v1.16b, v3.16b, v1.16b",
@@ -1837,11 +1949,9 @@ macro_rules! impl_strchr_kernel {
                 "add x0, x2, x3, lsr #2",
                 $resolve_hit,
                 "ret",
-                // Tier 2a/2b/2c hit/NUL (`16..63B`):
+                // Tier 2 hit/NUL:
                 ".p2align 4",
-                "13:",
-                "add x2, x0, #16",
-                "b 23b",
+                $($tier2_first_hit,)*
                 "14:",
                 "add x2, x0, #32",
                 "b 23b",
@@ -1924,6 +2034,66 @@ macro_rules! impl_strchr_kernel {
                 kernel_section_align!(),
             )
         }
+    };
+}
+
+/// Apple cores: 16B Tier 1 (5 vector ops), then a `16..31B` step.
+#[cfg(target_vendor = "apple")]
+macro_rules! impl_strchr_kernel {
+    (fn_name = $fn_name:ident, resolve_hit = $resolve_hit:literal $(,)?) => {
+        impl_strchr_body!(
+            fn_name = $fn_name,
+            resolve_hit = $resolve_hit,
+            tier1 = [
+                "ldr q1, [x0]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "cbz x3, 10f",
+            ],
+            tier2_first = [
+                "ldr q1, [x0, #16]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "fmov x3, d1",
+                "cbnz x3, 13f",
+            ],
+            tier2_first_hit = ["13:", "add x2, x0, #16", "b 23b"],
+        );
+    };
+}
+
+/// Elsewhere: 32B Tier 1. Half of fleet strings end within 16B, so a branch there mispredicts on every
+/// other miss (Neoverse N3 fleet miss 18.4 -> 13.5 ns, hit 2.8 -> 3.3 ns; glibc 18.4 and 7.2 ns).
+#[cfg(not(target_vendor = "apple"))]
+macro_rules! impl_strchr_kernel {
+    (fn_name = $fn_name:ident, resolve_hit = $resolve_hit:literal $(,)?) => {
+        impl_strchr_body!(
+            fn_name = $fn_name,
+            resolve_hit = $resolve_hit,
+            tier1 = [
+                "ldr q1, [x0]",
+                "ldr q2, [x0, #16]",
+                "cmeq v3.16b, v1.16b, v0.16b",
+                "cmeq v4.16b, v2.16b, v0.16b",
+                "cmhs v1.16b, v3.16b, v1.16b",
+                "cmhs v2.16b, v4.16b, v2.16b",
+                "shrn v1.8b, v1.8h, #4",
+                "shrn v2.8b, v2.8h, #4",
+                "fmov x3, d1",
+                "fmov x4, d2",
+                "orr x5, x3, x4",
+                "cbz x5, 10f",
+                "add x5, x0, #16",
+                "cmp x3, #0",
+                "csel x3, x4, x3, eq",
+                "csel x0, x5, x0, eq",
+            ],
+            tier2_first = [],
+            tier2_first_hit = [],
+        );
     };
 }
 

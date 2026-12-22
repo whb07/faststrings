@@ -25,7 +25,7 @@ use core::arch::naked_asm;
 /// Neoverse / generic kernel, taking its `0..=32B` path as `$small`.
 #[cfg(not(target_vendor = "apple"))]
 macro_rules! memcpy_kernel {
-    ($(#[$attr:meta])* $vis:vis fn $name:ident, [$($small:expr),+ $(,)?]) => {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident, $small:expr) => {
         $(#[$attr])*
         #[unsafe(naked)]
         #[allow(clippy::too_many_lines)]
@@ -38,32 +38,8 @@ macro_rules! memcpy_kernel {
                 "b.hi 50f",
                 "cmp x2, #32",
                 "b.hi 20f",
-                $($small,)+
-                // 33..=128 bytes: 32B lanes at 0, k, n-32-k and n-32 with k = (n >> 1) & 0x60, i.e. 0 below
-                // 64B, 32 for 64..=127B and 64 at 128B.
-                ".p2align 4",
-                "20:",
-                "add x4, x1, x2",
-                "add x5, x0, x2",
-                "lsr x6, x2, #1",
-                "and x6, x6, #0x60",
-                "add x7, x1, x6",
-                "add x8, x0, x6",
-                "sub x9, x4, x6",
-                "sub x10, x5, x6",
-                "ldr q0, [x1]",
-                "ldr q1, [x1, #16]",
-                "ldr q2, [x7]",
-                "ldr q3, [x7, #16]",
-                "ldur q4, [x9, #-32]",
-                "ldur q5, [x9, #-16]",
-                "ldur q6, [x4, #-32]",
-                "ldur q7, [x4, #-16]",
-                "stp q6, q7, [x5, #-32]",
-                "stp q4, q5, [x10, #-32]",
-                "stp q2, q3, [x8]",
-                "stp q0, q1, [x0]",
-                "ret",
+                $small,
+                neon_copy_33_128!(),
                 // > 128 bytes: 16B head, 128B/iter from the first 16B-aligned source address (offset 0 if
                 // already aligned, so aligned copies never split lines), then always the last 128B instead
                 // of branching on what is left. The loop runs while more than 128B is left, so a misaligned
@@ -119,64 +95,13 @@ macro_rules! memcpy_kernel {
     };
 }
 
-/// NEON `memcpy`: no predicated stores, so a read of a fresh short copy still store-forwards.
-#[cfg(not(target_vendor = "apple"))]
-#[allow(unused_macros)] // unused in builds that compile only the other kernel
-macro_rules! memcpy_neon {
-    ($vis:vis fn $name:ident) => {
-        memcpy_kernel!(
-            $vis fn $name,
-            [
-                // 8..=32 bytes (~65% of fleet): 8B lanes at 0, k, n-8-k and n-8 with k = (n >> 4) * 8, i.e.
-                // 0 below 16B, 8 for 16..=31B and 16 at 32B (where the two middle lanes just swap).
-                "cmp x2, #8",
-                "b.lo 11f",
-                "lsr x6, x2, #4",
-                "sub x4, x2, #8",
-                "sub x5, x4, x6, lsl #3",
-                "ldr x9, [x1]",
-                "ldr x10, [x1, x6, lsl #3]",
-                "ldr x11, [x1, x5]",
-                "ldr x12, [x1, x4]",
-                "str x12, [x0, x4]",
-                "str x11, [x0, x5]",
-                "str x10, [x0, x6, lsl #3]",
-                "str x9, [x0]",
-                "ret",
-                ".p2align 4",
-                "11:",
-                // 4..=7 bytes. (Halfword lanes would merge this with 2..=3B, but stall a 4B read of `dst`.)
-                "tbz w2, #2, 12f",
-                "sub x4, x2, #4",
-                "ldr w9, [x1]",
-                "ldr w10, [x1, x4]",
-                "str w10, [x0, x4]",
-                "str w9, [x0]",
-                "ret",
-                "12:",
-                // 0..=3 bytes.
-                "cbz x2, 13f",
-                "lsr x6, x2, #1",
-                "sub x4, x2, #1",
-                "ldrb w9, [x1]",
-                "ldrb w10, [x1, x6]",
-                "ldrb w11, [x1, x4]",
-                "strb w11, [x0, x4]",
-                "strb w10, [x0, x6]",
-                "strb w9, [x0]",
-                "13:",
-                "ret",
-            ]
-        );
-    };
-}
-
 #[cfg(not(target_vendor = "apple"))]
 select_sve_or_neon! {
     /// `memcpy`: SVE `0..=32B` path where available, NEON otherwise (see `select_sve_or_neon!`).
     fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8;
-    neon: memcpy_neon => memcpy_neon,
-    sve: memcpy_kernel => memcpy_sve,
+    kernel: memcpy_kernel,
+    neon: memcpy_neon, head_last,
+    sve: memcpy_sve,
 }
 
 /// Apple Silicon kernel.
@@ -261,9 +186,8 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "stp q4, q5, [x0, #32]",
         "stp q0, q1, [x0]",
         "ret",
-        // > 128 bytes: align destination to 32B (Apple) or source to 16B (elsewhere) only when
-        // misaligned (keeping aligned `dst` 64B-aligned so `stp q, q` never splits cache lines),
-        // then stream 128B/iter via a software-pipelined 8x single `ldr q` + 4x `stp q` loop with
+        // > 128 bytes: align destination to 32B only when misaligned (keeping aligned `dst`
+        // 64B-aligned so `stp q, q` never splits cache lines), then stream 128B/iter via a software-pipelined 8x single `ldr q` + 4x `stp q` loop with
         // an optional 64B step and 64B overlapping tail.
         ".p2align 4",
         "50:",
@@ -277,7 +201,7 @@ pub unsafe extern "C" fn memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *m
         "ldr q5, [x1, #16]",
         "add x7, x1, x6",
         "add x8, x0, x6",
-        "sub x9, x2, x6", // rem = n - adv >= 98 (Apple) or >= 114 (other)
+        "sub x9, x2, x6", // rem = n - adv >= 98
         "str q4, [x0]",
         "str q5, [x0, #16]",
         "51:",

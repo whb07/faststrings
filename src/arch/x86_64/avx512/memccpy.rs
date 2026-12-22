@@ -3,12 +3,26 @@
 //! Uses `#[unsafe(naked)]` with `zmm16..zmm20` and `k0..k6` only (zero `vzeroupper` needed):
 //! - `n == 0` returns null immediately without dereferencing `dst` or `src`.
 //! - Direct GPR `vpbroadcastb zmm16, edx`.
-//! - Tier 1 (`1..=64B`, ~77% of fleet): one 64B scan, branchless `tzcnt` + `cmovb` copy length
-//!   `min(pos + 1, n)`, then an exact-length copy (branchless 4x GPR for `8..=32B`, 2x EVEX
-//!   `ymm` for `33..=64B`) re-read from the page-safe source window.
+//! - Tier 1 (one 64B scan) branches on whether `c` is anywhere in the 64B window, not on `n`:
+//!   - Match in the window: branchless `tzcnt` + `cmovb` copy length `min(pos + 1, n)`.
+//!   - No match: copies `n` bytes when `n <= 64` (~77% of fleet), else continues in Tier 2.5.
+//!   - Either way an exact-length copy (branchless 4x GPR for `8..=32B`, 2x EVEX `ymm` for
+//!     `33..=64B`) re-read from the page-safe source window.
 //! - Tier 2.5 / 3 (`> 64B`): aligns `rsi` to 64B (`64 | 4096`), fuses 64B and 256B/iter
 //!   `vpcmpeqb k1..k4` + `kortestq` scan+copy with the same exact-length hit termination.
 //! - Plain stores only (see the module docs): no lane ever touches memory past `c`.
+//!
+//! Tier 1 used to test `n > 64` before looking for a match, which mispredicts when `n` varies but
+//! the match is early. Measured on Zen 5 (EPYC 9B45), mixed sizes, ns per call:
+//! - Match in the first 8B, `n = len + 32`: 7.9 -> 6.1 (glibc 8.0). No match: 11.2 -> 10.4.
+//! - NUL-terminated copy: `n` fixed at 256 or 4096 unchanged; 30% cut short by `n` 16.5 -> 14.2;
+//!   `n = len + 32` 11.3 -> 12.3, because there `n > 64` gave the length class away.
+//! - Fixed sizes: about one cycle (0.2 ns) slower at some sizes in `64..=256B`, level elsewhere.
+//! - Sapphire Rapids agrees: match 11.3 -> 8.6 (glibc 11.8), no match 15.0 -> 13.9, 30% cut short
+//!   22.1 -> 19.0, `n = len + 32` 15.0 -> 16.4; fixed 64B miss 2.8 -> 3.4.
+//! - Rejected: always computing `min(pos + 1, n)` and testing the result (`65` = keep scanning).
+//!   Its size branches wait for the scan, so a miss costs 12.4. A 32B scan before the 64B one saves
+//!   another 0.25 on matches in the first 8B but loses 0.2-0.4 on most other traces.
 
 use core::arch::naked_asm;
 
@@ -33,9 +47,10 @@ pub unsafe extern "C" fn memccpy(
         "vmovdqu64 zmm17, zmmword ptr [rsi]",
         "vpcmpeqb k0, zmm17, zmm16",
         "kmovq r8, k0",
-        "cmp rcx, 64",
-        "ja 20f",
-        // 1..=64 bytes (~77% of fleet): branchless hit vs miss, `rcx = min(pos + 1, n)`.
+        "test r8, r8",
+        "je 2f",
+        // Match in the window, maybe past `n`: branchless `rcx = min(pos + 1, n)`. Also entered from
+        // `30:` with `rcx <= 63` and any mask (`tzcnt` of 0 is 64, a miss).
         "1:",
         "tzcnt r9, r8",
         "lea r10, [r9 + 1]",
@@ -60,11 +75,13 @@ pub unsafe extern "C" fn memccpy(
         "99:",
         "xor eax, eax",
         "ret",
-        // `rcx > 64`: check first 64B hit, store `[rdi]`, align `rsi` to 64B (`64 | 4096`).
+        // No match in the window: these branches depend on `n` alone, so they resolve early.
         ".p2align 4",
-        "20:",
-        "test r8, r8",
-        "jne 21f",
+        "2:",
+        "xor eax, eax",
+        "cmp rcx, 64",
+        "jbe 90b",
+        // `rcx > 64`: store the first 64B, align `rsi` to 64B (`64 | 4096`).
         "vmovdqu64 zmmword ptr [rdi], zmm17",
         "mov r9, rdi",
         "sub r9, rsi",
@@ -160,7 +177,6 @@ pub unsafe extern "C" fn memccpy(
         "40:",
         "lea rdi, [rsi + r9]",
         // Hit at `tzcnt(r8)` inside the page-safe 64B source block at `rsi`: copy `pos + 1` bytes.
-        "21:",
         "tzcnt rcx, r8",
         "lea rax, [rdi + rcx + 1]",
         "inc rcx",

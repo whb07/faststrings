@@ -1010,9 +1010,9 @@ pub unsafe extern "C" fn stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8 {
 pub unsafe extern "C" fn strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8 {
     naked_asm!(
         "endbr64",
-        "push rdi",
+        stack_alloc!("push rdi", 8),
         "call {stpncpy}",
-        "pop rax",
+        stack_free!("pop rax"),
         "ret",
         kernel_section_align!(),
         stpncpy = sym stpncpy,
@@ -1104,7 +1104,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "endbr64",
         "jmp {twoway_fn}",
         kernel_section_align!(),
-        twoway_fn = sym crate::twoway::strstr_twoway,
+        twoway_fn = sym super::twoway::strstr_twoway,
     )
 }
 
@@ -1120,7 +1120,7 @@ pub unsafe extern "C" fn memmem(
         "endbr64",
         "jmp {twoway_fn}",
         kernel_section_align!(),
-        twoway_fn = sym crate::twoway::memmem_twoway,
+        twoway_fn = sym super::twoway::memmem_twoway,
     )
 }
 
@@ -1193,7 +1193,7 @@ pub unsafe extern "C" fn memccpy(
 pub unsafe extern "C" fn strspn(_s: *const u8, _accept: *const u8) -> usize {
     naked_asm!(
         "endbr64",
-        "sub rsp, 32",
+        stack_alloc!("sub rsp, 32", 32),
         "pxor xmm0, xmm0",
         "movdqu xmmword ptr [rsp], xmm0",
         "movdqu xmmword ptr [rsp + 16], xmm0",
@@ -1214,7 +1214,7 @@ pub unsafe extern "C" fn strspn(_s: *const u8, _accept: *const u8) -> usize {
         "inc rcx",
         "jmp 3b",
         "4:",
-        "add rsp, 32",
+        stack_free!("add rsp, 32"),
         "mov rax, rcx",
         "sub rax, rdi",
         "ret",
@@ -1227,7 +1227,7 @@ pub unsafe extern "C" fn strspn(_s: *const u8, _accept: *const u8) -> usize {
 pub unsafe extern "C" fn strcspn(_s: *const u8, _reject: *const u8) -> usize {
     naked_asm!(
         "endbr64",
-        "sub rsp, 32",
+        stack_alloc!("sub rsp, 32", 32),
         "pxor xmm0, xmm0",
         "movdqu xmmword ptr [rsp], xmm0",
         "movdqu xmmword ptr [rsp + 16], xmm0",
@@ -1249,7 +1249,7 @@ pub unsafe extern "C" fn strcspn(_s: *const u8, _reject: *const u8) -> usize {
         "inc rcx",
         "jmp 3b",
         "4:",
-        "add rsp, 32",
+        stack_free!("add rsp, 32"),
         "mov rax, rcx",
         "sub rax, rdi",
         "ret",
@@ -1262,9 +1262,9 @@ pub unsafe extern "C" fn strcspn(_s: *const u8, _reject: *const u8) -> usize {
 pub unsafe extern "C" fn strpbrk(_s: *const u8, _accept: *const u8) -> *const u8 {
     naked_asm!(
         "endbr64",
-        "push rdi",
+        stack_alloc!("push rdi", 8),
         "call {strcspn}",
-        "pop rdi",
+        stack_free!("pop rdi"),
         "add rax, rdi",
         "xor ecx, ecx",
         "cmp byte ptr [rax], 0",

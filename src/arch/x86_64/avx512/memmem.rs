@@ -353,7 +353,7 @@ pub unsafe extern "C" fn memmem(
         "jmp 411b",
         kernel_section_align!(),
         memchr_fn = sym super::memchr,
-        twoway_fn = sym crate::twoway::memmem_twoway,
+        twoway_fn = sym super::super::twoway::memmem_twoway,
         slack = const crate::twoway::DEBT_SLACK,
         charge = const crate::twoway::DEBT_CHARGE,
         iota = sym WORD_IOTA,

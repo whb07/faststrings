@@ -699,6 +699,7 @@ macro_rules! impl_strncpy_kernel {
 
 mod memccpy;
 mod memchr;
+#[cfg(not(windows))] // `win64::memcmp` replaces it completely.
 mod memcmp;
 mod memcpy;
 mod memmem;
@@ -723,6 +724,7 @@ mod strstr;
 
 pub use memccpy::memccpy;
 pub use memchr::memchr;
+#[cfg(not(windows))]
 pub use memcmp::memcmp;
 pub use memcpy::memcpy;
 pub use memmem::memmem;

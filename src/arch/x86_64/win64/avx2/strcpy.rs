@@ -1,0 +1,152 @@
+//! Win64 AVX2 `strcpy` and `stpcpy`: the tiers of `avx2::strcpy` in the registers Win64 lets a callee
+//! clobber. Strings that start within 64 bytes of the end of a page take the System V kernel through
+//! the bridge.
+
+/// `$entry`, `$small`, `$tier2` and `$wide` set the return value `rax`: `strcpy` returns `dst` and
+/// needs only the first, `stpcpy` the address of the NUL it wrote. The offset of the NUL is in `r8`,
+/// from `rcx`, `rcx + 32` and `r9` respectively.
+macro_rules! impl_strcpy {
+    ($name:ident, entry = $entry:literal, small = $small:literal, tier2 = $tier2:literal, wide = $wide:literal) => {
+        #[unsafe(naked)]
+        #[allow(clippy::too_many_lines)]
+        pub unsafe extern "C" fn $name(_dst: *mut u8, _src: *const u8) -> *mut u8 {
+            entry_asm!(
+                $name;
+                $entry,
+                "mov r8d, edx",
+                "and r8d, 0xfff",
+                "cmp r8d, 0xfc0",
+                "ja {bridge}",
+                "vpxor xmm0, xmm0, xmm0",
+                // Tier 1: bytes 0..31.
+                "vmovdqu ymm1, ymmword ptr [rdx]",
+                "vpcmpeqb ymm2, ymm1, ymm0",
+                "vpmovmskb r8d, ymm2",
+                "test r8d, r8d",
+                "je 10f",
+                "tzcnt r8d, r8d",
+                $small,
+                "inc r8d",
+                "vzeroupper",
+                copy_1_to_32!(empty = ""),
+                // Tier 2: bytes 32..63 (stores the first 32 bytes while scanning them).
+                ".p2align 4",
+                "10:",
+                "vmovdqu ymm2, ymmword ptr [rdx + 32]",
+                "vmovdqu ymmword ptr [rcx], ymm1",
+                "vpcmpeqb ymm3, ymm2, ymm0",
+                "vpmovmskb r8d, ymm3",
+                "test r8d, r8d",
+                "jne 11f",
+                "vmovdqu ymmword ptr [rcx + 32], ymm2",
+                // Tier 2.5: four 32B-aligned scan + copy steps, `r9 = dst - src`.
+                "mov r9, rcx",
+                "sub r9, rdx",
+                "add rdx, 64",
+                "and rdx, -64",
+                "vmovdqa ymm1, ymmword ptr [rdx]",
+                "vpcmpeqb ymm5, ymm1, ymm0",
+                "vpmovmskb r8d, ymm5",
+                "test r8d, r8d",
+                "jne 26f",
+                "vmovdqu ymmword ptr [rdx + r9], ymm1",
+                "vmovdqa ymm2, ymmword ptr [rdx + 32]",
+                "vpcmpeqb ymm5, ymm2, ymm0",
+                "vpmovmskb r8d, ymm5",
+                "test r8d, r8d",
+                "jne 27f",
+                "vmovdqu ymmword ptr [rdx + r9 + 32], ymm2",
+                "vmovdqa ymm3, ymmword ptr [rdx + 64]",
+                "vpcmpeqb ymm5, ymm3, ymm0",
+                "vpmovmskb r8d, ymm5",
+                "test r8d, r8d",
+                "jne 28f",
+                "vmovdqu ymmword ptr [rdx + r9 + 64], ymm3",
+                "vmovdqa ymm4, ymmword ptr [rdx + 96]",
+                "vpcmpeqb ymm5, ymm4, ymm0",
+                "vpmovmskb r8d, ymm5",
+                "test r8d, r8d",
+                "jne 29f",
+                "vmovdqu ymmword ptr [rdx + r9 + 96], ymm4",
+                "sub rdx, -128",
+                "and rdx, -128",
+                // Tier 3: 128B-aligned-source 128B/iter scan + copy loop.
+                ".p2align 5",
+                "20:",
+                "vmovdqa ymm1, ymmword ptr [rdx]",
+                "vmovdqa ymm2, ymmword ptr [rdx + 32]",
+                "vmovdqa ymm3, ymmword ptr [rdx + 64]",
+                "vmovdqa ymm4, ymmword ptr [rdx + 96]",
+                "vpminub ymm5, ymm1, ymm2",
+                "vpminub ymm5, ymm5, ymm3",
+                "vpminub ymm5, ymm5, ymm4",
+                "vpcmpeqb ymm5, ymm5, ymm0",
+                "vpmovmskb r10d, ymm5",
+                "test r10d, r10d",
+                "jne 21f",
+                "vmovdqu ymmword ptr [rdx + r9], ymm1",
+                "vmovdqu ymmword ptr [rdx + r9 + 32], ymm2",
+                "vmovdqu ymmword ptr [rdx + r9 + 64], ymm3",
+                "vmovdqu ymmword ptr [rdx + r9 + 96], ymm4",
+                "sub rdx, -128",
+                "jmp 20b",
+                // The NUL is in the 128B block at `rdx`.
+                ".p2align 4",
+                "21:",
+                "vpcmpeqb ymm5, ymm1, ymm0",
+                "vpmovmskb r8d, ymm5",
+                "test r8d, r8d",
+                "jne 26f",
+                "vmovdqu ymmword ptr [rdx + r9], ymm1",
+                "vpcmpeqb ymm5, ymm2, ymm0",
+                "vpmovmskb r8d, ymm5",
+                "test r8d, r8d",
+                "jne 27f",
+                "vmovdqu ymmword ptr [rdx + r9 + 32], ymm2",
+                "vpcmpeqb ymm5, ymm3, ymm0",
+                "vpmovmskb r8d, ymm5",
+                "test r8d, r8d",
+                "jne 28f",
+                "vmovdqu ymmword ptr [rdx + r9 + 64], ymm3",
+                // `r10d` has the NULs of all four vectors: exact for the last if the others have none.
+                "mov r8d, r10d",
+                "29:",
+                "add rdx, 96",
+                "jmp 26f",
+                "27:",
+                "add rdx, 32",
+                "jmp 26f",
+                "28:",
+                "add rdx, 64",
+                "26:",
+                "tzcnt r8d, r8d",
+                "vmovdqu ymm1, ymmword ptr [rdx + r8 - 31]",
+                "add r9, rdx",
+                "vmovdqu ymmword ptr [r9 + r8 - 31], ymm1",
+                $wide,
+                "vzeroupper",
+                "ret",
+                // NUL in bytes 32..63: overlapping 32B tail copy.
+                ".p2align 4",
+                "11:",
+                "tzcnt r8d, r8d",
+                "vmovdqu ymm2, ymmword ptr [rdx + r8 + 1]",
+                "vmovdqu ymmword ptr [rcx + r8 + 1], ymm2",
+                $tier2,
+                "vzeroupper",
+                "ret",
+                kernel_section_align!(),
+                bridge = sym super::bridge::$name,
+            )
+        }
+    };
+}
+
+impl_strcpy!(strcpy, entry = "mov rax, rcx", small = "", tier2 = "", wide = "");
+impl_strcpy!(
+    stpcpy,
+    entry = "",
+    small = "lea rax, [rcx + r8]",
+    tier2 = "lea rax, [rcx + r8 + 32]",
+    wide = "lea rax, [r9 + r8]"
+);

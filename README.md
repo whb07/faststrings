@@ -2,7 +2,7 @@
 
 **Faster `memcpy`, `strlen`, `strstr` and 20 other C memory and string functions, for Rust and C.**
 
-faststrings is a Rust library that replaces 23 functions from C's `<string.h>` with hand-written assembly. In our benchmarks it averages **1.4 to 1.8 times the speed of glibc on Linux**, across Intel, AMD, Arm server and Apple processors, and **2.6 times the speed of Apple's own library on macOS**.
+faststrings is a Rust library that replaces 23 functions from C's `<string.h>` with hand-written assembly. In our benchmarks it averages **1.4 to 1.8 times the speed of glibc on Linux**, across Intel, AMD, Arm server and Apple processors, and **2.6 times the speed of the system's own library on macOS and Windows**.
 
 ## Why use it
 
@@ -17,8 +17,9 @@ faststrings is a Rust library that replaces 23 functions from C's `<string.h>` w
 | Your platform | What you get |
 | --- | --- |
 | x86-64 Linux, macOS or BSD | AVX-512, AVX2 or SSE2 assembly |
+| x86-64 Windows | AVX2 or SSE2 assembly |
 | 64-bit Arm (`aarch64`) | NEON assembly, plus SVE for small copies |
-| x86-64 Windows and UEFI, and other CPUs | Portable Rust code: correct, but not tuned for speed |
+| x86-64 UEFI, and other CPUs | Portable Rust code: correct, but not tuned for speed |
 
 You need Rust 1.90 or later. Nightly is not required.
 
@@ -113,6 +114,7 @@ Each benchmark workload calls one function with a changing mix of sizes, modelle
 | Machine | Compared with | Average speed | Wins | Ties | Losses |
 | --- | --- | --- | --- | --- | --- |
 | Apple M5 Pro, macOS | Apple libSystem | **2.61x** | 45 | 1 | 0 |
+| AMD Ryzen 9 5950X (AVX2), Windows 11 | Microsoft C runtime | **2.61x** | 39 | 0 | 0 |
 | Apple M5 Pro, Linux in Docker | glibc 2.41 | **1.81x** | 49 | 1 | 0 |
 | Arm Neoverse N3 server, Linux | glibc 2.39 | **1.60x** | 46 | 4 | 0 |
 | Intel Xeon 8481C server (AVX-512), Linux | glibc 2.39 | **1.46x** | 44 | 6 | 0 |
@@ -121,22 +123,23 @@ Each benchmark workload calls one function with a changing mix of sizes, modelle
 
 Some examples, as a multiple of the system library's speed:
 
-| Workload | M5 Pro, macOS | M5 Pro, Linux | Neoverse N3 | Xeon 8481C | EPYC 9B45 | Ryzen 5950X |
-| --- | --- | --- | --- | --- | --- | --- |
-| `memmem`, no match | 8.4x | 3.9x | 3.4x | 7.5x | 7.2x | 3.3x |
-| `strstr`, no match | 6.4x | 5.1x | 4.0x | 2.1x | 2.0x | 4.7x |
-| `memchr`, match found | 3.4x | 3.7x | 3.0x | 1.4x | 1.3x | 2.1–2.2x |
-| `memset` | 2.2x | 1.3x | 1.3x | 1.2x | 1.1x | 1.4–1.5x |
-| `memcpy` | 1.6x | 1.4x | 1.0x | 1.4x | 1.3x | 1.4–1.5x |
+| Workload | M5 Pro, macOS | Ryzen 5950X, Windows | M5 Pro, Linux | Neoverse N3 | Xeon 8481C | EPYC 9B45 | Ryzen 5950X, Linux |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `memmem`, no match | 8.4x | – | 3.9x | 3.4x | 7.5x | 7.2x | 3.3x |
+| `strstr`, no match | 6.4x | 1.9x | 5.1x | 4.0x | 2.1x | 2.0x | 4.7x |
+| `memchr`, match found | 3.4x | 3.8x | 3.7x | 3.0x | 1.4x | 1.3x | 2.1–2.2x |
+| `memset` | 2.2x | 1.6–1.9x | 1.3x | 1.3x | 1.2x | 1.1x | 1.4–1.5x |
+| `memcpy` | 1.6x | 1.5–1.9x | 1.4x | 1.0x | 1.4x | 1.3x | 1.4–1.5x |
 
 Searches gain the most. Some simple functions only match glibc on some machines, such as `memcpy` on the Neoverse N3.
 
-There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the program reads the memory straight afterwards.
+There is one loss in these mixes: on the EPYC, `memset` is about 5% slower than glibc when the program reads the memory straight afterwards.
 
 <details>
 <summary>How we measured</summary>
 
-- The averages are geometric means across 50 workloads. On macOS there are 46, because the benchmark compares `memrchr` and `strchrnul` only on Linux.
+- The averages are geometric means across 50 workloads. On macOS there are 46, because the benchmark compares `memrchr` and `strchrnul` only on Linux. On Windows there are 39, because its C runtime has no `memmem`, `memrchr`, `strchrnul`, `stpcpy` or `stpncpy`.
+- The Windows figures are medians of three runs in a virtual machine, pinned to one core. When one size repeats in a loop, the Microsoft runtime won 18 of 411 cases, by at most 2.7 ns and mostly on inputs of 64 bytes or less. In a single run with large buffers it was also up to 1.7x faster at copying and filling 1 MiB to 4 MiB that was not in the cache, and 1.4x to 4.4x slower when it was.
 - All figures are for the default build, which chooses its x86-64 code when the program starts.
 - Except on the Ryzen, the figures are medians of seven runs. One of the seven runs in Docker was noisy and recorded four losses, all in `strcmp` and `strncmp`. The other six recorded none.
 - On the EPYC, `strchrnul` ties when it finds a match, but single runs ranged from 0.78x to 1.27x: both libraries switch between two speeds from run to run.
@@ -144,6 +147,7 @@ There is one loss: on the EPYC, `memset` is about 5% slower than glibc when the 
 - The Xeon figures were taken just before small changes to the AVX-512 `strchrnul`, `memchr` and `memrchr`.
 - The Xeon and EPYC figures predate version 0.1.1, which made the AVX-512 `memcpy` about 2% faster on this mix.
 - Building for one CPU level made little difference to the average: 1.43x on the EPYC with `x86-64-v4`, and 1.39x on the Ryzen with `x86-64-v3`.
+- On Windows, CPUs with AVX-512 run the AVX2 code: we have not measured the AVX-512 code there.
 - We have not yet measured the current code on older Intel servers (Skylake to Ice Lake), or on Intel chips without AVX-512.
 
 </details>
@@ -162,7 +166,7 @@ cargo bench --bench vs_glibc              # adds fixed sizes, about 15 seconds
 | `--features c-abi` | Export all 23 functions under their standard C names |
 | `--features mte-safe` | Run on Arm systems that use the Memory Tagging Extension (MTE) |
 | `RUSTFLAGS="-C target-cpu=x86-64-v3"` | Always use AVX2, with no CPU check. The CPU must support it |
-| `RUSTFLAGS="-C target-cpu=x86-64-v4"` | Always use AVX-512, with no CPU check. The CPU must support it |
+| `RUSTFLAGS="-C target-cpu=x86-64-v4"` | Always use AVX-512 (on Windows, AVX2), with no CPU check. The CPU must support AVX-512 |
 
 ## Safety and testing
 
@@ -189,6 +193,7 @@ scripts/check_no_libc.sh
 **Choosing the code for the CPU**
 
 - **Linux with glibc:** the loader picks the best x86-64 version of each function once, at startup (ELF IFUNC). Calls then carry no extra dispatch cost. SVE copies on Arm are chosen the same way.
+- **Windows:** each function checks the CPU itself, with one compare and an untaken branch. A bad pointer raises an ordinary access violation.
 - **Other x86-64 systems:** a short jump picks the version on each call.
 - **Kernel targets without SSE2 or NEON:** the portable Rust code is used.
 

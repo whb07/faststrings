@@ -1,9 +1,11 @@
-//! Exhaustive boundary, alignment, canary, differential-vs-libc (or pure-Rust
-//! reference under Miri / `c-abi`), and real OS guard-page (`mmap` + `mprotect(PROT_NONE)`)
-//! tests for all 23 `faststrings` functions.
+//! Exhaustive boundary, alignment, canary and differential-vs-libc (or pure-Rust reference under
+//! Miri / `c-abi`) tests for all 23 `faststrings` functions, and guard-page tests in `guard_pages`.
 
 use core::ffi::CStr;
 use std::cmp::Ordering;
+
+#[cfg(all(any(target_os = "linux", target_os = "macos", windows), not(miri)))]
+mod guard_pages;
 
 #[cfg(any(miri, feature = "c-abi", not(target_os = "linux")))]
 unsafe fn pure_memrchr(s: *const u8, c: i32, n: usize) -> *const u8 {
@@ -26,6 +28,63 @@ unsafe fn pure_strchrnul(mut s: *const u8, c: i32) -> *const u8 {
         }
         s = unsafe { s.add(1) };
     }
+}
+
+#[cfg(any(miri, feature = "c-abi", windows))]
+unsafe fn pure_stpcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
+    let mut i = 0;
+    loop {
+        let b = unsafe { *src.add(i) };
+        unsafe {
+            *dst.add(i) = b;
+        }
+        if b == 0 {
+            return unsafe { dst.add(i) };
+        }
+        i += 1;
+    }
+}
+
+#[cfg(any(miri, feature = "c-abi", windows))]
+unsafe fn pure_stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n {
+        let b = unsafe { *src.add(i) };
+        unsafe {
+            *dst.add(i) = b;
+        }
+        if b == 0 {
+            let ret = unsafe { dst.add(i) };
+            i += 1;
+            while i < n {
+                unsafe {
+                    *dst.add(i) = 0;
+                }
+                i += 1;
+            }
+            return ret;
+        }
+        i += 1;
+    }
+    unsafe { dst.add(n) }
+}
+
+#[cfg(any(miri, feature = "c-abi", windows))]
+unsafe fn pure_memmem(hay: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *const u8 {
+    if nlen == 0 {
+        return hay;
+    }
+    if nlen > hlen {
+        return core::ptr::null();
+    }
+    let h = unsafe { core::slice::from_raw_parts(hay, hlen) };
+    let n = unsafe { core::slice::from_raw_parts(needle, nlen) };
+    for i in 0..=(hlen - nlen) {
+        if &h[i..i + nlen] == n {
+            return unsafe { hay.add(i) };
+        }
+    }
+    core::ptr::null()
 }
 
 #[cfg(all(not(miri), not(feature = "c-abi")))]
@@ -57,14 +116,17 @@ mod ref_impl {
         fn libc_strncmp(a: *const c_char, b: *const c_char, n: usize) -> c_int;
         #[link_name = "strnlen"]
         fn libc_strnlen(s: *const c_char, maxlen: usize) -> usize;
+        #[cfg(not(windows))]
         #[link_name = "stpcpy"]
         fn libc_stpcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char;
         #[link_name = "strncpy"]
         fn libc_strncpy(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char;
+        #[cfg(not(windows))]
         #[link_name = "stpncpy"]
         fn libc_stpncpy(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char;
         #[link_name = "strstr"]
         fn libc_strstr(haystack: *const c_char, needle: *const c_char) -> *mut c_char;
+        #[cfg(not(windows))]
         #[link_name = "memmem"]
         fn libc_memmem(
             haystack: *const c_void,
@@ -72,7 +134,8 @@ mod ref_impl {
             needle: *const c_void,
             nlen: usize,
         ) -> *mut c_void;
-        #[link_name = "memccpy"]
+        #[cfg_attr(windows, link_name = "_memccpy")]
+        #[cfg_attr(not(windows), link_name = "memccpy")]
         fn libc_memccpy(dst: *mut c_void, src: *const c_void, c: c_int, n: usize) -> *mut c_void;
         #[link_name = "strspn"]
         fn libc_strspn(s: *const c_char, accept: *const c_char) -> usize;
@@ -124,12 +187,14 @@ mod ref_impl {
     pub unsafe fn strnlen(s: *const u8, maxlen: usize) -> usize {
         unsafe { libc_strnlen(s.cast(), maxlen) }
     }
+    #[cfg(not(windows))]
     pub unsafe fn stpcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
         unsafe { libc_stpcpy(dst.cast(), src.cast()).cast() }
     }
     pub unsafe fn strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
         unsafe { libc_strncpy(dst.cast(), src.cast(), n).cast() }
     }
+    #[cfg(not(windows))]
     pub unsafe fn stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
         unsafe { libc_stpncpy(dst.cast(), src.cast(), n).cast() }
     }
@@ -140,6 +205,7 @@ mod ref_impl {
                 .cast_const()
         }
     }
+    #[cfg(not(windows))]
     pub unsafe fn memmem(hay: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *const u8 {
         // POSIX.1-2024 & glibc return `hay` when `nlen == 0` (macOS libSystem returns NULL when `hlen == 0`).
         if nlen == 0 {
@@ -179,6 +245,8 @@ mod ref_impl {
     }
     #[cfg(not(target_os = "linux"))]
     pub(super) use super::pure_strchrnul as strchrnul;
+    #[cfg(windows)]
+    pub(super) use super::{pure_memmem as memmem, pure_stpcpy as stpcpy, pure_stpncpy as stpncpy};
 }
 
 #[cfg(any(miri, feature = "c-abi"))]
@@ -285,7 +353,10 @@ mod ref_impl {
         }
         ptr::null()
     }
-    pub(super) use super::{pure_memrchr as memrchr, pure_strchrnul as strchrnul};
+    pub(super) use super::{
+        pure_memmem as memmem, pure_memrchr as memrchr, pure_stpcpy as stpcpy,
+        pure_stpncpy as stpncpy, pure_strchrnul as strchrnul,
+    };
     pub unsafe fn strcmp(lhs: *const u8, rhs: *const u8) -> i32 {
         let mut i = 0;
         loop {
@@ -313,46 +384,11 @@ mod ref_impl {
         }
         maxlen
     }
-    pub unsafe fn stpcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
-        let mut i = 0;
-        loop {
-            let b = unsafe { *src.add(i) };
-            unsafe {
-                *dst.add(i) = b;
-            }
-            if b == 0 {
-                return unsafe { dst.add(i) };
-            }
-            i += 1;
-        }
-    }
     pub unsafe fn strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
         unsafe {
             stpncpy(dst, src, n);
         }
         dst
-    }
-    pub unsafe fn stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-        let mut i = 0;
-        while i < n {
-            let b = unsafe { *src.add(i) };
-            unsafe {
-                *dst.add(i) = b;
-            }
-            if b == 0 {
-                let ret = unsafe { dst.add(i) };
-                i += 1;
-                while i < n {
-                    unsafe {
-                        *dst.add(i) = 0;
-                    }
-                    i += 1;
-                }
-                return ret;
-            }
-            i += 1;
-        }
-        unsafe { dst.add(n) }
     }
     pub unsafe fn strstr(haystack: *const u8, needle: *const u8) -> *const u8 {
         let nlen = unsafe { strlen(needle) };
@@ -361,22 +397,6 @@ mod ref_impl {
         }
         let hlen = unsafe { strlen(haystack) };
         unsafe { memmem(haystack, hlen, needle, nlen) }
-    }
-    pub unsafe fn memmem(hay: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *const u8 {
-        if nlen == 0 {
-            return hay;
-        }
-        if nlen > hlen {
-            return ptr::null();
-        }
-        let h = unsafe { core::slice::from_raw_parts(hay, hlen) };
-        let n = unsafe { core::slice::from_raw_parts(needle, nlen) };
-        for i in 0..=(hlen - nlen) {
-            if &h[i..i + nlen] == n {
-                return unsafe { hay.add(i) };
-            }
-        }
-        ptr::null()
     }
     pub unsafe fn memccpy(dst: *mut u8, src: *const u8, c: i32, n: usize) -> *mut u8 {
         let target = c as u8;
@@ -2099,623 +2119,6 @@ fn test_strspn_strcspn_strpbrk_exhaustive() {
     }
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-mod guard_pages {
-    use core::ffi::{c_int, c_void};
-
-    unsafe extern "C" {
-        fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: c_int,
-            flags: c_int,
-            fd: c_int,
-            offset: isize,
-        ) -> *mut c_void;
-        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
-        fn munmap(addr: *mut c_void, len: usize) -> c_int;
-        fn sysconf(name: c_int) -> isize;
-    }
-
-    const PROT_NONE: c_int = 0;
-    const PROT_READ: c_int = 1;
-    const PROT_WRITE: c_int = 2;
-    const MAP_PRIVATE: c_int = 0x02;
-    #[cfg(target_os = "linux")]
-    const MAP_ANON: c_int = 0x20;
-    #[cfg(target_os = "macos")]
-    const MAP_ANON: c_int = 0x1000;
-    #[cfg(target_os = "linux")]
-    const SC_PAGESIZE: c_int = 30;
-    #[cfg(target_os = "macos")]
-    const SC_PAGESIZE: c_int = 29;
-
-    /// Owns a mapping `[PROT_NONE left] [RW] x rw_pages [PROT_NONE right]` and unmaps it on
-    /// drop (including on test failure unwind). The default 3 RW pages (`>= 12 KiB`) keep
-    /// flush-left and flush-right regions completely disjoint through `len = 4096`.
-    pub(super) struct GuardPages {
-        base: *mut c_void,
-        total: usize,
-        rw_pages: usize,
-        pub(super) page: usize,
-    }
-
-    impl GuardPages {
-        pub(super) fn new() -> Self {
-            Self::with_rw_bytes(0)
-        }
-
-        /// Like [`GuardPages::new`], with at least `min_rw` bytes (and 3 pages) between guards.
-        pub(super) fn with_rw_bytes(min_rw: usize) -> Self {
-            let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
-            assert!(page >= 4096 && page.is_power_of_two());
-            let rw_pages = min_rw.div_ceil(page).max(3);
-            let total = page * (rw_pages + 2);
-            let base = unsafe {
-                mmap(
-                    core::ptr::null_mut(),
-                    total,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON,
-                    -1,
-                    0,
-                )
-            };
-            assert_ne!(base, usize::MAX as *mut c_void, "mmap failed");
-            let guard = Self {
-                base,
-                total,
-                rw_pages,
-                page,
-            };
-            assert_eq!(
-                unsafe { mprotect(guard.base, page, PROT_NONE) },
-                0,
-                "left mprotect failed"
-            );
-            assert_eq!(
-                unsafe { mprotect(guard.right_guard().cast(), page, PROT_NONE) },
-                0,
-                "right mprotect failed"
-            );
-            guard
-        }
-
-        pub(super) fn rw_start(&self) -> *mut u8 {
-            unsafe { self.base.cast::<u8>().add(self.page) }
-        }
-
-        pub(super) fn right_guard(&self) -> *mut u8 {
-            unsafe { self.base.cast::<u8>().add(self.page * (self.rw_pages + 1)) }
-        }
-    }
-
-    impl Drop for GuardPages {
-        fn drop(&mut self) {
-            let rc = unsafe { munmap(self.base, self.total) };
-            if !std::thread::panicking() {
-                assert_eq!(rc, 0, "munmap failed");
-            }
-        }
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-unsafe fn check_memchr_oversized(
-    s: *const u8,
-    c: i32,
-    mapped_len: usize,
-    expect: *const u8,
-    ctx: &str,
-) {
-    for &bound in &[
-        mapped_len,
-        mapped_len + 1,
-        mapped_len + 32,
-        mapped_len + 64,
-        mapped_len + 128,
-        mapped_len + 256,
-        mapped_len + 4096,
-        isize::MAX as usize,
-        usize::MAX,
-    ] {
-        assert_eq!(
-            unsafe { faststrings::memchr(s, c, bound) },
-            expect,
-            "guard memchr ({ctx}) mapped_len={mapped_len} bound={bound}"
-        );
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-unsafe fn check_guard_string(s: *const u8, len: usize, side: &str) {
-    assert_eq!(
-        unsafe { faststrings::strlen(s) },
-        len,
-        "{side} guard strlen len={len}"
-    );
-    for &c in &[
-        0i32,
-        i32::from(b'/'),
-        0xFF,
-        0x1200 | i32::from(b'/'),
-        i32::from(b'Z'),
-    ] {
-        assert_eq!(
-            unsafe { faststrings::strchr(s, c) },
-            unsafe { ref_impl::strchr(s, c) },
-            "{side} guard strchr len={len} c={c:#x}"
-        );
-        assert_eq!(
-            unsafe { faststrings::strchrnul(s, c) },
-            unsafe { ref_impl::strchrnul(s, c) },
-            "{side} guard strchrnul len={len} c={c:#x}"
-        );
-        assert_eq!(
-            unsafe { faststrings::strrchr(s, c) },
-            unsafe { ref_impl::strrchr(s, c) },
-            "{side} guard strrchr len={len} c={c:#x}"
-        );
-    }
-    for &bound in &[0, 1, len / 2, len, len + 1, len + 64, usize::MAX] {
-        assert_eq!(
-            unsafe { faststrings::strnlen(s, bound) },
-            len.min(bound),
-            "{side} guard strnlen len={len} bound={bound}"
-        );
-    }
-    // C11 §7.24.5.1: `memchr` must stop at the terminating NUL without touching a right PROT_NONE
-    // guard page even when `bound` extends well past the allocation (including `usize::MAX`).
-    unsafe {
-        check_memchr_oversized(s, 0, len + 1, s.add(len), side);
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-fn guard_test_lengths() -> Vec<usize> {
-    let mut lens: Vec<usize> = (0..=300).collect();
-    lens.extend_from_slice(&[
-        320, 383, 384, 385, 511, 512, 513, 768, 1023, 1024, 1025, 2048, 4095, 4096,
-    ]);
-    lens
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_page_boundary_guard_no_sigsegv() {
-    // Two independent 5-page mappings `[PROT_NONE] [RW] [RW] [RW] [PROT_NONE]` so `src`
-    // and `dst` can simultaneously touch left and right guard pages without overlapping.
-    let src_map = guard_pages::GuardPages::new();
-    let dst_map = guard_pages::GuardPages::new();
-    let s_left = src_map.rw_start();
-    let s_end = src_map.right_guard();
-    let d_left = dst_map.rw_start();
-    let d_end = dst_map.right_guard();
-
-    for &len in &guard_test_lengths() {
-        // Fill a flush-right string ending on the exact last mapped byte `s_end - 1`.
-        let s_right = unsafe { s_end.sub(len + 1) };
-        for i in 0..len {
-            let ch = match i % 17 {
-                3 => b'/',
-                11 => 0xFF,
-                _ => b'a' + (i % 26) as u8,
-            };
-            unsafe {
-                *s_right.add(i) = ch;
-            }
-        }
-        unsafe {
-            *s_right.add(len) = 0;
-            check_guard_string(s_right, len, "right");
-
-            // strcpy & stpcpy: all 4 combinations of (src left/right) x (dst left/right) against PROT_NONE.
-            let d_right_str = d_end.sub(len + 1);
-            assert_eq!(faststrings::strcpy(d_left, s_right), d_left);
-            assert_eq!(
-                faststrings::memcmp(d_left, s_right, len + 1),
-                0,
-                "guard strcpy R->L len={len}"
-            );
-            check_guard_string(d_left, len, "left");
-
-            assert_eq!(
-                faststrings::stpcpy(d_right_str, s_right),
-                d_right_str.add(len)
-            );
-            assert_eq!(
-                faststrings::memcmp(d_right_str, s_right, len + 1),
-                0,
-                "guard stpcpy R->R len={len}"
-            );
-
-            assert_eq!(faststrings::stpcpy(s_left, d_left), s_left.add(len));
-            faststrings::strcpy(d_right_str, s_left);
-            assert_eq!(
-                faststrings::memcmp(d_right_str, s_left, len + 1),
-                0,
-                "guard strcpy L->R len={len}"
-            );
-
-            // strcmp & strncmp on NUL-terminated strings across guard combinations.
-            assert_eq!(faststrings::strcmp(s_right, d_right_str), 0);
-            assert_eq!(faststrings::strcmp(s_right, d_left), 0);
-            assert_eq!(faststrings::strcmp(d_left, s_right), 0);
-            assert_eq!(faststrings::strncmp(s_right, d_right_str, usize::MAX), 0);
-            assert_eq!(faststrings::strncmp(s_right, d_left, usize::MAX), 0);
-            if len > 0 {
-                let orig = *d_right_str.add(len - 1);
-                *d_right_str.add(len - 1) = orig ^ 0x80;
-                assert_eq!(
-                    faststrings::strcmp(s_right, d_right_str).signum(),
-                    ref_impl::strcmp(s_right, d_right_str).signum()
-                );
-                assert_eq!(
-                    faststrings::strncmp(s_right, d_right_str, len).signum(),
-                    ref_impl::strncmp(s_right, d_right_str, len).signum()
-                );
-                *d_right_str.add(len - 1) = orig;
-            }
-
-            // strstr on flush-right haystack & flush-right needle against PROT_NONE (including nlen > 32).
-            assert_eq!(faststrings::strstr(s_right, d_right_str), s_right);
-            for &nlen in &[0usize, 1, 2, 3, 7, 16, 32, 33, 64, 128] {
-                if nlen <= len {
-                    let tail_n = d_end.sub(nlen + 1);
-                    faststrings::memcpy(tail_n, s_right.add(len - nlen), nlen + 1);
-                    assert_eq!(
-                        faststrings::strstr(s_right, tail_n),
-                        ref_impl::strstr(s_right, tail_n),
-                        "guard strstr tail len={len} nlen={nlen}"
-                    );
-                }
-            }
-            let miss_n = d_end.sub(4);
-            faststrings::memcpy(miss_n, c"ZZZ".as_ptr().cast(), 4);
-            assert!(faststrings::strstr(s_right, miss_n).is_null());
-
-            // strspn, strcspn, strpbrk with flush-right `s_right` AND flush-right charset against PROT_NONE.
-            let guard_sets: &[&[u8]] = &[
-                b"\0",
-                b"Z\0",
-                b"/\0",
-                b"ZY\0",
-                b"Z/\0",
-                b"ZYX\0",
-                b"ZYXW\0",
-                b"ZYXWVUT!\0",
-                b"abcdefghijklm/\0",
-                b"abcdefghijklmnopqrstuvwxyz/\0",
-            ];
-            for &gset in guard_sets {
-                let set_r = d_end.sub(gset.len());
-                faststrings::memcpy(set_r, gset.as_ptr(), gset.len());
-                assert_span_ops_eq(
-                    s_right,
-                    set_r,
-                    format_args!("guard len={len} setlen={}", gset.len() - 1),
-                );
-            }
-
-            // strncpy & stpncpy on NUL-terminated flush-right src with pad > len + 1 (must NOT read past NUL!).
-            let pad_n = len + 64;
-            let d_pad = d_end.sub(pad_n);
-            assert_eq!(faststrings::strncpy(d_pad, s_right, pad_n), d_pad);
-            assert_eq!(faststrings::memcmp(d_pad, s_right, len + 1), 0);
-            for z in (len + 1)..pad_n {
-                assert_eq!(*d_pad.add(z), 0);
-            }
-            assert_eq!(faststrings::stpncpy(d_pad, s_right, pad_n), d_pad.add(len));
-
-            // memcpy, memset, memcmp across BOTH flush-left and flush-right guard pages.
-            let src_r = s_end.sub(len);
-            let dst_r = d_end.sub(len);
-            for &(dst_p, src_p, tag) in &[
-                (d_left, src_r, "R->L"),
-                (dst_r, src_r, "R->R"),
-                (dst_r, s_left, "L->R"),
-                (d_left, s_left, "L->L"),
-            ] {
-                faststrings::memcpy(dst_p, src_p, len);
-                assert_eq!(
-                    faststrings::memcmp(dst_p, src_p, len),
-                    0,
-                    "guard memcpy/memcmp {tag} len={len}"
-                );
-                if len > 0 {
-                    // Verify memcmp with mismatches at both edges next to PROT_NONE.
-                    for &pos in &[0, len - 1] {
-                        let orig = *dst_p.add(pos);
-                        *dst_p.add(pos) = orig ^ 0x80;
-                        assert_eq!(
-                            faststrings::memcmp(dst_p, src_p, len).signum(),
-                            ref_impl::memcmp(dst_p, src_p, len).signum(),
-                            "guard memcmp diff {tag} len={len} pos={pos}"
-                        );
-                        *dst_p.add(pos) = orig;
-                    }
-                }
-            }
-
-            // memset flush-left AND flush-right against PROT_NONE.
-            for &dst_p in &[d_left, dst_r] {
-                faststrings::memset(dst_p, 0x3C, len);
-                if len > 0 {
-                    assert_eq!(*dst_p, 0x3C);
-                    assert_eq!(*dst_p.add(len / 2), 0x3C);
-                    assert_eq!(*dst_p.add(len - 1), 0x3C);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_bounded_and_memmove_guard_pages_no_sigsegv() {
-    let src_map = guard_pages::GuardPages::new();
-    let dst_map = guard_pages::GuardPages::new();
-    let s_left = src_map.rw_start();
-    let s_end = src_map.right_guard();
-    let d_left = dst_map.rw_start();
-    let d_end = dst_map.right_guard();
-
-    for &len in &guard_test_lengths() {
-        unsafe {
-            // Bounded ops on NON-NUL-terminated buffers flush-right & flush-left against PROT_NONE.
-            let s_r = s_end.sub(len);
-            let d_r = d_end.sub(len);
-            for i in 0..len {
-                let ch = if i % 19 == 5 {
-                    b'/'
-                } else {
-                    b'a' + (i % 26) as u8
-                };
-                *s_r.add(i) = ch;
-                *s_left.add(i) = ch;
-            }
-            // strnlen, strncmp, strncpy, stpncpy MUST stop at `len` without reading into `PROT_NONE` (no NUL present!).
-            assert_eq!(faststrings::strnlen(s_r, len), len);
-            assert_eq!(faststrings::strnlen(s_left, len), len);
-            assert_eq!(faststrings::strncmp(s_r, s_left, len), 0);
-            assert_eq!(faststrings::strncmp(s_left, s_r, len), 0);
-            assert_eq!(faststrings::strncpy(d_r, s_r, len), d_r);
-            assert_eq!(faststrings::memcmp(d_r, s_r, len), 0);
-            assert_eq!(faststrings::stpncpy(d_left, s_r, len), d_left.add(len));
-            assert_eq!(faststrings::memcmp(d_left, s_r, len), 0);
-
-            // memccpy flush-right & flush-left (miss strictly in-bounds; hit with oversized `n`
-            // AND tight flush-right `dst` so any read/write past `c` faults on `PROT_NONE`!).
-            assert!(faststrings::memccpy(d_r, s_r, i32::from(b'Z'), len).is_null());
-            assert_eq!(faststrings::memcmp(d_r, s_r, len), 0);
-            assert!(faststrings::memccpy(d_left, s_r, i32::from(b'Z'), len).is_null());
-            assert_eq!(faststrings::memcmp(d_left, s_r, len), 0);
-            if len > 5 {
-                let tight_d = d_end.sub(6);
-                assert_eq!(
-                    faststrings::memccpy(tight_d, s_r, i32::from(b'/'), usize::MAX),
-                    tight_d.add(6)
-                );
-                assert_eq!(faststrings::memcmp(tight_d, s_r, 6), 0);
-            }
-            if len > 0 {
-                let saved = *s_r.add(len - 1);
-                *s_r.add(len - 1) = b'!';
-                assert_eq!(
-                    faststrings::memccpy(d_r, s_r, i32::from(b'!'), usize::MAX),
-                    d_r.add(len)
-                );
-                assert_eq!(faststrings::memcmp(d_r, s_r, len), 0);
-                *s_r.add(len - 1) = saved;
-            }
-
-            // memmem flush-right/left haystack x flush-right needle (hit & miss, strictly in-bounds!).
-            for &nlen in &[0usize, 1, 2, 3, 8, 17, 33] {
-                if nlen <= len {
-                    let n_r = d_end.sub(nlen);
-                    if nlen > 0 {
-                        faststrings::memcpy(n_r, s_r.add(len - nlen), nlen);
-                    }
-                    assert_eq!(
-                        faststrings::memmem(s_r, len, n_r, nlen),
-                        ref_impl::memmem(s_r, len, n_r, nlen),
-                        "guard memmem hit len={len} nlen={nlen}"
-                    );
-                    if nlen > 0 {
-                        faststrings::memset(n_r, i32::from(b'Z'), nlen);
-                        assert!(faststrings::memmem(s_r, len, n_r, nlen).is_null());
-                        assert!(faststrings::memmem(s_left, len, n_r, nlen).is_null());
-                    }
-                }
-            }
-
-            // memchr & memrchr strictly in-bounds flush-right & flush-left (hit & miss).
-            for &p in &[s_r, s_left] {
-                for &c in &[i32::from(b'/'), i32::from(b'Z')] {
-                    assert_eq!(faststrings::memchr(p, c, len), ref_impl::memchr(p, c, len));
-                    assert_eq!(
-                        faststrings::memrchr(p, c, len),
-                        ref_impl::memrchr(p, c, len)
-                    );
-                }
-            }
-            // C11 sequential-stop right against PROT_NONE: oversized `n` (including `usize::MAX`)
-            // must find an earlier match or last-byte match without faulting on `s_end`.
-            if len > 5 {
-                check_memchr_oversized(s_r, i32::from(b'/'), len, s_r.add(5), "early hit");
-            }
-            if len > 0 {
-                let saved = *s_r.add(len - 1);
-                *s_r.add(len - 1) = b'!';
-                check_memchr_oversized(
-                    s_r,
-                    i32::from(b'!'),
-                    len,
-                    s_r.add(len - 1),
-                    "last-byte hit",
-                );
-                *s_r.add(len - 1) = saved;
-            }
-
-            // memmove flush-left & flush-right (disjoint + in-place forward/backward overlap).
-            faststrings::memmove(d_r, s_r, len);
-            assert_eq!(faststrings::memcmp(d_r, s_r, len), 0);
-            faststrings::memmove(d_left, s_r, len);
-            assert_eq!(faststrings::memcmp(d_left, s_r, len), 0);
-            if len >= 2 {
-                // Backward overlap ending flush-right (`dst = d_end - len`, `src = dst - 1`).
-                let ov_src = d_end.sub(len + 1);
-                faststrings::memcpy(ov_src, s_r, len);
-                faststrings::memmove(d_r, ov_src, len);
-                assert_eq!(faststrings::memcmp(d_r, s_r, len), 0);
-                // Forward overlap starting flush-left (`dst = d_left`, `src = d_left + 1`).
-                faststrings::memcpy(d_left.add(1), s_r, len);
-                faststrings::memmove(d_left, d_left.add(1), len);
-                assert_eq!(faststrings::memcmp(d_left, s_r, len), 0);
-            }
-        }
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_page_cross_handoff_no_sigsegv() {
-    let src_map = guard_pages::GuardPages::new();
-    let dst_map = guard_pages::GuardPages::new();
-    let s_left = src_map.rw_start();
-    let s_end = src_map.right_guard();
-    let d_end = dst_map.right_guard();
-
-    // Cold page-cross handoff (`(s & 0xfff) > 0xfc0` crossing a 4 KiB boundary into RW page 2):
-    // exercises `80:` -> Tier 3 State 1 / State 2 handoffs with matches before, after, both, or none.
-    let mid = unsafe { s_left.add(src_map.page) };
-    for start_back in 1..=64usize {
-        for &tail in &[0usize, 1, 15, 16, 31, 32, 63, 64, 127, 128, 192, 256, 320] {
-            let total_len = start_back + tail;
-            unsafe {
-                let s = mid.sub(start_back);
-                faststrings::memset(s, i32::from(b'm'), total_len);
-                *s.add(total_len) = 0;
-
-                // Case 1: no match (miss) across page-cross handoff.
-                assert_eq!(faststrings::strlen(s), total_len);
-                assert_eq!(faststrings::strnlen(s, total_len + 64), total_len);
-                assert_eq!(faststrings::strnlen(s, start_back), start_back);
-                assert_eq!(faststrings::memchr(s, 0, total_len + 1), s.add(total_len));
-                assert_eq!(faststrings::memchr(s, 0, usize::MAX), s.add(total_len));
-                assert!(faststrings::memchr(s, 0, total_len).is_null());
-                assert!(faststrings::memchr(s, i32::from(b'!'), total_len + 1).is_null());
-                assert!(faststrings::strchr(s, i32::from(b'!')).is_null());
-                assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(total_len));
-                assert!(faststrings::strrchr(s, i32::from(b'!')).is_null());
-
-                // Case 2: match ONLY before the page boundary (tests `strrchr` 80: -> State 2 handoff).
-                let pre = start_back / 2;
-                *s.add(pre) = b'!';
-                assert_eq!(
-                    faststrings::memchr(s, i32::from(b'!'), usize::MAX),
-                    s.add(pre)
-                );
-                assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(pre));
-                assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(pre));
-                assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(pre));
-
-                // Case 3: matches BOTH before and after the page boundary.
-                if tail > 0 {
-                    let post = start_back + tail - 1;
-                    *s.add(post) = b'!';
-                    assert_eq!(
-                        faststrings::memchr(s, i32::from(b'!'), usize::MAX),
-                        s.add(pre)
-                    );
-                    assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(pre));
-                    assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(pre));
-                    assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(post));
-
-                    // Case 4: match ONLY after the page boundary (tests `strrchr` 80: -> State 1 handoff).
-                    *s.add(pre) = b'm';
-                    assert_eq!(
-                        faststrings::memchr(s, i32::from(b'!'), usize::MAX),
-                        s.add(post)
-                    );
-                    assert!(faststrings::memchr(s, i32::from(b'!'), post).is_null());
-                    assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(post));
-                    assert_eq!(faststrings::strchrnul(s, i32::from(b'!')), s.add(post));
-                    assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(post));
-                }
-
-                // strcpy + stpcpy + strncpy + stpncpy + strcmp/strncmp/strstr from cold page-cross source.
-                let d_right = d_end.sub(total_len + 1);
-                faststrings::memset(d_right, 0xCC, total_len + 1);
-                assert_eq!(faststrings::strcpy(d_right, s), d_right);
-                assert_eq!(faststrings::memcmp(d_right, s, total_len + 1), 0);
-                faststrings::memset(d_right, 0xDD, total_len + 1);
-                assert_eq!(faststrings::stpcpy(d_right, s), d_right.add(total_len));
-                assert_eq!(faststrings::memcmp(d_right, s, total_len + 1), 0);
-                assert_eq!(faststrings::strcmp(d_right, s), 0);
-                assert_eq!(faststrings::strncmp(d_right, s, total_len + 64), 0);
-                assert_eq!(faststrings::strstr(s, d_right), s);
-                assert!(faststrings::strstr(s, c"ZZZ".as_ptr().cast()).is_null());
-
-                for &n in &[start_back, total_len, total_len + 1, total_len + 64] {
-                    let dn = d_end.sub(n);
-                    assert_eq!(faststrings::strncpy(dn, s, n), dn);
-                    let copy_n = n.min(total_len + 1);
-                    assert_eq!(faststrings::memcmp(dn, s, copy_n), 0);
-                    for z in copy_n..n {
-                        assert_eq!(*dn.add(z), 0);
-                    }
-                    assert_eq!(faststrings::stpncpy(dn, s, n), dn.add(n.min(total_len)));
-                }
-
-                // memccpy + strspn/strcspn/strpbrk across cold page-cross handoff (`(s & 0xfff) > 0xfc0`).
-                assert_eq!(
-                    faststrings::memccpy(d_right, s, 0, total_len + 64),
-                    d_right.add(total_len + 1)
-                );
-                assert_eq!(faststrings::memcmp(d_right, s, total_len + 1), 0);
-                for &gset in &[
-                    b"\0".as_slice(),
-                    b"m\0",
-                    b"!\0",
-                    b"m!\0",
-                    b"?!\0",
-                    b"m!x\0",
-                    b"m!xy\0",
-                    b"m!xyz123\0",
-                    b"?!xyz123\0",
-                ] {
-                    assert_span_ops_eq(
-                        s,
-                        gset.as_ptr(),
-                        format_args!("page-cross start_back={start_back} tail={tail}"),
-                    );
-                }
-            }
-        }
-    }
-
-    // Long strings (~4 KiB / ~16 KiB) crossing a full OS page boundary and ending right at `s_end - 1`.
-    for start_back in 1..=96usize {
-        let len = src_map.page + start_back - 1;
-        unsafe {
-            let s = s_end.sub(len + 1);
-            faststrings::memset(s, i32::from(b'm'), len);
-            *s.add(len) = 0;
-            *s.add(5) = b'!';
-            *s.add(len - 3) = b'!';
-            assert_eq!(faststrings::strlen(s), len);
-            assert_eq!(faststrings::strchr(s, i32::from(b'!')), s.add(5));
-            assert_eq!(faststrings::strrchr(s, i32::from(b'!')), s.add(len - 3));
-            assert!(faststrings::strchr(s, i32::from(b'?')).is_null());
-            assert!(faststrings::strrchr(s, i32::from(b'?')).is_null());
-        }
-    }
-}
-
 #[test]
 fn test_zero_length_null_and_dangling_no_deref() {
     // C23 N3322 + Rust safety contract: all 12 `n`-bounded functions must never dereference
@@ -2742,356 +2145,6 @@ fn test_zero_length_null_and_dangling_no_deref() {
             assert_eq!(faststrings::strncmp(pc, pc, 0), 0);
             assert_eq!(faststrings::strncpy(p, pc, 0), p);
             assert_eq!(faststrings::stpncpy(p, pc, 0), p);
-        }
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_extra_guard_page_edge_cases_no_sigsegv() {
-    let src_map = guard_pages::GuardPages::new();
-    let dst_map = guard_pages::GuardPages::new();
-    let s_left = src_map.rw_start();
-    let s_end = src_map.right_guard();
-    let d_left = dst_map.rw_start();
-    let d_end = dst_map.right_guard();
-
-    // 1. Adversarial periodic `strstr` & `memmem` running the amortized debt into the Two-Way fallback
-    //    flush-right AND flush-left against `PROT_NONE` (both haystack and needle flush-right).
-    let periodic_needles: &[Vec<u8>] = &[
-        [vec![b'a'; 19], vec![b'b'], vec![b'a'; 19]].concat(),
-        [vec![b'a'; 31], vec![b'b'], vec![b'a'; 31]].concat(),
-        [vec![b'a'; 40], vec![b'b']].concat(),
-        [vec![b'a'; 64], vec![b'b']].concat(),
-    ];
-    for &hlen in &[256usize, 512, 1024] {
-        for ndl in periodic_needles {
-            let nlen = ndl.len();
-            unsafe {
-                let h_r = s_end.sub(hlen + 1);
-                let h_bin_r = s_end.sub(hlen);
-                let n_r = d_end.sub(nlen + 1);
-                let n_bin_r = d_end.sub(nlen);
-
-                // Miss (all `'a'`), flush-right & flush-left haystack against flush-right needle.
-                faststrings::memset(h_r, i32::from(b'a'), hlen);
-                *h_r.add(hlen) = 0;
-                faststrings::memcpy(n_r, ndl.as_ptr(), nlen);
-                *n_r.add(nlen) = 0;
-                assert!(faststrings::strstr(h_r, n_r).is_null());
-                faststrings::memcpy(s_left, h_r, hlen + 1);
-                assert!(faststrings::strstr(s_left, n_r).is_null());
-
-                // Plant hit at the very end flush-right against `PROT_NONE`.
-                let plant = hlen - nlen;
-                faststrings::memcpy(h_r.add(plant), ndl.as_ptr(), nlen);
-                assert_eq!(faststrings::strstr(h_r, n_r), h_r.add(plant));
-                faststrings::memcpy(s_left, h_r, hlen + 1);
-                assert_eq!(faststrings::strstr(s_left, n_r), s_left.add(plant));
-
-                // Same for `memmem` strictly in-bounds (no trailing NUL before `PROT_NONE`).
-                faststrings::memset(h_bin_r, i32::from(b'a'), hlen);
-                faststrings::memcpy(n_bin_r, ndl.as_ptr(), nlen);
-                assert!(faststrings::memmem(h_bin_r, hlen, n_bin_r, nlen).is_null());
-                faststrings::memcpy(s_left, h_bin_r, hlen);
-                assert!(faststrings::memmem(s_left, hlen, n_bin_r, nlen).is_null());
-
-                faststrings::memcpy(h_bin_r.add(plant), ndl.as_ptr(), nlen);
-                assert_eq!(
-                    faststrings::memmem(h_bin_r, hlen, n_bin_r, nlen),
-                    h_bin_r.add(plant)
-                );
-                faststrings::memcpy(s_left, h_bin_r, hlen);
-                assert_eq!(
-                    faststrings::memmem(s_left, hlen, n_bin_r, nlen),
-                    s_left.add(plant)
-                );
-            }
-        }
-    }
-
-    // 2. Asymmetric `strcmp` / `strncmp` against `PROT_NONE`: short flush-right string vs long string.
-    let long_len = 512usize;
-    unsafe {
-        faststrings::memset(d_left, i32::from(b'k'), long_len);
-        *d_left.add(long_len) = 0;
-        for short_len in (0..=96).chain([127, 128, 129, 192, 256]) {
-            let short_r = s_end.sub(short_len + 1);
-            faststrings::memset(short_r, i32::from(b'k'), short_len);
-            *short_r.add(short_len) = 0;
-
-            assert!(faststrings::strcmp(short_r, d_left) < 0);
-            assert!(faststrings::strcmp(d_left, short_r) > 0);
-            for &bound in &[short_len, short_len + 1, short_len + 64, usize::MAX] {
-                let want = if bound <= short_len { 0 } else { -1 };
-                assert_eq!(
-                    faststrings::strncmp(short_r, d_left, bound).signum(),
-                    want,
-                    "asym strncmp S-vs-L short_len={short_len} bound={bound}"
-                );
-                assert_eq!(
-                    faststrings::strncmp(d_left, short_r, bound).signum(),
-                    -want,
-                    "asym strncmp L-vs-S short_len={short_len} bound={bound}"
-                );
-            }
-        }
-    }
-
-    // 3. `memrchr` backward page-cross (`s < mid < s + n` with `((s + n - 1) & 0xfff) < 31`).
-    let mid = unsafe { s_left.add(src_map.page) };
-    for end_past in 1..=32usize {
-        for &pre in &[1usize, 2, 7, 15, 16, 17, 31, 32, 33, 64, 128, 260] {
-            let n = pre + end_past;
-            unsafe {
-                let s = mid.sub(pre);
-                faststrings::memset(s, i32::from(b'r'), n);
-                assert!(faststrings::memrchr(s, i32::from(b'!'), n).is_null());
-
-                // Match ONLY before page boundary.
-                let pre_pos = pre / 2;
-                *s.add(pre_pos) = b'!';
-                assert_eq!(
-                    faststrings::memrchr(s, i32::from(b'!'), n),
-                    s.add(pre_pos),
-                    "memrchr page-cross pre-only pre={pre} end_past={end_past}"
-                );
-
-                // Match on BOTH sides -> must pick the one after `mid`.
-                let post_pos = pre + end_past - 1;
-                *s.add(post_pos) = b'!';
-                assert_eq!(
-                    faststrings::memrchr(s, i32::from(b'!'), n),
-                    s.add(post_pos),
-                    "memrchr page-cross both pre={pre} end_past={end_past}"
-                );
-
-                // Match ONLY after page boundary.
-                *s.add(pre_pos) = b'r';
-                assert_eq!(
-                    faststrings::memrchr(s, i32::from(b'!'), n),
-                    s.add(post_pos),
-                    "memrchr page-cross post-only pre={pre} end_past={end_past}"
-                );
-            }
-        }
-    }
-
-    // 4. `strspn` / `strcspn` / `strpbrk`: flush-right exact 16B charset (tests `rsi + 16` NUL
-    //    check at page edge) AND `> 1024B` strings triggering `vpcmpistri -> vpshufb` upgrade
-    //    flush-right and flush-left against `PROT_NONE`.
-    let set16 = b"abcdefghijklmnop\0";
-    let set17 = b"abcdefghijklmnopq\0";
-    let set8 = b"abcdefgh\0";
-    for &gset in &[set8.as_slice(), set16.as_slice(), set17.as_slice()] {
-        unsafe {
-            let set_r = d_end.sub(gset.len());
-            faststrings::memcpy(set_r, gset.as_ptr(), gset.len());
-            // Also align `set_r` to `page_end - 16` (16B charset ending its NUL on the next page)
-            // via `mid.sub(16)` so `esi & 0xfff == 0xff0` is explicitly exercised!
-            let set_edge = d_left.add(dst_map.page).sub(16);
-            faststrings::memcpy(set_edge, gset.as_ptr(), gset.len());
-
-            for &slen in &[0usize, 15, 16, 17, 512, 1024, 1088, 1200, 2048] {
-                let s_r = s_end.sub(slen + 1);
-                // All-in-set (`strspn` scans all `slen` bytes and upgrades `vpcmpistri -> vpshufb`).
-                faststrings::memset(s_r, i32::from(b'a'), slen);
-                *s_r.add(slen) = 0;
-                faststrings::memcpy(s_left, s_r, slen + 1);
-                for &(sp, tp) in &[(s_r, set_r), (s_left, set_r), (s_r, set_edge)] {
-                    assert_span_ops_eq(
-                        sp,
-                        tp,
-                        format_args!("extra guard all-in slen={slen} setlen={}", gset.len() - 1),
-                    );
-                }
-
-                // All-out-of-set (`strcspn` / `strpbrk` scan all `slen` bytes and upgrade).
-                faststrings::memset(s_r, i32::from(b'Z'), slen);
-                *s_r.add(slen) = 0;
-                faststrings::memcpy(s_left, s_r, slen + 1);
-                for &(sp, tp) in &[(s_r, set_r), (s_left, set_r), (s_r, set_edge)] {
-                    assert_span_ops_eq(
-                        sp,
-                        tp,
-                        format_args!("extra guard all-out slen={slen} setlen={}", gset.len() - 1),
-                    );
-                }
-            }
-        }
-    }
-
-    // 5. `strstr` flush-right candidate-match-before-NUL against `PROT_NONE`:
-    //    `hay = "...aba\0"` right at page end with needles whose `needle[0]` and `needle[off]`
-    //    both match `"aba"`, exercising the scalar candidate verify without crossing `PROT_NONE`.
-    for &prefix in &[0usize, 1, 15, 60, 61, 64, 192, 256] {
-        unsafe {
-            let total = prefix + 3; // prefix + "aba" + NUL
-            let h_r = s_end.sub(total + 1);
-            faststrings::memset(h_r, i32::from(b'x'), prefix);
-            faststrings::memcpy(h_r.add(prefix), c"aba".to_bytes_with_nul().as_ptr(), 4);
-            for &needle in &[
-                b"abada\0".as_slice(),
-                b"abac\0".as_slice(),
-                b"abacdefghijklmnop\0".as_slice(),
-                b"aba\0".as_slice(),
-            ] {
-                let n_r = d_end.sub(needle.len());
-                faststrings::memcpy(n_r, needle.as_ptr(), needle.len());
-                let got = faststrings::strstr(h_r, n_r);
-                let want = if needle == b"aba\0" {
-                    h_r.add(prefix)
-                } else {
-                    core::ptr::null()
-                };
-                assert_eq!(
-                    got,
-                    want,
-                    "strstr flush-right candidate prefix={prefix} nlen={}",
-                    needle.len() - 1
-                );
-            }
-        }
-    }
-
-    // 6. `memmem` `span <= 64 && nlen > 64` flush-right & flush-left against `PROT_NONE`:
-    //    covers both exact hit and full 64-candidate false-positive exhaustion.
-    for &nlen in &[65usize, 96, 128, 129] {
-        for &span in &[1usize, 2, 16, 63, 64] {
-            let hlen = nlen + span - 1;
-            unsafe {
-                let h_r = s_end.sub(hlen);
-                let n_r = d_end.sub(nlen);
-                // All `'a'` haystack vs needle `"aaZaaa..."` (`ndl[0] == ndl[1] == ndl[nlen/2] == ndl[nlen-1] == 'a'`,
-                // mismatching byte at offset 2 forces ALL `span` (up to 64) candidates through the long-needle verify loop).
-                faststrings::memset(h_r, i32::from(b'a'), hlen);
-                faststrings::memset(n_r, i32::from(b'a'), nlen);
-                *n_r.add(2) = b'Z';
-                assert!(
-                    faststrings::memmem(h_r, hlen, n_r, nlen).is_null(),
-                    "memmem flush-right fp-exhaustion nlen={nlen} span={span}"
-                );
-                faststrings::memcpy(s_left, h_r, hlen);
-                assert!(
-                    faststrings::memmem(s_left, hlen, n_r, nlen).is_null(),
-                    "memmem flush-left fp-exhaustion nlen={nlen} span={span}"
-                );
-
-                // Exact hit at last valid start offset `span - 1` (flush against `PROT_NONE`).
-                *h_r.add(span - 1 + 2) = b'Z';
-                assert_eq!(
-                    faststrings::memmem(h_r, hlen, n_r, nlen),
-                    h_r.add(span - 1),
-                    "memmem flush-right hit-last nlen={nlen} span={span}"
-                );
-                // Exact hit at offset 0.
-                *h_r.add(span - 1 + 2) = b'a';
-                *h_r.add(2) = b'Z';
-                assert_eq!(
-                    faststrings::memmem(h_r, hlen, n_r, nlen),
-                    h_r,
-                    "memmem flush-right hit-first nlen={nlen} span={span}"
-                );
-            }
-        }
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-fn test_strcpy_cold_page_cross_start_then_vector_tiers() {
-    // Strings starting within 64 bytes of a page end that continue onto the next page take the
-    // cold byte loop, then re-enter the vector tiers at the page boundary. NULs at every position
-    // through ~320 bytes past the boundary cover each tier transition and tail copy (the x86_64
-    // AVX-512 tails copy up to 64 bytes ending at the NUL, so they must never start before `src`).
-    // `dst` ends flush against `PROT_NONE` with a canary before it.
-    type CopyFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-    let src_map = guard_pages::GuardPages::new();
-    let dst_map = guard_pages::GuardPages::new();
-    let page = src_map.page;
-    for back in 1..=64usize {
-        let s = unsafe { src_map.rw_start().add(page - back) };
-        for i in 0..back + 320 {
-            unsafe { *s.add(i) = b'a' + (i % 26) as u8 };
-        }
-        for len in 0..=back + 320 {
-            let saved = unsafe { *s.add(len) };
-            unsafe { *s.add(len) = 0 };
-            for (name, f, ret_off) in [
-                ("strcpy", faststrings::strcpy as CopyFn, 0),
-                ("stpcpy", faststrings::stpcpy as CopyFn, len),
-            ] {
-                unsafe {
-                    let d = dst_map.right_guard().sub(len + 1);
-                    *d.sub(1) = 0xA5;
-                    faststrings::memset(d, 0x5A, len + 1);
-                    assert_eq!(f(d, s), d.add(ret_off), "{name} ret back={back} len={len}");
-                    assert_eq!(
-                        core::slice::from_raw_parts(d, len + 1),
-                        core::slice::from_raw_parts(s, len + 1),
-                        "{name} bytes back={back} len={len}"
-                    );
-                    assert_eq!(*d.sub(1), 0xA5, "{name} underflow back={back} len={len}");
-                }
-            }
-            unsafe { *s.add(len) = saved };
-        }
-    }
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-fn test_strstr_dense_run_across_page_edge() {
-    // A haystack made of `needle[0]` crossing a page boundary, with the only match planted at
-    // every position around the boundary (including matches whose second probe byte is on the
-    // next page), plus all-miss haystacks that end flush against `PROT_NONE`. Guards the
-    // page-edge second-probe filter (it must neither drop such matches nor touch the next page).
-    let map = guard_pages::GuardPages::new();
-    let page = map.page;
-    let needles: [&[u8]; 5] = [
-        b"ab\0",
-        b"aab\0",
-        b"aaaaaaab\0",
-        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\0",
-        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\0",
-    ];
-    let hay_len = 400usize;
-    for &back in &[1usize, 17, 63, 64, 65, 127, 128, 200, 300] {
-        let h = unsafe { map.rw_start().add(page - back) };
-        for needle in needles {
-            let nlen = needle.len() - 1;
-            for b_pos in 0..hay_len {
-                unsafe {
-                    faststrings::memset(h, i32::from(b'a'), hay_len);
-                    *h.add(hay_len) = 0;
-                    *h.add(b_pos) = b'b';
-                    let got = faststrings::strstr(h, needle.as_ptr());
-                    let want = ref_impl::strstr(h, needle.as_ptr());
-                    assert_eq!(got, want, "strstr back={back} nlen={nlen} b_pos={b_pos}");
-                    if b_pos + 1 >= nlen {
-                        assert_eq!(
-                            got,
-                            h.add(b_pos + 1 - nlen),
-                            "strstr hit back={back} nlen={nlen}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    // All-miss dense haystacks whose NUL is the last byte before `PROT_NONE`.
-    for len in 0..=300usize {
-        unsafe {
-            let h = map.right_guard().sub(len + 1);
-            faststrings::memset(h, i32::from(b'a'), len);
-            *h.add(len) = 0;
-            for needle in needles {
-                assert!(
-                    faststrings::strstr(h, needle.as_ptr()).is_null(),
-                    "strstr miss len={len}"
-                );
-            }
         }
     }
 }
@@ -3378,213 +2431,397 @@ fn test_large_strstr_and_memmem_benign_and_adversarial() {
     }
 }
 
-type CopyN = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+/// Win64 makes a callee preserve `rdi`, `rsi` and `xmm6..15`, which System V code clobbers freely. A
+/// routine that does not restore one corrupts its caller, and no comparison of results notices.
+#[cfg(all(windows, target_arch = "x86_64", not(miri)))]
+mod win64_abi {
+    use super::guard_pages::GuardPages;
 
-/// Checks `memset(d, fill, len)` for a zero, a masked-zero (`0x100`) and a non-zero `fill`, then
-/// the `strncpy`/`stpncpy(d, src, len)` copy + zero-pad (`src` is NUL-terminated and shorter than
-/// `len`). `[d, d + len)` is poisoned with `0x77` before every call so each one has to write all
-/// of it; `check_bounds(name)` runs after every call (e.g. to verify bytes outside the range).
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-unsafe fn assert_fill_and_zero_pad(
-    d: *mut u8,
-    len: usize,
-    src: &[u8],
-    ctx: core::fmt::Arguments<'_>,
-    check_bounds: &dyn Fn(&str),
-) {
-    let slen = src.len() - 1;
-    let poison = || unsafe { core::ptr::write_bytes(d, 0x77, len) };
-    let written = || unsafe { core::slice::from_raw_parts(d, len) };
-    for fill in [0i32, 0x100, 0x5A] {
-        poison();
-        assert_eq!(unsafe { faststrings::memset(d, fill, len) }, d);
-        let expected = (fill & 0xff) as u8;
-        assert!(
-            written().iter().all(|&b| b == expected),
-            "memset fill={fill:#x} {ctx}"
-        );
-        check_bounds("memset");
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Preserved {
+        xmm6_15: [u128; 10],
+        rbx_rbp_rdi_rsi_r12_15: [u64; 8],
     }
-    for (name, f, ret_off) in [
-        ("strncpy", faststrings::strncpy as CopyN, 0usize),
-        ("stpncpy", faststrings::stpncpy as CopyN, slen),
-    ] {
-        poison();
-        assert_eq!(
-            unsafe { f(d, src.as_ptr(), len) },
-            d.wrapping_add(ret_off),
-            "{name} ret {ctx}"
-        );
-        assert_eq!(&written()[..slen], &src[..slen], "{name} copy {ctx}");
-        assert!(
-            written()[slen..].iter().all(|&b| b == 0),
-            "{name} zero-pad {ctx}"
-        );
-        check_bounds(name);
+
+    /// Calls `f(args[0], .., args[3])` with the preserved registers set to `set`, then stores what
+    /// `f` left in them to `got`.
+    #[unsafe(naked)]
+    unsafe extern "C" fn call_with(
+        f: *const (),
+        args: *const [usize; 4],
+        set: *const Preserved,
+        got: *mut Preserved,
+    ) {
+        core::arch::naked_asm!(
+            ".irp r, rbx,rbp,rdi,rsi,r12,r13,r14,r15",
+            "push \\r",
+            ".endr",
+            "sub rsp, 216",
+            ".irp r, 6,7,8,9,10,11,12,13,14,15",
+            "movaps xmmword ptr [rsp + 32 + 16 * (\\r - 6)], xmm\\r",
+            "movaps xmm\\r, xmmword ptr [r8 + 16 * (\\r - 6)]",
+            ".endr",
+            "mov qword ptr [rsp + 192], r9",
+            "mov rbx, qword ptr [r8 + 160]",
+            "mov rbp, qword ptr [r8 + 168]",
+            "mov rdi, qword ptr [r8 + 176]",
+            "mov rsi, qword ptr [r8 + 184]",
+            "mov r12, qword ptr [r8 + 192]",
+            "mov r13, qword ptr [r8 + 200]",
+            "mov r14, qword ptr [r8 + 208]",
+            "mov r15, qword ptr [r8 + 216]",
+            "mov rax, rcx",
+            "mov r10, rdx",
+            "mov rcx, qword ptr [r10]",
+            "mov rdx, qword ptr [r10 + 8]",
+            "mov r8, qword ptr [r10 + 16]",
+            "mov r9, qword ptr [r10 + 24]",
+            "call rax",
+            "mov r9, qword ptr [rsp + 192]",
+            "mov qword ptr [r9 + 160], rbx",
+            "mov qword ptr [r9 + 168], rbp",
+            "mov qword ptr [r9 + 176], rdi",
+            "mov qword ptr [r9 + 184], rsi",
+            "mov qword ptr [r9 + 192], r12",
+            "mov qword ptr [r9 + 200], r13",
+            "mov qword ptr [r9 + 208], r14",
+            "mov qword ptr [r9 + 216], r15",
+            ".irp r, 6,7,8,9,10,11,12,13,14,15",
+            "movaps xmmword ptr [r9 + 16 * (\\r - 6)], xmm\\r",
+            "movaps xmm\\r, xmmword ptr [rsp + 32 + 16 * (\\r - 6)]",
+            ".endr",
+            "add rsp, 216",
+            ".irp r, r15,r14,r13,r12,rsi,rdi,rbp,rbx",
+            "pop \\r",
+            ".endr",
+            "ret",
+        )
     }
-}
 
-/// Zero-fills straddling the `AArch64` `dc zva` floor (Apple targets: `>= 16 KiB`, 64B blocks;
-/// elsewhere every zero-fill `> 256B` takes `dc zva`, so this still covers its phases) flush against
-/// `PROT_NONE` on both edges, at every 64B phase of the head and tail: `memset` with `0`,
-/// `0x100` (zero low byte) and non-zero fills, and `strncpy`/`stpncpy` zero-pad tails whose
-/// pad length lands on either side of the floor.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-fn test_zero_fill_dc_zva_threshold_guard_pages() {
-    const FLOOR: usize = 16 * 1024;
+    /// Calls `f` and fails if it changed a preserved register.
+    fn check(name: &str, len: usize, f: *const (), args: &[usize]) {
+        let mut regs = [0; 4];
+        regs[..args.len()].copy_from_slice(args);
+        let set = Preserved {
+            xmm6_15: core::array::from_fn(|i| u128::MAX / 251 * (i as u128 + 3)),
+            rbx_rbp_rdi_rsi_r12_15: core::array::from_fn(|i| u64::MAX / 241 * (i as u64 + 5)),
+        };
+        let mut got = Preserved {
+            xmm6_15: [0; 10],
+            rbx_rbp_rdi_rsi_r12_15: [0; 8],
+        };
+        unsafe { call_with(f, &raw const regs, &raw const set, &raw mut got) };
+        assert_eq!(got, set, "{name} len={len} clobbered a preserved register");
+    }
 
-    let map = guard_pages::GuardPages::with_rw_bytes(2 * FLOOR + 4096);
-    let left = map.rw_start();
-    let end = map.right_guard();
-    let rw_len = end as usize - left as usize;
-    // Every byte of the RW region outside `[d, d + len)` must still hold `0xCC`.
-    let cc = vec![0xCCu8; rw_len];
-    unsafe { core::ptr::write_bytes(left, 0xCC, rw_len) };
-    for base_len in [FLOOR - 64, FLOOR, FLOOR + 256, 2 * FLOOR] {
-        for phase in [0usize, 1, 15, 16, 31, 32, 47, 63, 64, 65] {
-            let len = base_len + phase;
-            for d in unsafe { [left, left.add(phase), end.sub(len)] } {
-                let off = d as usize - left as usize;
-                let check_bounds = |name: &str| {
-                    let rw = unsafe { core::slice::from_raw_parts(left, rw_len) };
-                    assert!(
-                        rw[..off] == cc[..off] && rw[off + len..] == cc[off + len..],
-                        "{name} len={len} phase={phase} wrote out of bounds"
-                    );
-                };
+    #[test]
+    fn test_win64_callee_saved_registers() {
+        let (a_map, b_map) = (
+            GuardPages::with_rw_bytes(1 << 16),
+            GuardPages::with_rw_bytes(1 << 16),
+        );
+        let (a_base, b_base) = (a_map.rw_start(), b_map.rw_start());
+        let z = usize::from(b'z');
+        let q = usize::from(b'?');
+        let lens = (0..=300).chain([383, 384, 512, 513, 1000, 2048, 4096, 9000, 20000]);
+        for len in lens {
+            // Page offsets: well inside a page, and so close to its end that short reads cross it.
+            for off in [0usize, 5, 4096 - 40, 4096 - 7] {
+                let (a, b) = unsafe { (a_base.add(off), b_base.add(off / 2)) };
+                // `a`: `len` letters with a 'z' in the middle and at the end, then NUL. `b`: the same.
                 unsafe {
-                    assert_fill_and_zero_pad(
-                        d,
-                        len,
-                        b"faststrings\0",
-                        format_args!("len={len} phase={phase}"),
-                        &check_bounds,
-                    );
-                    core::ptr::write_bytes(d, 0xCC, len);
+                    for i in 0..len {
+                        *a.add(i) = b'a' + (i % 23) as u8;
+                    }
+                    if len > 0 {
+                        *a.add(len / 2) = b'z';
+                        *a.add(len - 1) = b'z';
+                    }
+                    *a.add(len) = 0;
+                    core::ptr::copy_nonoverlapping(a, b, len + 1);
+                }
+                let (a, b) = (a as usize, b as usize);
+                let dst = b_base as usize + 32768 + off;
+                macro_rules! check {
+                    ($($name:ident($($arg:expr),+);)*) => {$({
+                        check(stringify!($name), len, faststrings::$name as *const (), &[$($arg),+]);
+                    })*};
+                }
+                check! {
+                    memcmp(a, b, len);
+                    memchr(a, z, len);
+                    memchr(a, q, len);
+                    memrchr(a, z, len);
+                    memrchr(a, q, len);
+                    memmem(a, len, c"zz".as_ptr() as usize, 2);
+                    memmem(a, len, c"klm".as_ptr() as usize, 3);
+                    memmem(a, len, b, len / 2);
+                    strlen(a);
+                    strnlen(a, len / 2);
+                    strnlen(a, usize::MAX);
+                    strchr(a, z);
+                    strchr(a, q);
+                    strchrnul(a, z);
+                    strchrnul(a, q);
+                    strrchr(a, z);
+                    strrchr(a, q);
+                    strstr(a, c"klm".as_ptr() as usize);
+                    strstr(a, c"zz".as_ptr() as usize);
+                    strcmp(a, b);
+                    strncmp(a, b, len);
+                    strncmp(a, b, usize::MAX);
+                    strspn(a, c"ab".as_ptr() as usize);
+                    strspn(a, c"abcdefghijklmnopqrstuvwxyz".as_ptr() as usize);
+                    strcspn(a, c"?".as_ptr() as usize);
+                    strcspn(a, c"?!".as_ptr() as usize);
+                    strcspn(a, c"?!;=".as_ptr() as usize);
+                    strcspn(a, c"?!;=0123456789ABCDEF".as_ptr() as usize);
+                    strpbrk(a, c"?".as_ptr() as usize);
+                    strpbrk(a, c"?!".as_ptr() as usize);
+                    strpbrk(a, c"?!;=".as_ptr() as usize);
+                    strpbrk(a, c"?!;=0123456789ABCDEF".as_ptr() as usize);
+                    memcpy(dst, a, len);
+                    memccpy(dst, a, z, len);
+                    memccpy(dst, a, q, len);
+                    memset(dst, z, len);
+                    strcpy(dst, a);
+                    stpcpy(dst, a);
+                    strncpy(dst, a, len);
+                    strncpy(dst, a, len + 100);
+                    stpncpy(dst, a, len / 2);
+                    stpncpy(dst, a, len + 300);
+                    memmove(dst, a, len);
+                    memmove(dst + 9, dst, len);
+                    memmove(dst, dst + 9, len);
                 }
             }
         }
     }
-}
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
-#[test]
-fn test_large_dc_zva_copy_and_memmem_guard_pages_no_sigsegv() {
-    // Verifies strict `[ptr, ptr + n)` bounds against `PROT_NONE` on BOTH left and right edges
-    // for large `memset` (`0` / `0x100` / non-zero -> AArch64 `dc zva`), `memcpy`, `memmove`,
-    // `strncpy`/`stpncpy` zero-pad, and long-needle short-span `memmem` Two-Way fallback.
-    let src_map = guard_pages::GuardPages::new();
-    let dst_map = guard_pages::GuardPages::new();
-    let page = src_map.page;
-    let s_left = src_map.rw_start();
-    let s_end = src_map.right_guard();
-    let d_left = dst_map.rw_start();
-    let d_end = dst_map.right_guard();
+    #[cfg(not(faststrings_sanitizer))]
+    mod unwind {
+        use core::ffi::c_void;
+        use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-    let lens = [
-        257usize,
-        319,
-        320,
-        321,
-        384,
-        511,
-        512,
-        513,
-        640,
-        1023,
-        1024,
-        1025,
-        page - 1,
-        page,
-        page + 1,
-        page + 63,
-        2 * page - 1,
-        2 * page,
-        2 * page + 63,
-    ];
+        #[repr(C)]
+        pub struct ExceptionPointers {
+            record: *const ExceptionRecord,
+            context: *mut Context,
+        }
+        #[repr(C)]
+        struct ExceptionRecord {
+            code: u32,
+            flags: u32,
+            next: *const c_void,
+            address: *const c_void,
+            info_len: u32,
+            info: [usize; 15],
+        }
+        /// `CONTEXT` for x86-64; only `Rsp` and `Rip` are used by name.
+        #[repr(C, align(16))]
+        struct Context {
+            before_rsp: [u8; 0x98],
+            rsp: u64,
+            between: [u8; 0xf8 - 0xa0],
+            rip: u64,
+            after_rip: [u8; 1232 - 0x100],
+        }
 
-    // Populate all 3 RW pages of `src_map` once before read-only copy/pad sweeps.
-    unsafe {
-        for i in 0..3 * page {
-            *s_left.add(i) = b'a' + (i % 23) as u8;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AddVectoredExceptionHandler(
+                first: u32,
+                handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
+            ) -> *mut c_void;
+            fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+            fn RtlLookupFunctionEntry(
+                pc: u64,
+                image_base: *mut u64,
+                history: *mut c_void,
+            ) -> *mut c_void;
+            fn RtlVirtualUnwind(
+                handler_type: u32,
+                image_base: u64,
+                pc: u64,
+                function_entry: *mut c_void,
+                context: *mut Context,
+                handler_data: *mut *mut c_void,
+                establisher_frame: *mut u64,
+                nonvolatile: *mut c_void,
+            ) -> *mut c_void;
+        }
+
+        static GUARD_START: AtomicUsize = AtomicUsize::new(0);
+        static GUARD_LEN: AtomicUsize = AtomicUsize::new(0);
+        static FAULTS: AtomicUsize = AtomicUsize::new(0);
+
+        /// On an access violation in the guard page, unwinds to `call_with` and continues there, as
+        /// if the routine that faulted had returned.
+        unsafe extern "system" fn handler(info: *mut ExceptionPointers) -> i32 {
+            const ACCESS_VIOLATION: u32 = 0xc000_0005;
+            const CONTINUE_SEARCH: i32 = 0;
+            const CONTINUE_EXECUTION: i32 = -1;
+            unsafe {
+                let record = &*(*info).record;
+                if record.code != ACCESS_VIOLATION
+                    || record.info[1].wrapping_sub(GUARD_START.load(SeqCst))
+                        >= GUARD_LEN.load(SeqCst)
+                {
+                    return CONTINUE_SEARCH;
+                }
+                let context = (*info).context;
+                // Kernel, thunk, bridge: a few frames at most.
+                for depth in 0..8 {
+                    let rip = (*context).rip;
+                    if rip.wrapping_sub(super::call_with as *const () as u64) < 512 {
+                        FAULTS.fetch_add(1, SeqCst);
+                        return CONTINUE_EXECUTION;
+                    }
+                    let mut base = 0;
+                    let entry = RtlLookupFunctionEntry(rip, &raw mut base, core::ptr::null_mut());
+                    if entry.is_null() {
+                        // No unwind data means a leaf function: `rsp` points at the return address.
+                        // Only the innermost frame can be one.
+                        if depth > 0 {
+                            break;
+                        }
+                        (*context).rip = *((*context).rsp as *const u64);
+                        (*context).rsp += 8;
+                    } else {
+                        let (mut data, mut frame) = (core::ptr::null_mut(), 0);
+                        RtlVirtualUnwind(
+                            0,
+                            base,
+                            rip,
+                            entry,
+                            context,
+                            &raw mut data,
+                            &raw mut frame,
+                            core::ptr::null_mut(),
+                        );
+                    }
+                }
+                eprintln!("missing or wrong unwind data: the unwinder lost the caller");
+                CONTINUE_SEARCH
+            }
+        }
+
+        /// While it lives, faults in the given guard page unwind to `call_with`.
+        pub struct Catcher(*mut c_void);
+
+        impl Catcher {
+            pub fn new(guard: usize, len: usize) -> Self {
+                GUARD_START.store(guard, SeqCst);
+                GUARD_LEN.store(len, SeqCst);
+                Self(unsafe { AddVectoredExceptionHandler(1, handler) })
+            }
+            pub fn faults() -> usize {
+                FAULTS.load(SeqCst)
+            }
+        }
+        impl Drop for Catcher {
+            fn drop(&mut self) {
+                unsafe { RemoveVectoredExceptionHandler(self.0) };
+            }
         }
     }
 
-    for &len in &lens {
+    /// Every routine runs into an inaccessible page and is unwound from there. Code that moves `rsp`
+    /// or changes a preserved register without (correct) `.seh_*` directives fails.
+    #[test]
+    #[cfg(not(faststrings_sanitizer))]
+    fn test_win64_unwind_from_access_violation() {
+        let (src_map, dst_map) = (
+            GuardPages::with_rw_bytes(1 << 17),
+            GuardPages::with_rw_bytes(1 << 17),
+        );
+        let len = 1 << 17;
+        let (src, dst) = (src_map.rw_start(), dst_map.rw_start());
+        // `src`: all 'a' and no NUL up to the guard page. `dst`: the same, for the compares.
         unsafe {
-            // `memset` (including `0` and `0x100` for `dc zva`) and `strncpy`/`stpncpy` zero-pad,
-            // flush-left and flush-right against `PROT_NONE`.
-            for d in [d_left, d_end.sub(len)] {
-                assert_fill_and_zero_pad(d, len, b"hi\0", format_args!("guard len={len}"), &|_| {});
-            }
-
-            // `memcpy` & disjoint `memmove` flush-left/right and unaligned-against-guard.
-            for &(s, d) in &[
-                (s_left, d_end.sub(len)),
-                (s_end.sub(len), d_left),
-                (s_end.sub(len), d_end.sub(len)),
-            ] {
-                for (name, f, poison) in [
-                    ("memcpy", faststrings::memcpy as CopyN, 0x33),
-                    ("memmove", faststrings::memmove as CopyN, 0x44),
-                ] {
-                    faststrings::memset(d, poison, len);
-                    assert_eq!(f(d, s, len), d);
-                    assert_eq!(
-                        core::slice::from_raw_parts(d, len),
-                        core::slice::from_raw_parts(s, len),
-                        "guard {name} len={len}"
-                    );
-                }
-            }
+            src.write_bytes(b'a', len);
+            dst.write_bytes(b'a', len);
         }
-    }
+        let src_end = src_map.right_guard() as usize;
+        let good = c"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let needle = c"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+        let (good, good_len) = (good.as_ptr() as usize, good.count_bytes());
+        let (needle, needle_len) = (needle.as_ptr() as usize, needle.count_bytes());
+        let z = usize::from(b'z');
 
-    // `memmem` short-span (`1..=64`) with long adversarial needle (`nlen = 1024`) flush-right
-    // against `PROT_NONE`: trips amortized Two-Way fallback and must NOT read past `s_end`.
-    let long_m = 1024usize;
-    unsafe {
-        let n_r = d_end.sub(long_m);
-        faststrings::memset(n_r, i32::from(b'a'), long_m);
-        *n_r.add(long_m - 2) = b'Z';
-        for &span in &[1usize, 3, 7, 8, 15, 16, 17, 31, 32, 63, 64] {
-            let hlen = long_m + span - 1;
-            let h_r = s_end.sub(hlen);
-            faststrings::memset(h_r, i32::from(b'a'), hlen);
-            assert!(
-                faststrings::memmem(h_r, hlen, n_r, long_m).is_null(),
-                "guard long-ndl short-span memmem miss span={span}"
-            );
-            *h_r.add(span - 1 + long_m - 2) = b'Z';
-            assert_eq!(
-                faststrings::memmem(h_r, hlen, n_r, long_m),
-                h_r.add(span - 1),
-                "guard long-ndl short-span memmem hit span={span}"
-            );
+        macro_rules! check_faults {
+            ($before:expr, $($name:ident($($arg:expr),+);)*) => {$({
+                let faults = unwind::Catcher::faults();
+                check(stringify!($name), $before, faststrings::$name as *const (), &[$($arg),+]);
+                assert_eq!(unwind::Catcher::faults(), faults + 1, "{} before={}", stringify!($name), $before);
+            })*};
         }
 
-        // `memmem` cold one-shot prefilter (`1 <= span <= 64`) with `hay` flush against LEFT
-        // `PROT_NONE` and `p2 + span` flush against RIGHT `PROT_NONE` (or 4 KiB page end):
-        // verifies neither operand ever reaches backward onto `P - 1` or forward onto `P + 1`.
-        for hlen in [4096usize, 3 * page] {
-            for &span in &[1usize, 10, 32, 63, 64] {
-                let nlen = hlen - span + 1;
-                let n_buf = d_end.sub(nlen);
-                faststrings::memset(s_left, i32::from(b'a'), hlen);
-                faststrings::memset(n_buf, i32::from(b'a'), nlen);
-                *n_buf.add(nlen - 1) = b'Z';
-                assert!(
-                    faststrings::memmem(s_left, hlen, n_buf, nlen).is_null(),
-                    "guard dual-edge memmem miss hlen={hlen} span={span}"
-                );
-                *s_left.add(span - 1 + nlen - 1) = b'Z';
-                assert_eq!(
-                    faststrings::memmem(s_left, hlen, n_buf, nlen),
-                    s_left.add(span - 1),
-                    "guard dual-edge memmem hit hlen={hlen} span={span}"
-                );
+        // Reads: `before` bytes in front of the guard page, from the first load to the long loops
+        // and (for the substring searches) the Two-Way fallback.
+        {
+            let _catcher = unwind::Catcher::new(src_end, src_map.page);
+            for before in [0, 7, 40, 100, 250, 600, 5000, 100_000] {
+                let s = src_end - before;
+                let d = dst as usize;
+                let n = before + 64;
+                check_faults! { before,
+                    memcpy(d, s, n);
+                    memmove(d, s, n);
+                    memccpy(d, s, z, n);
+                    memcmp(s, d, n);
+                    memcmp(d, s, n);
+                    memchr(s, z, n);
+                    memrchr(s, z, n);
+                    memmem(s, n, c"ab".as_ptr() as usize, 2);
+                    memmem(s, n + 64, needle, needle_len);
+                    strlen(s);
+                    strnlen(s, n);
+                    strchr(s, z);
+                    strchrnul(s, z);
+                    strrchr(s, z);
+                    strrchr(s, usize::from(b'a'));
+                    strstr(s, c"ab".as_ptr() as usize);
+                    strstr(s, needle);
+                    strcmp(s, d);
+                    strncmp(d, s, n);
+                    strcpy(d, s);
+                    stpcpy(d, s);
+                    strncpy(d, s, n);
+                    stpncpy(d, s, n);
+                    strspn(s, c"a".as_ptr() as usize);
+                    strspn(s, c"abcdefghijklmnopqrstuvwxyz".as_ptr() as usize);
+                    strcspn(s, c"?".as_ptr() as usize);
+                    strcspn(s, c"?!;=0123456789ABCDEF".as_ptr() as usize);
+                    strpbrk(s, c"?!;=".as_ptr() as usize);
+                    // The set runs into the guard page.
+                    strspn(d, s);
+                    strcspn(d, s);
+                    strpbrk(d, s);
+                };
             }
+        }
+        // Writes.
+        let dst_end = dst_map.right_guard() as usize;
+        let _catcher = unwind::Catcher::new(dst_end, dst_map.page);
+        for before in [0, 7, 30] {
+            let d = dst_end - before;
+            for n in [31, 60, 100, 150, 200, 250, 600, 20_000] {
+                check_faults! { before,
+                    memcpy(d, src as usize, n);
+                    memmove(d, src as usize, n);
+                    memset(d, z, n);
+                    memccpy(d, src as usize, z, n);
+                    strncpy(d, src as usize, n);
+                    stpncpy(d, good, n + 100);
+                };
+            }
+            assert!(good_len > 64);
+            check_faults! { before,
+                strcpy(d, good);
+                stpcpy(d, good);
+            };
         }
     }
 }

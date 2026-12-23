@@ -1,6 +1,9 @@
-//! `x86_64` System V ABI straight-assembly implementations (AVX-512 + AVX2 + SSE2 fallback).
+//! `x86_64` straight-assembly implementations (AVX-512 + AVX2 + SSE2 fallback).
 //!
-//! Dispatch strategy:
+//! The kernels use the System V ABI. On Windows, `win64` puts its own entry points in front of the
+//! AVX2 and SSE2 ones and replaces the dispatch below; it never uses AVX-512.
+//!
+//! Dispatch strategy elsewhere:
 //! - When compiled with AVX-512 (`-C target-cpu=x86-64-v4` or `native`) and
 //!   `not(faststrings_force_sse2)`: exports all 23 AVX-512 kernels directly with zero
 //!   runtime dispatch overhead.
@@ -22,7 +25,7 @@
 // actual enabled features (including `cargo rustc -- -C target-feature=...` and non-Cargo builds).
 // Tiers are cumulative: the first list is the AVX2 tier, the second what the AVX-512 tier
 // (`x86-64-v4`) adds to it. Each list is spelled once here and threaded through the `@arm` rules;
-// `dispatch::probe_cpu_tier` checks the same two sets at run time.
+// `cpu::probe_cpu_tier` checks the same two sets at run time.
 macro_rules! cfg_x86_tier {
     ($tier:ident => $($item:item)*) => {
         cfg_x86_tier!(@arm $tier (
@@ -35,7 +38,8 @@ macro_rules! cfg_x86_tier {
             target_feature = "avx512bw",
             target_feature = "avx512vl",
             target_feature = "avx512dq",
-            target_feature = "bmi2"
+            target_feature = "bmi2",
+            not(windows) // No AVX-512 tier there: the kernels have not been measured on it.
         ) $($item)*);
     };
     (@arm mod_avx2 $avx2:tt $avx512:tt $($item:item)*) => {
@@ -66,8 +70,19 @@ macro_rules! cfg_x86_tier {
     (@arm has_avx512 $avx2:tt $avx512:tt $($item:item)*) => {
         $(
             #[cfg(all(
+                not(windows),
                 not(faststrings_force_sse2),
                 any(not(all $avx2), all $avx512),
+            ))]
+            $item
+        )*
+    };
+    // Builds that generate entry points from `routines!`: run-time dispatch, and all of Windows.
+    (@arm uses_routines $avx2:tt $avx512:tt $($item:item)*) => {
+        $(
+            #[cfg(any(
+                windows,
+                all(not(faststrings_force_sse2), not(all $avx2)),
             ))]
             $item
         )*
@@ -82,6 +97,12 @@ macro_rules! cfg_x86_tier {
         )*
     };
 }
+
+/// Assembly text that only Windows builds get.
+#[cfg(windows)]
+macro_rules! windows_only { ($($directive:literal),+) => { concat!($($directive),+) }; }
+#[cfg(not(windows))]
+macro_rules! windows_only { ($($directive:literal),+) => { "" }; }
 
 /// Cold one-time non-temporal threshold initialization shared by every AVX2 / AVX-512 kernel
 /// with an NT path (its label `79:`, reached when the cached threshold still reads `0`).
@@ -99,7 +120,9 @@ macro_rules! nt_cold_init {
             "push ", $a, "\n",
             "push ", $b, "\n",
             "push ", $c, "\n",
+            windows_only!("sub rsp, 32\n"), // the home space a Win64 callee may write to
             "call {init_nt}\n",
+            windows_only!("add rsp, 32\n"),
             "pop ", $c, "\n",
             "pop ", $b, "\n",
             "pop ", $a, "\n",
@@ -132,9 +155,69 @@ macro_rules! strstr_charge_depth {
     };
 }
 
+/// The instruction `$move` by which a kernel lowers `rsp` by `$bytes`; [`stack_free!`] raises it
+/// again. On Windows the code from one to the other gets unwind data: without it, an access violation
+/// there (a bad string pointer) could not be unwound. Everything else in a kernel is a leaf and needs
+/// none. `nt_cold_init!` does without: it runs once and touches no caller memory.
+macro_rules! stack_alloc {
+    ($move:literal, $bytes:literal) => {
+        concat!(
+            // `.seh_proc` wants a symbol but does not use it on x86-64.
+            windows_only!(".seh_proc .Lkernel_stack\n"),
+            $move,
+            "\n",
+            windows_only!(".seh_stackalloc ", $bytes, "\n.seh_endprologue\n"),
+        )
+    };
+}
+macro_rules! stack_free {
+    ($move:literal) => {
+        concat!($move, "\n", windows_only!(".seh_endproc\n"))
+    };
+}
+cfg_x86_tier! {
+uses_routines =>
+/// Expands `$define` once per exported routine, with `$arg;` in front of its signature if given.
+macro_rules! routines {
+    ($define:ident $(, $arg:path)?) => {
+        $define!($($arg;)? memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+        $define!($($arg;)? memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
+        $define!($($arg;)? memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+        $define!($($arg;)? memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
+        $define!($($arg;)? #[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+        $define!($($arg;)? #[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+        $define!($($arg;)? #[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
+        $define!($($arg;)? #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
+        $define!($($arg;)? #[must_use] strlen(_s: *const u8) -> usize);
+        $define!($($arg;)? #[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
+        $define!($($arg;)? #[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
+        $define!($($arg;)? #[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
+        $define!($($arg;)? #[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
+        $define!($($arg;)? #[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
+        $define!($($arg;)? #[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
+        $define!($($arg;)? #[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
+        $define!($($arg;)? strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+        $define!($($arg;)? stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
+        $define!($($arg;)? strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+        $define!($($arg;)? stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
+        $define!($($arg;)? #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
+        $define!($($arg;)? #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
+        $define!($($arg;)? #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
+    };
+}
+}
+
 cfg_x86_tier! { mod_avx2 => mod avx2; }
 cfg_x86_tier! { has_avx512 => mod avx512; }
 cfg_x86_tier! { has_sse2 => mod sse2; }
+#[cfg(windows)]
+mod win64;
+
+/// The Two-Way fallbacks, callable with System V registers from the kernels.
+#[cfg(not(windows))]
+use crate::twoway;
+#[cfg(windows)]
+use win64::twoway;
 
 #[cfg(not(faststrings_force_sse2))]
 mod cache {
@@ -283,10 +366,12 @@ mod cache {
 }
 
 cfg_x86_tier! { avx512 => use avx512 as backend; }
-cfg_x86_tier! { avx2_only => use avx2 as backend; }
-#[cfg(faststrings_force_sse2)]
+cfg_x86_tier! { avx2_only => #[cfg(not(windows))] use avx2 as backend; }
+#[cfg(all(faststrings_force_sse2, not(windows)))]
 use sse2 as backend;
-cfg_x86_tier! { generic => use dispatch as backend; }
+cfg_x86_tier! { generic => #[cfg(not(windows))] use dispatch as backend; }
+#[cfg(windows)]
+use win64 as backend;
 
 pub use backend::{
     memccpy, memchr, memcmp, memcpy, memmem, memmove, memrchr, memset, stpcpy, stpncpy, strchr,
@@ -296,22 +381,16 @@ pub use backend::{
 
 cfg_x86_tier! {
 generic =>
-mod dispatch {
+mod cpu {
     use core::arch::naked_asm;
-    use core::sync::atomic::AtomicI8;
 
-    use super::{avx2, avx512, sse2};
-
-    /// `0` = uninitialized, `2` = AVX-512 (`x86-64-v4`) + OS ZMM/opmask state,
+    /// Detects the CPU tier via CPUID and XGETBV: `2` = AVX-512 (`x86-64-v4`) + OS ZMM/opmask state,
     /// `1` = AVX2 + SSE4.2 + BMI1 + LZCNT + OS YMM state, `-1` = SSE2 fallback.
-    static CPU_TIER: AtomicI8 = AtomicI8::new(0);
-
-    /// Detects the tier (`2`, `1` or `-1`, see [`CPU_TIER`]) via CPUID and XGETBV.
     ///
     /// Assembly because IFUNC resolvers call it while the loader is still applying relocations (and,
     /// in static executables, before TLS exists), where compiler-inserted calls or stack-protector
     /// reads would crash. Clobbers only `rax`, `rcx`, `rdx`, `r8`, `r9`, `r10` and flags, which the
-    /// dispatch stubs rely on, and needs no stack alignment.
+    /// dispatch stubs and `win64::cold` rely on, and needs no stack alignment.
     #[unsafe(naked)]
     pub(super) extern "C" fn probe_cpu_tier() -> i8 {
         naked_asm!(
@@ -374,6 +453,21 @@ mod dispatch {
             lzcnt = const 1u32 << 5,
         )
     }
+}
+}
+
+cfg_x86_tier! {
+generic =>
+#[cfg(not(windows))]
+mod dispatch {
+    use core::arch::naked_asm;
+    use core::sync::atomic::AtomicI8;
+
+    use super::cpu::probe_cpu_tier;
+    use super::{avx2, avx512, sse2};
+
+    /// `0` = uninitialized, else the tier from [`probe_cpu_tier`].
+    static CPU_TIER: AtomicI8 = AtomicI8::new(0);
 
     /// Zero-frame runtime dispatch stub (<= 64B, within one cache line), bound to a tier byte.
     ///
@@ -451,40 +545,10 @@ mod dispatch {
         };
     }
 
-    /// Expands `$define` (`dispatch_stub` or `ifunc_resolver`) once per exported routine, bound to
-    /// the given tier byte.
-    macro_rules! dispatched_routines {
-        ($define:ident, $state:path) => {
-            $define!($state; memcpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            $define!($state; memccpy(_dst: *mut u8, _src: *const u8, _c: i32, _n: usize) -> *mut u8);
-            $define!($state; memmove(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            $define!($state; memset(_dst: *mut u8, _c: i32, _n: usize) -> *mut u8);
-            $define!($state; #[must_use] memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-            $define!($state; #[must_use] memchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-            $define!($state; #[must_use] memrchr(_s: *const u8, _c: i32, _n: usize) -> *const u8);
-            $define!($state; #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8);
-            $define!($state; #[must_use] strlen(_s: *const u8) -> usize);
-            $define!($state; #[must_use] strnlen(_s: *const u8, _maxlen: usize) -> usize);
-            $define!($state; #[must_use] strchr(_s: *const u8, _c: i32) -> *const u8);
-            $define!($state; #[must_use] strchrnul(_s: *const u8, _c: i32) -> *const u8);
-            $define!($state; #[must_use] strrchr(_s: *const u8, _c: i32) -> *const u8);
-            $define!($state; #[must_use] strstr(_haystack: *const u8, _needle: *const u8) -> *const u8);
-            $define!($state; #[must_use] strcmp(_a: *const u8, _b: *const u8) -> i32);
-            $define!($state; #[must_use] strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32);
-            $define!($state; strcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-            $define!($state; stpcpy(_dst: *mut u8, _src: *const u8) -> *mut u8);
-            $define!($state; strncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            $define!($state; stpncpy(_dst: *mut u8, _src: *const u8, _n: usize) -> *mut u8);
-            $define!($state; #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize);
-            $define!($state; #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize);
-            $define!($state; #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8);
-        };
-    }
-
     #[cfg(all(target_os = "linux", target_env = "gnu", not(faststrings_force_stubs)))]
-    dispatched_routines!(ifunc_resolver, CPU_TIER);
+    routines!(ifunc_resolver, CPU_TIER);
     #[cfg(any(faststrings_force_stubs, not(all(target_os = "linux", target_env = "gnu"))))]
-    dispatched_routines!(dispatch_stub, CPU_TIER);
+    routines!(dispatch_stub, CPU_TIER);
 
     /// Test-only stubs bound to their own tier byte, so tests can force every tier and cold init
     /// without touching the process-wide `CPU_TIER` (and cover the stubs in IFUNC builds too).
@@ -505,7 +569,7 @@ mod dispatch {
             TEST_TIER.load(Ordering::Relaxed)
         }
 
-        dispatched_routines!(dispatch_stub, TEST_TIER);
+        routines!(dispatch_stub, TEST_TIER);
     }
 }
 }
@@ -516,13 +580,18 @@ mod tests {
 
     use crate::portable;
 
-    /// Serializes `nt_thresholds_and_paths_match_portable` (write lock, mutates process-wide
-    /// `NT_*_THRESHOLD` atomics) against all parallel backend/dispatch sweeps (read locks).
-    static NT_THRESH_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    /// Serializes the tests that change process-wide state (write lock: the `NT_*_THRESHOLD` atomics,
+    /// and on Windows the CPU tier) against all parallel backend/dispatch sweeps (read locks).
+    static SHARED_STATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     /// A failing NT test must not cascade into `PoisonError`s in every other sweep.
-    fn nt_lock_read() -> std::sync::RwLockReadGuard<'static, ()> {
-        NT_THRESH_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn shared_state_read() -> std::sync::RwLockReadGuard<'static, ()> {
+        SHARED_STATE.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(not(faststrings_force_sse2))]
+    fn shared_state_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+        SHARED_STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     const CANARY: u8 = 0xA5;
@@ -923,17 +992,34 @@ mod tests {
         );
     }
 
-    fn verify_backend(b: &Backend) {
-        let _guard = nt_lock_read();
+    fn sweep_all(b: &Backend) {
         sweep_memory(b);
         sweep_strings(b);
         sweep_search_and_span(b);
     }
 
+    fn verify_backend(b: &Backend) {
+        let _guard = shared_state_read();
+        sweep_all(b);
+    }
+
+    // Rust can call the kernels directly only where `extern "C"` is the System V ABI.
+    #[cfg(all(windows, not(faststrings_force_sse2)))]
+    use super::win64::avx2;
+    #[cfg(not(any(windows, faststrings_force_sse2)))]
+    use super::avx2;
+    cfg_x86_tier! {
+        has_sse2 =>
+        #[cfg(windows)]
+        use super::win64::sse2;
+        #[cfg(not(windows))]
+        use super::sse2;
+    }
+
     cfg_x86_tier! {
         generic =>
         fn host_tier() -> i8 {
-            super::dispatch::probe_cpu_tier()
+            super::cpu::probe_cpu_tier()
         }
     }
     cfg_x86_tier! {
@@ -985,15 +1071,25 @@ mod tests {
         if host_tier() < 1 {
             return;
         }
-        verify_backend(&backend_table!(avx2));
+        verify_backend(&backend_table!(tests::avx2));
     }
 
     cfg_x86_tier! {
         has_sse2 =>
         #[test]
         fn sse2_backend_matches_portable() {
-            verify_backend(&backend_table!(sse2));
+            verify_backend(&backend_table!(tests::sse2));
         }
+    }
+
+    cfg_x86_tier! {
+        generic =>
+        #[cfg(not(windows))]
+        use super::dispatch::test_stubs as stubs;
+        /// The Win64 entry points have the check built in, so these are the real ones with the
+        /// process-wide tier.
+        #[cfg(windows)]
+        use super::win64 as stubs;
     }
 
     cfg_x86_tier! {
@@ -1003,40 +1099,15 @@ mod tests {
         /// the 4-argument `memccpy` and `memmem` stubs, where `rcx` must survive it).
         mod cold {
             macro_rules! cold {
-                ($($name:ident($($arg:ident: $ty:ty),+) -> $ret:ty;)*) => {$(
+                ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
                     pub(super) unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
-                        super::super::dispatch::test_stubs::set_tier(0);
+                        super::stubs::set_tier(0);
                         // SAFETY: forwards the caller's arguments unchanged.
-                        unsafe { super::super::dispatch::test_stubs::$name($($arg),+) }
+                        unsafe { super::stubs::$name($($arg),+) }
                     }
-                )*};
+                };
             }
-
-            cold! {
-                memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-                memccpy(d: *mut u8, s: *const u8, c: i32, n: usize) -> *mut u8;
-                memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-                memset(d: *mut u8, c: i32, n: usize) -> *mut u8;
-                memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
-                memchr(s: *const u8, c: i32, n: usize) -> *const u8;
-                memrchr(s: *const u8, c: i32, n: usize) -> *const u8;
-                memmem(h: *const u8, hl: usize, n: *const u8, nl: usize) -> *const u8;
-                strlen(s: *const u8) -> usize;
-                strnlen(s: *const u8, n: usize) -> usize;
-                strchr(s: *const u8, c: i32) -> *const u8;
-                strchrnul(s: *const u8, c: i32) -> *const u8;
-                strrchr(s: *const u8, c: i32) -> *const u8;
-                strstr(h: *const u8, n: *const u8) -> *const u8;
-                strcmp(a: *const u8, b: *const u8) -> i32;
-                strncmp(a: *const u8, b: *const u8, n: usize) -> i32;
-                strcpy(d: *mut u8, s: *const u8) -> *mut u8;
-                stpcpy(d: *mut u8, s: *const u8) -> *mut u8;
-                strncpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-                stpncpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-                strspn(s: *const u8, a: *const u8) -> usize;
-                strcspn(s: *const u8, r: *const u8) -> usize;
-                strpbrk(s: *const u8, a: *const u8) -> *const u8;
-            }
+            routines!(cold);
         }
     }
 
@@ -1055,7 +1126,7 @@ mod tests {
                 && has!("avx512dq")
                 && has!("bmi2");
             let expected = if avx512 { 2 } else if avx2 { 1 } else { -1 };
-            assert_eq!(super::dispatch::probe_cpu_tier(), expected);
+            assert_eq!(super::cpu::probe_cpu_tier(), expected);
         }
 
         /// Runs the full backend sweeps through test copies of the dispatch stubs (bound to their
@@ -1064,17 +1135,20 @@ mod tests {
         /// starts from an uninitialized tier and must detect the host's tier.
         #[test]
         fn dispatch_stubs_all_tiers_and_cold_init() {
-            use super::dispatch::test_stubs;
-
-            let real_tier = super::dispatch::probe_cpu_tier();
+            // On Windows this changes the tier of the exported routines: keep the other sweeps out.
+            let _guard = shared_state_write();
+            let mut real_tier = super::cpu::probe_cpu_tier();
             assert!(matches!(real_tier, -1 | 1 | 2), "unexpected tier {real_tier}");
-            for tier in [-1, 1, 2].into_iter().filter(|&t| t <= real_tier) {
-                test_stubs::set_tier(tier);
-                verify_backend(&backend_table!(dispatch::test_stubs));
-                assert_eq!(test_stubs::tier(), tier, "a steady-state call re-ran detection");
+            if cfg!(windows) {
+                real_tier = real_tier.min(1);
             }
-            verify_backend(&backend_table!(tests::cold));
-            assert_eq!(test_stubs::tier(), real_tier, "cold init detected the wrong tier");
+            for tier in [-1, 1, 2].into_iter().filter(|&t| t <= real_tier) {
+                stubs::set_tier(tier);
+                sweep_all(&backend_table!(tests::stubs));
+                assert_eq!(stubs::tier(), tier, "a steady-state call re-ran detection");
+            }
+            sweep_all(&backend_table!(tests::cold));
+            assert_eq!(stubs::tier(), real_tier, "cold init detected the wrong tier");
         }
     }
 
@@ -1301,12 +1375,13 @@ mod tests {
         }
         cfg_x86_tier! {
             avx2_only =>
+            #[cfg(not(windows))]
             fn maybe_verify_avx512() {}
         }
+        #[cfg(windows)]
+        fn maybe_verify_avx512() {}
 
-        let _guard = NT_THRESH_LOCK
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = shared_state_write();
 
         // First verify direct CPUID probing yields sane bounds.
         init_nt_thresholds();
@@ -1328,7 +1403,7 @@ mod tests {
 
         maybe_verify_avx512();
         if host_tier() >= 1 {
-            verify_nt_backend(&backend_table!(avx2));
+            verify_nt_backend(&backend_table!(tests::avx2));
         }
     }
 }

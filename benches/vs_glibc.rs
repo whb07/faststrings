@@ -1,4 +1,5 @@
-//! Benchmarks `faststrings` against system libc (`glibc` on Linux, `libSystem` on macOS) across:
+//! Benchmarks `faststrings` against system libc (`glibc` on Linux, `libSystem` on macOS, the MSVC CRT
+//! `vcruntime140.dll` and `ucrtbase.dll` on Windows) across:
 //! 1. Realistic mixed-size fleet traces sampled from the empirical P50/P80/P85/P90/tail curve and
 //!    replayed in a non-repeating order (stresses branch predictor & icache with varied sizes and
 //!    alignments).
@@ -13,7 +14,7 @@
 //!
 //! Usage:
 //! ```text
-//! cargo bench --bench vs_glibc               # run all 23 functions (21 on non-Linux) (fleet + sweep)
+//! cargo bench --bench vs_glibc               # run all 23 functions (macOS 21, Windows 18) (fleet + sweep)
 //! cargo bench --bench vs_glibc -- memcpy     # filter to specific function(s)
 //! cargo bench --bench vs_glibc -- --fleet    # fleet distribution summary only
 //! cargo bench --bench vs_glibc -- --large    # large buffers (16 KiB..=256 MiB) with GB/s
@@ -30,7 +31,10 @@ use core::ffi::c_int;
 use core::hint::black_box;
 use std::time::Instant;
 
+// On Windows these bind straight to the DLL exports (`raw-dylib`). A plain extern block would resolve
+// to the import library's `jmp` thunks and charge the system side an extra jump per call.
 #[allow(suspicious_runtime_symbol_definitions)]
+#[cfg_attr(windows, link(name = "vcruntime140", kind = "raw-dylib"))]
 unsafe extern "C" {
     #[link_name = "memcpy"]
     fn libc_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
@@ -38,41 +42,35 @@ unsafe extern "C" {
     fn libc_memset(dst: *mut u8, c: c_int, n: usize) -> *mut u8;
     #[link_name = "memcmp"]
     fn libc_memcmp(a: *const u8, b: *const u8, n: usize) -> c_int;
-    #[link_name = "strlen"]
-    fn libc_strlen(s: *const u8) -> usize;
-    #[link_name = "strchr"]
-    fn libc_strchr(s: *const u8, c: c_int) -> *const u8;
-    #[link_name = "strrchr"]
-    fn libc_strrchr(s: *const u8, c: c_int) -> *const u8;
-    #[link_name = "strcpy"]
-    fn libc_strcpy(dst: *mut u8, src: *const u8) -> *mut u8;
     #[link_name = "memmove"]
     fn libc_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     #[link_name = "memchr"]
     fn libc_memchr(s: *const u8, c: c_int, n: usize) -> *const u8;
-    #[cfg(target_os = "linux")]
-    #[link_name = "memrchr"]
-    fn libc_memrchr(s: *const u8, c: c_int, n: usize) -> *const u8;
+    #[link_name = "strchr"]
+    fn libc_strchr(s: *const u8, c: c_int) -> *const u8;
+    #[link_name = "strrchr"]
+    fn libc_strrchr(s: *const u8, c: c_int) -> *const u8;
+    #[link_name = "strstr"]
+    fn libc_strstr(haystack: *const u8, needle: *const u8) -> *const u8;
+}
+
+#[allow(suspicious_runtime_symbol_definitions)]
+#[cfg_attr(windows, link(name = "ucrtbase", kind = "raw-dylib"))]
+unsafe extern "C" {
+    #[link_name = "strlen"]
+    fn libc_strlen(s: *const u8) -> usize;
+    #[link_name = "strcpy"]
+    fn libc_strcpy(dst: *mut u8, src: *const u8) -> *mut u8;
     #[link_name = "strcmp"]
     fn libc_strcmp(a: *const u8, b: *const u8) -> c_int;
     #[link_name = "strncmp"]
     fn libc_strncmp(a: *const u8, b: *const u8, n: usize) -> c_int;
     #[link_name = "strnlen"]
     fn libc_strnlen(s: *const u8, maxlen: usize) -> usize;
-    #[cfg(target_os = "linux")]
-    #[link_name = "strchrnul"]
-    fn libc_strchrnul(s: *const u8, c: c_int) -> *const u8;
-    #[link_name = "stpcpy"]
-    fn libc_stpcpy(dst: *mut u8, src: *const u8) -> *mut u8;
     #[link_name = "strncpy"]
     fn libc_strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    #[link_name = "stpncpy"]
-    fn libc_stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    #[link_name = "strstr"]
-    fn libc_strstr(haystack: *const u8, needle: *const u8) -> *const u8;
-    #[link_name = "memmem"]
-    fn libc_memmem(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *const u8;
-    #[link_name = "memccpy"]
+    #[cfg_attr(windows, link_name = "_memccpy")]
+    #[cfg_attr(not(windows), link_name = "memccpy")]
     fn libc_memccpy(dst: *mut u8, src: *const u8, c: c_int, n: usize) -> *mut u8;
     #[link_name = "strspn"]
     fn libc_strspn(s: *const u8, accept: *const u8) -> usize;
@@ -80,6 +78,24 @@ unsafe extern "C" {
     fn libc_strcspn(s: *const u8, reject: *const u8) -> usize;
     #[link_name = "strpbrk"]
     fn libc_strpbrk(s: *const u8, accept: *const u8) -> *const u8;
+}
+
+// Functions that not every system library has.
+#[allow(suspicious_runtime_symbol_definitions)]
+#[cfg(not(windows))]
+unsafe extern "C" {
+    #[cfg(target_os = "linux")]
+    #[link_name = "memrchr"]
+    fn libc_memrchr(s: *const u8, c: c_int, n: usize) -> *const u8;
+    #[cfg(target_os = "linux")]
+    #[link_name = "strchrnul"]
+    fn libc_strchrnul(s: *const u8, c: c_int) -> *const u8;
+    #[link_name = "stpcpy"]
+    fn libc_stpcpy(dst: *mut u8, src: *const u8) -> *mut u8;
+    #[link_name = "stpncpy"]
+    fn libc_stpncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    #[link_name = "memmem"]
+    fn libc_memmem(haystack: *const u8, hlen: usize, needle: *const u8, nlen: usize) -> *const u8;
 }
 
 type MemcpyFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
@@ -92,6 +108,7 @@ type StrchrFn = unsafe extern "C" fn(*const u8, c_int) -> *const u8;
 type StrcmpFn = unsafe extern "C" fn(*const u8, *const u8) -> c_int;
 type StrcpyFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 type StrstrFn = unsafe extern "C" fn(*const u8, *const u8) -> *const u8;
+#[cfg(not(windows))]
 type MemmemFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> *const u8;
 type MemccpyFn = unsafe extern "C" fn(*mut u8, *const u8, c_int, usize) -> *mut u8;
 type StrspnFn = unsafe extern "C" fn(*const u8, *const u8) -> usize;
@@ -146,6 +163,8 @@ const SAMPLES: usize = 7;
 const LARGE_SAMPLES: usize = 5;
 const BASELINE_NAME: &str = if cfg!(target_os = "macos") {
     "libSystem"
+} else if cfg!(windows) {
+    "MSVC CRT"
 } else {
     "libc"
 };
@@ -1396,6 +1415,7 @@ fn bench_strstr(sweep: bool, stats: &mut Stats) {
     }
 }
 
+#[cfg(not(windows))]
 fn bench_memmem(sweep: bool, stats: &mut Stats) {
     println!("\n=== memmem ===");
     let data = build_substr_arena(0x9191_A2A2_B3B3_C4C4, false);
@@ -2377,6 +2397,7 @@ fn run_large(run: impl Fn(&str) -> bool, stats: &mut Stats) {
     if run("strcpy") {
         bench_strcpy_like_large("strcpy", faststrings::strcpy, libc_strcpy, &mut pool, stats);
     }
+    #[cfg(not(windows))]
     if run("stpcpy") {
         bench_strcpy_like_large("stpcpy", faststrings::stpcpy, libc_stpcpy, &mut pool, stats);
     }
@@ -2389,6 +2410,7 @@ fn run_large(run: impl Fn(&str) -> bool, stats: &mut Stats) {
             stats,
         );
     }
+    #[cfg(not(windows))]
     if run("stpncpy") {
         bench_strncpy_like_large(
             "stpncpy",
@@ -2411,6 +2433,7 @@ fn run_large(run: impl Fn(&str) -> bool, stats: &mut Stats) {
             stats,
         );
     }
+    #[cfg(not(windows))]
     if run("memmem") {
         bench_substr_like_large::<MemmemFn>(
             "memmem",
@@ -2484,6 +2507,7 @@ fn run_suites(run: impl Fn(&str) -> bool, sweep: bool, stats: &mut Stats) {
             stats,
         );
     }
+    #[cfg(not(windows))]
     if run("stpcpy") {
         bench_strcpy_like(
             "stpcpy",
@@ -2504,6 +2528,7 @@ fn run_suites(run: impl Fn(&str) -> bool, sweep: bool, stats: &mut Stats) {
             stats,
         );
     }
+    #[cfg(not(windows))]
     if run("stpncpy") {
         bench_strncpy_like(
             "stpncpy",
@@ -2561,6 +2586,7 @@ fn run_suites(run: impl Fn(&str) -> bool, sweep: bool, stats: &mut Stats) {
     if run("strstr") {
         bench_strstr(sweep, stats);
     }
+    #[cfg(not(windows))]
     if run("memmem") {
         bench_memmem(sweep, stats);
     }

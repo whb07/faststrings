@@ -327,7 +327,7 @@ pub unsafe extern "C" fn strstr(_haystack: *const u8, _needle: *const u8) -> *co
         "jmp {twoway_fn}",
         kernel_section_align!(),
         strchr_fn = sym super::strchr,
-        twoway_fn = sym crate::twoway::strstr_twoway,
+        twoway_fn = sym super::super::twoway::strstr_twoway,
         slack = const crate::twoway::DEBT_SLACK,
         charge = const crate::twoway::DEBT_CHARGE,
     )

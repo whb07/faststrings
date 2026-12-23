@@ -13,12 +13,7 @@ pub unsafe extern "C" fn strncmp(_a: *const u8, _b: *const u8, _n: usize) -> i32
         "je 49f",
         "vpxor xmm0, xmm0, xmm0",
         "1:",
-        "mov eax, ecx",
-        "mov r9d, edx",
-        "and eax, 0xfff",
-        "and r9d, 0xfff",
-        "cmp eax, r9d",
-        "cmovb eax, r9d",
+        max_page_offset!("r9d"),
         "cmp eax, 0xf80",
         "ja 80f",
         // Tier 1: bytes 0..31. A difference at or past `n` becomes 0 without a branch.

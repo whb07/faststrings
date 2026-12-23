@@ -11,12 +11,7 @@ pub unsafe extern "C" fn strcmp(_a: *const u8, _b: *const u8) -> i32 {
         strcmp;
         "vpxor xmm0, xmm0, xmm0",
         "1:",
-        "mov eax, ecx",
-        "mov r8d, edx",
-        "and eax, 0xfff",
-        "and r8d, 0xfff",
-        "cmp eax, r8d",
-        "cmovb eax, r8d",
+        max_page_offset!("r8d"),
         "cmp eax, 0xf80",
         "ja 80f",
         // Tier 1: bytes 0..31.

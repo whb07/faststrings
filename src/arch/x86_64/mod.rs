@@ -1,7 +1,7 @@
 //! `x86_64` straight-assembly implementations (AVX-512 + AVX2 + SSE2 fallback).
 //!
-//! The kernels use the System V ABI. On Windows, `win64` puts its own entry points in front of the
-//! AVX2 and SSE2 ones and replaces the dispatch below; it never uses AVX-512.
+//! The kernels use the System V ABI. On Windows, `win64` puts its own entry points in front of them
+//! and replaces the dispatch below.
 //!
 //! Dispatch strategy elsewhere:
 //! - When compiled with AVX-512 (`-C target-cpu=x86-64-v4` or `native`) and
@@ -38,8 +38,7 @@ macro_rules! cfg_x86_tier {
             target_feature = "avx512bw",
             target_feature = "avx512vl",
             target_feature = "avx512dq",
-            target_feature = "bmi2",
-            not(windows) // No AVX-512 tier there: the kernels have not been measured on it.
+            target_feature = "bmi2"
         ) $($item)*);
     };
     (@arm mod_avx2 $avx2:tt $avx512:tt $($item:item)*) => {
@@ -70,7 +69,6 @@ macro_rules! cfg_x86_tier {
     (@arm has_avx512 $avx2:tt $avx512:tt $($item:item)*) => {
         $(
             #[cfg(all(
-                not(windows),
                 not(faststrings_force_sse2),
                 any(not(all $avx2), all $avx512),
             ))]
@@ -208,7 +206,7 @@ macro_rules! routines {
 }
 
 cfg_x86_tier! { mod_avx2 => mod avx2; }
-cfg_x86_tier! { has_avx512 => mod avx512; }
+cfg_x86_tier! { has_avx512 => #[macro_use] mod avx512; }
 cfg_x86_tier! { has_sse2 => mod sse2; }
 #[cfg(windows)]
 mod win64;
@@ -233,6 +231,10 @@ mod cache {
     const DEFAULT_MEMSET_THRESHOLD: usize = 16 * 1024 * 1024;
     /// Fallback `memcpy` NT threshold if CPUID reports neither L3 nor L2 size (8 MiB).
     const DEFAULT_MEMCPY_THRESHOLD: usize = 8 * 1024 * 1024;
+
+    /// Upper limits for Intel CPUs with AVX-512 on Windows, see [`compute_nt_thresholds`].
+    const WINDOWS_MEMSET_CAP: usize = 32 * 1024 * 1024;
+    const WINDOWS_MEMCPY_CAP: usize = 2 * 1024 * 1024;
 
     /// Non-temporal store threshold (in bytes) for `memset` and `strncpy`/`stpncpy` zero-pad.
     /// `0` means uninitialized (lazy-probed once on the first large call).
@@ -290,6 +292,23 @@ mod cache {
     /// - `memcpy` / disjoint `memmove` streams 2 buffers (`src + dst = 2n`): use `3/8 * L3`
     ///   (with floor `max(512 KiB, L2)`).
     /// - When no L3 is reported, fall back to `4 * L2` / `2 * L2`, or `16 MiB` / `8 MiB`.
+    /// - Windows on an Intel CPU with AVX-512: at most 32 MiB for `memset`, and 2 MiB (or the L2) for
+    ///   `memcpy`, which is also where the MSVC CRT starts to stream. A VM sees the L3 of the whole
+    ///   socket but shares it with others. Speed of non-temporal relative to temporal stores on a Xeon
+    ///   8581C VM (260 MiB of L3), with the prefetches of `win64::avx512`:
+    ///
+    ///   | | just used | not cached | fresh pages |
+    ///   |---|---|---|---|
+    ///   | copy 4 MiB | 0.9x to 1.0x | 1.5x | 1.1x |
+    ///   | copy 64 MiB | 1.4x | 1.7x | 1.1x |
+    ///   | fill 4 MiB | 0.75x | 2.1x | 1.2x |
+    ///   | fill 16 MiB | 0.6x | 2.1x | 1.25x |
+    ///   | fill 64 MiB | 0.35x to 0.75x if still in the L3, else 2.8x | 2.1x | 1.25x |
+    ///
+    ///   "Fresh pages" is the first write to a new allocation. Copies of 2 to 16 MiB back and forth
+    ///   between two buffers lose too, 0.7x to 0.9x, but still match the CRT. A 4 MiB limit for `memset`
+    ///   would win on uncached fills of 4 to 32 MiB, but fills of cached buffers would then lose to the
+    ///   CRT. Not measured on Linux or AMD.
     #[cold]
     #[inline(never)]
     #[allow(unused_unsafe)]
@@ -344,7 +363,16 @@ mod cache {
                 .saturating_mul(3)
                 .max(l2)
                 .clamp(MIN_THRESHOLD, MAX_THRESHOLD);
-            (ms, mc)
+            // CPUID.7.0:EBX[16] is AVX512F.
+            if cfg!(windows)
+                && !is_amd_or_hygon
+                && max_basic >= 7
+                && unsafe { __cpuid_count(7, 0) }.ebx & (1 << 16) != 0
+            {
+                (ms.min(WINDOWS_MEMSET_CAP), mc.min(l2.max(WINDOWS_MEMCPY_CAP)))
+            } else {
+                (ms, mc)
+            }
         } else if l2 > 0 {
             let ms = l2.saturating_mul(4).clamp(MIN_THRESHOLD, MAX_THRESHOLD);
             let mc = l2.saturating_mul(2).clamp(MIN_THRESHOLD, MAX_THRESHOLD);
@@ -365,7 +393,7 @@ mod cache {
     }
 }
 
-cfg_x86_tier! { avx512 => use avx512 as backend; }
+cfg_x86_tier! { avx512 => #[cfg(not(windows))] use avx512 as backend; }
 cfg_x86_tier! { avx2_only => #[cfg(not(windows))] use avx2 as backend; }
 #[cfg(all(faststrings_force_sse2, not(windows)))]
 use sse2 as backend;
@@ -580,18 +608,13 @@ mod tests {
 
     use crate::portable;
 
-    /// Serializes the tests that change process-wide state (write lock: the `NT_*_THRESHOLD` atomics,
-    /// and on Windows the CPU tier) against all parallel backend/dispatch sweeps (read locks).
-    static SHARED_STATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    /// Held by every test that runs kernels, because some change process-wide state: the
+    /// `NT_*_THRESHOLD` atomics and the CPU tier of the dispatch stubs.
+    static SHARED_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// A failing NT test must not cascade into `PoisonError`s in every other sweep.
-    fn shared_state_read() -> std::sync::RwLockReadGuard<'static, ()> {
-        SHARED_STATE.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    #[cfg(not(faststrings_force_sse2))]
-    fn shared_state_write() -> std::sync::RwLockWriteGuard<'static, ()> {
-        SHARED_STATE.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// A failing test must not cascade into `PoisonError`s in every other one.
+    fn lock_shared_state() -> std::sync::MutexGuard<'static, ()> {
+        SHARED_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     const CANARY: u8 = 0xA5;
@@ -998,40 +1021,38 @@ mod tests {
         sweep_search_and_span(b);
     }
 
-    fn verify_backend(b: &Backend) {
-        let _guard = shared_state_read();
-        sweep_all(b);
-    }
-
     // Rust can call the kernels directly only where `extern "C"` is the System V ABI.
-    #[cfg(all(windows, not(faststrings_force_sse2)))]
-    use super::win64::avx2;
-    #[cfg(not(any(windows, faststrings_force_sse2)))]
-    use super::avx2;
-    cfg_x86_tier! {
-        has_sse2 =>
-        #[cfg(windows)]
-        use super::win64::sse2;
-        #[cfg(not(windows))]
-        use super::sse2;
-    }
+    #[cfg(windows)]
+    use super::win64 as direct;
+    #[cfg(not(windows))]
+    use crate::arch::x86_64 as direct;
 
     cfg_x86_tier! {
         generic =>
-        fn host_tier() -> i8 {
-            super::cpu::probe_cpu_tier()
+        /// Calls `f` with every AVX backend the CPU can run, through the dispatch stubs. On Windows
+        /// there is no other way in: the check of the CPU tier is part of the kernels.
+        fn for_each_avx_backend(f: impl Fn(&Backend)) {
+            let host_tier = super::cpu::probe_cpu_tier();
+            for (tier, name) in [(1, "avx2"), (2, "avx512")] {
+                if tier <= host_tier {
+                    stubs::set_tier(tier);
+                    f(&Backend { name, ..backend_table!(tests::stubs) });
+                    assert_eq!(stubs::tier(), tier, "a call changed the tier");
+                }
+            }
         }
     }
     cfg_x86_tier! {
         avx2_only =>
-        fn host_tier() -> i8 {
-            1
+        fn for_each_avx_backend(f: impl Fn(&Backend)) {
+            f(&backend_table!(tests::direct::avx2));
         }
     }
     cfg_x86_tier! {
         avx512 =>
-        fn host_tier() -> i8 {
-            2
+        fn for_each_avx_backend(f: impl Fn(&Backend)) {
+            f(&backend_table!(tests::direct::avx2));
+            f(&backend_table!(tests::direct::avx512));
         }
     }
 
@@ -1055,30 +1076,21 @@ mod tests {
                 );
             }
         }
-
-        #[test]
-        fn avx512_backend_matches_portable() {
-            if host_tier() < 2 {
-                return;
-            }
-            verify_backend(&backend_table!(avx512));
-        }
     }
 
     #[cfg(not(faststrings_force_sse2))]
     #[test]
-    fn avx2_backend_matches_portable() {
-        if host_tier() < 1 {
-            return;
-        }
-        verify_backend(&backend_table!(tests::avx2));
+    fn avx_backends_match_portable() {
+        let _guard = lock_shared_state();
+        for_each_avx_backend(sweep_all);
     }
 
     cfg_x86_tier! {
         has_sse2 =>
         #[test]
         fn sse2_backend_matches_portable() {
-            verify_backend(&backend_table!(tests::sse2));
+            let _guard = lock_shared_state();
+            sweep_all(&backend_table!(tests::direct::sse2));
         }
     }
 
@@ -1094,9 +1106,9 @@ mod tests {
 
     cfg_x86_tier! {
         generic =>
-        /// Cold-init wrappers around the test copies of the dispatch stubs: each call first resets
-        /// their tier byte to `0`, so every call runs the stub's one-time `detect` path (including
-        /// the 4-argument `memccpy` and `memmem` stubs, where `rcx` must survive it).
+        /// Cold-init wrappers around `stubs`: each call first resets the tier byte to `0`, so every
+        /// call runs the one-time tier detection (including the 4-argument `memccpy` and `memmem`,
+        /// whose last argument must survive it).
         mod cold {
             macro_rules! cold {
                 ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
@@ -1129,26 +1141,18 @@ mod tests {
             assert_eq!(super::cpu::probe_cpu_tier(), expected);
         }
 
-        /// Runs the full backend sweeps through test copies of the dispatch stubs (bound to their
-        /// own tier byte, so the process-wide `CPU_TIER` is never touched): warm at every
-        /// reachable tier, where calls must never re-run detection, then cold, where every call
-        /// starts from an uninitialized tier and must detect the host's tier.
+        /// The paths through the dispatch stubs that `avx_backends_match_portable` leaves out: the SSE2
+        /// tier, then cold, where every call starts from an uninitialized tier and must detect the
+        /// host's.
         #[test]
-        fn dispatch_stubs_all_tiers_and_cold_init() {
-            // On Windows this changes the tier of the exported routines: keep the other sweeps out.
-            let _guard = shared_state_write();
-            let mut real_tier = super::cpu::probe_cpu_tier();
-            assert!(matches!(real_tier, -1 | 1 | 2), "unexpected tier {real_tier}");
-            if cfg!(windows) {
-                real_tier = real_tier.min(1);
-            }
-            for tier in [-1, 1, 2].into_iter().filter(|&t| t <= real_tier) {
-                stubs::set_tier(tier);
-                sweep_all(&backend_table!(tests::stubs));
-                assert_eq!(stubs::tier(), tier, "a steady-state call re-ran detection");
-            }
+        fn dispatch_stubs_sse2_and_cold_init() {
+            let _guard = lock_shared_state();
+            stubs::set_tier(-1);
+            sweep_all(&backend_table!(tests::stubs));
+            assert_eq!(stubs::tier(), -1, "a call changed the tier");
             sweep_all(&backend_table!(tests::cold));
-            assert_eq!(stubs::tier(), real_tier, "cold init detected the wrong tier");
+            let tier = super::cpu::probe_cpu_tier();
+            assert_eq!(stubs::tier(), tier, "cold init detected the wrong tier");
         }
     }
 
@@ -1159,11 +1163,19 @@ mod tests {
         use super::cache::{MIN_THRESHOLD, NT_MEMCPY_THRESHOLD, NT_MEMSET_THRESHOLD};
 
         type Run<'a> = &'a dyn Fn(*mut u8) -> *mut u8;
-        const NT_BUF: usize = 5120;
         const NT_LENS: &[usize] = &[
             257, 384, 511, 512, 513, 575, 576, 577, 639, 640, 641, 704, 767, 768, 769, 832, 960,
             1023, 1024, 1025, 1088, 1280, 1536, 2048, 2111, 2112, 2113, 4096, 4159,
         ];
+        /// The `win64` AVX-512 kernels have a loop of their own from 24 KiB (copies) and 48 KiB (fills),
+        /// and look at the thresholds only there. The lengths 65 bytes above those leave a remainder that
+        /// only the stores after the loop cover, for some alignments all but 1 byte of it.
+        const BULK_LENS: &[usize] = &[
+            24575, 24576, 24577, 24641, 24831, 24832, 24833, 49151, 49152, 49153, 49217, 49407, 49408,
+            49409, 52223,
+        ];
+        const NT_BUF: usize = 52224 + 1024;
+        const COLD_LEN: usize = 49152 + 1024;
 
         fn check_cold(
             thresh: &AtomicUsize,
@@ -1179,7 +1191,7 @@ mod tests {
                 got,
                 exp,
                 7,
-                1024,
+                COLD_LEN,
                 label,
                 |d| {
                     thresh.store(0, Ordering::Relaxed);
@@ -1195,11 +1207,11 @@ mod tests {
             );
         }
 
-        let mut src = [0u8; NT_BUF];
-        let mut got = [CANARY; NT_BUF];
-        let mut exp = [CANARY; NT_BUF];
+        let mut src = std::vec![0u8; NT_BUF];
+        let mut got = std::vec![CANARY; NT_BUF];
+        let mut exp = std::vec![CANARY; NT_BUF];
         // Guarantees `dg % 64 == 0` (head-skip `je 71f`) and `(dg + len) % 64 == 0` (tail-skip
-        // `je 76f`) regardless of where stack array `got` lands.
+        // `je 76f`) regardless of where `got` lands.
         let align64 = (64 - ((got.as_ptr() as usize + GUARD) & 63)) & 63;
         let align64_p1 = (align64 + 1) & 63;
         let nt_aligns = [0, 1, 7, 15, 16, 31, 32, 33, 48, 63, 64, align64, align64_p1];
@@ -1211,37 +1223,37 @@ mod tests {
         src[17] = 0;
 
         // 1. Cold-init path (`79:` -> `nt_cold_init!` -> retry the threshold check) for every
-        //    NT-capable routine on a 1024B call, which then continues on the temporal path.
+        //    NT-capable routine on a call that then continues on the temporal path.
         let cold: [(&str, &AtomicUsize, Run<'_>, Run<'_>); 5] = [
             (
                 "memset",
                 &NT_MEMSET_THRESHOLD,
-                &|d| unsafe { (b.memset)(d, 0x25B, 1024) },
-                &|d| unsafe { portable::memset(d, 0x25B, 1024) },
+                &|d| unsafe { (b.memset)(d, 0x25B, COLD_LEN) },
+                &|d| unsafe { portable::memset(d, 0x25B, COLD_LEN) },
             ),
             (
                 "memcpy",
                 &NT_MEMCPY_THRESHOLD,
-                &|d| unsafe { (b.memcpy)(d, src.as_ptr().add(3), 1024) },
-                &|d| unsafe { portable::memcpy(d, src.as_ptr().add(3), 1024) },
+                &|d| unsafe { (b.memcpy)(d, src.as_ptr().add(3), COLD_LEN) },
+                &|d| unsafe { portable::memcpy(d, src.as_ptr().add(3), COLD_LEN) },
             ),
             (
                 "memmove",
                 &NT_MEMCPY_THRESHOLD,
-                &|d| unsafe { (b.memmove)(d, src.as_ptr().add(3), 1024) },
-                &|d| unsafe { portable::memmove(d, src.as_ptr().add(3), 1024) },
+                &|d| unsafe { (b.memmove)(d, src.as_ptr().add(3), COLD_LEN) },
+                &|d| unsafe { portable::memmove(d, src.as_ptr().add(3), COLD_LEN) },
             ),
             (
                 "strncpy",
                 &NT_MEMSET_THRESHOLD,
-                &|d| unsafe { (b.strncpy)(d, src.as_ptr(), 1024) },
-                &|d| unsafe { portable::strncpy(d, src.as_ptr(), 1024) },
+                &|d| unsafe { (b.strncpy)(d, src.as_ptr(), COLD_LEN) },
+                &|d| unsafe { portable::strncpy(d, src.as_ptr(), COLD_LEN) },
             ),
             (
                 "stpncpy",
                 &NT_MEMSET_THRESHOLD,
-                &|d| unsafe { (b.stpncpy)(d, src.as_ptr(), 1024) },
-                &|d| unsafe { portable::stpncpy(d, src.as_ptr(), 1024) },
+                &|d| unsafe { (b.stpncpy)(d, src.as_ptr(), COLD_LEN) },
+                &|d| unsafe { portable::stpncpy(d, src.as_ptr(), COLD_LEN) },
             ),
         ];
         for (name, thresh, run_got, run_ref) in cold {
@@ -1255,64 +1267,71 @@ mod tests {
             );
         }
 
-        // 2. Force NT thresholds to 512B to exhaustively exercise every NT head/loop/drain/tail
-        //    combination and verify strict in-bounds canary preservation.
-        NT_MEMSET_THRESHOLD.store(512, Ordering::Relaxed);
-        NT_MEMCPY_THRESHOLD.store(512, Ordering::Relaxed);
         src[17] = saved17;
+        let mut sweep_lens = |lens: &[usize], path: &str| {
+            for &len in lens {
+                for &da in &nt_aligns {
+                    let sa = (da * 3) & 63;
+                    let s = unsafe { src.as_ptr().add(sa) };
 
-        for &len in NT_LENS {
-            for &da in &nt_aligns {
-                let sa = (da * 3) & 63;
-                let s = unsafe { src.as_ptr().add(sa) };
+                    // `memset` (zero and non-zero).
+                    for &fill in &[0i32, 0x3A5] {
+                        check_write_into(
+                            &mut got,
+                            &mut exp,
+                            da,
+                            len,
+                            format_args!("{} {path} memset len={len} da={da} fill={fill:#x}", b.name),
+                            |d| unsafe { (b.memset)(d, fill, len) },
+                            |d| unsafe { portable::memset(d, fill, len) },
+                        );
+                    }
 
-                // `memset` (zero and non-zero).
-                for &fill in &[0i32, 0x3A5] {
+                    // `memcpy` and disjoint `memmove`.
                     check_write_into(
                         &mut got,
                         &mut exp,
                         da,
                         len,
-                        format_args!("{} NT memset len={len} da={da} fill={fill:#x}", b.name),
-                        |d| unsafe { (b.memset)(d, fill, len) },
-                        |d| unsafe { portable::memset(d, fill, len) },
+                        format_args!("{} {path} memcpy len={len} da={da} sa={sa}", b.name),
+                        |d| unsafe { (b.memcpy)(d, s, len) },
+                        |d| unsafe { portable::memcpy(d, s, len) },
+                    );
+                    check_write_into(
+                        &mut got,
+                        &mut exp,
+                        da,
+                        len,
+                        format_args!("{} {path} memmove disjoint len={len} da={da}", b.name),
+                        |d| unsafe { (b.memmove)(d, s, len) },
+                        |d| unsafe { portable::memmove(d, s, len) },
                     );
                 }
 
-                // `memcpy` and disjoint `memmove`.
-                check_write_into(
-                    &mut got,
-                    &mut exp,
-                    da,
-                    len,
-                    format_args!("{} NT memcpy len={len} da={da} sa={sa}", b.name),
-                    |d| unsafe { (b.memcpy)(d, s, len) },
-                    |d| unsafe { portable::memcpy(d, s, len) },
-                );
-                check_write_into(
-                    &mut got,
-                    &mut exp,
-                    da,
-                    len,
-                    format_args!("{} NT memmove disjoint len={len} da={da}", b.name),
-                    |d| unsafe { (b.memmove)(d, s, len) },
-                    |d| unsafe { portable::memmove(d, s, len) },
-                );
+                // `memmove` overlapping (both forward and backward) must NOT corrupt via NT.
+                for &shift in &[-65isize, -64, -17, -1, 0, 1, 17, 64, 65] {
+                    check_memmove_shift(
+                        b.memmove,
+                        &mut got,
+                        &mut exp,
+                        &src[..len],
+                        128 + (len & 63),
+                        shift,
+                        format_args!("{} {path} memmove overlap len={len} shift={shift}", b.name),
+                    );
+                }
             }
+        };
 
-            // `memmove` overlapping (both forward and backward) must NOT corrupt via NT.
-            for &shift in &[-65isize, -64, -17, -1, 0, 1, 17, 64, 65] {
-                check_memmove_shift(
-                    b.memmove,
-                    &mut got,
-                    &mut exp,
-                    &src[..len],
-                    128 + (len & 63),
-                    shift,
-                    format_args!("{} NT memmove overlap len={len} shift={shift}", b.name),
-                );
-            }
-        }
+        // 2. The real thresholds: temporal copies and fills at bulk sizes.
+        sweep_lens(BULK_LENS, "temporal");
+
+        // 3. Force NT thresholds to 512B to exhaustively exercise every NT head/loop/drain/tail
+        //    combination and verify strict in-bounds canary preservation.
+        NT_MEMSET_THRESHOLD.store(512, Ordering::Relaxed);
+        NT_MEMCPY_THRESHOLD.store(512, Ordering::Relaxed);
+        sweep_lens(NT_LENS, "NT");
+        sweep_lens(BULK_LENS, "NT");
 
         // `strncpy` & `stpncpy` NT zero-pad tails across string lengths and alignments.
         let mut str_buf = [0u8; 256];
@@ -1365,23 +1384,7 @@ mod tests {
             }
         }
 
-        cfg_x86_tier! {
-            has_avx512 =>
-            fn maybe_verify_avx512() {
-                if host_tier() >= 2 {
-                    verify_nt_backend(&backend_table!(avx512));
-                }
-            }
-        }
-        cfg_x86_tier! {
-            avx2_only =>
-            #[cfg(not(windows))]
-            fn maybe_verify_avx512() {}
-        }
-        #[cfg(windows)]
-        fn maybe_verify_avx512() {}
-
-        let _guard = shared_state_write();
+        let _guard = lock_shared_state();
 
         // First verify direct CPUID probing yields sane bounds.
         init_nt_thresholds();
@@ -1401,9 +1404,6 @@ mod tests {
         );
         let _restore = RestoreThresholds(probed_ms, probed_mc);
 
-        maybe_verify_avx512();
-        if host_tier() >= 1 {
-            verify_nt_backend(&backend_table!(tests::avx2));
-        }
+        for_each_avx_backend(verify_nt_backend);
     }
 }

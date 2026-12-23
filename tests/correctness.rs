@@ -1600,6 +1600,40 @@ fn test_strcmp_and_strncmp_exhaustive() {
     }
 }
 
+/// The first difference decides at every position, although the byte after it differs the other way
+/// and the one before it not at all: reading either of those instead changes the sign.
+#[test]
+fn test_compare_decided_by_first_difference() {
+    let len = if cfg!(miri) { 70 } else { 1200 };
+    let mut a = vec![b'm'; len + 64];
+    let mut b = a.clone();
+    for (al_a, al_b) in [(0, 0), (3, 29)] {
+        a[al_a + len] = 0;
+        b[al_b + len] = 0;
+        for pos in 0..len - 1 {
+            b[al_b + pos] = b'n';
+            b[al_b + pos + 1] = b'a';
+            let (pa, pb) = (a[al_a..].as_ptr(), b[al_b..].as_ptr());
+            let ctx = format!("al=({al_a},{al_b}) pos={pos}");
+            unsafe {
+                assert!(faststrings::strcmp(pa, pb) < 0, "strcmp {ctx}");
+                assert!(faststrings::strcmp(pb, pa) > 0, "strcmp swapped {ctx}");
+                for n in [pos + 1, len, usize::MAX] {
+                    assert!(faststrings::strncmp(pa, pb, n) < 0, "strncmp {ctx} n={n}");
+                    assert!(faststrings::strncmp(pb, pa, n) > 0, "swapped {ctx} n={n}");
+                }
+                assert_eq!(faststrings::strncmp(pa, pb, pos), 0, "short {ctx}");
+                assert!(faststrings::memcmp(pa, pb, len) < 0, "memcmp {ctx}");
+                assert!(faststrings::memcmp(pb, pa, len) > 0, "memcmp swapped {ctx}");
+            }
+            b[al_b + pos] = b'm';
+            b[al_b + pos + 1] = b'm';
+        }
+        a[al_a + len] = b'm';
+        b[al_b + len] = b'm';
+    }
+}
+
 #[test]
 fn test_stpcpy_strncpy_stpncpy_exhaustive() {
     unsafe {
@@ -1692,6 +1726,38 @@ fn test_stpcpy_strncpy_stpncpy_exhaustive() {
                     |df| unsafe { faststrings::stpncpy(df, s, n) },
                     |dr| unsafe { ref_impl::stpncpy(dr, s, n) },
                 );
+            }
+        }
+    }
+}
+
+/// Two near misses right before the match, wrong in only one byte: for each byte of the needle,
+/// including those the search probes first.
+#[test]
+fn test_strstr_and_memmem_near_misses() {
+    let long: Vec<u8> = (0..62).map(|i| b'a' + i % 26).collect();
+    let needles: [&[u8]; 7] = [b"ab", b"aa", b"abc", b"abca", b"aaaa", b"abcabcab", &long];
+    for needle in needles {
+        for wrong in 0..needle.len() {
+            let mut miss = needle.to_vec();
+            miss[wrong] = b'.';
+            for gap in 0..if cfg!(miri) { 3 } else { 70 } {
+                let mut hay = vec![b'-'; gap];
+                hay.extend_from_slice(&miss);
+                hay.extend_from_slice(&miss);
+                let at = hay.len();
+                hay.extend_from_slice(needle);
+                hay.push(0);
+                let ndl = [needle, b"\0"].concat();
+                let ctx = format!("nlen={} wrong={wrong} gap={gap}", needle.len());
+                let h = hay.as_ptr();
+                unsafe {
+                    let want = ref_impl::strstr(h, ndl.as_ptr());
+                    assert!(want <= h.add(at), "{ctx}");
+                    assert_eq!(faststrings::strstr(h, ndl.as_ptr()), want, "strstr {ctx}");
+                    let got = faststrings::memmem(h, at + needle.len(), ndl.as_ptr(), needle.len());
+                    assert_eq!(got, want, "memmem {ctx}");
+                }
             }
         }
     }

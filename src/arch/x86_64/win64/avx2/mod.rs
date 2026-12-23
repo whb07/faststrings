@@ -124,6 +124,7 @@ pub use strrchr::strrchr;
 pub use strstr::strstr;
 
 /// Bridges to the System V kernels.
+#[allow(dead_code)] // `memcmp` handles every case itself.
 mod bridge {
     /// How many callee-saved vector registers each kernel uses; see `bridge!`.
     const fn saved_xmm(name: &str) -> usize {
@@ -143,11 +144,9 @@ mod bridge {
     }
 
     macro_rules! define {
-        // The native kernel handles every case itself.
-        ($(#[$meta:meta])* memcmp $($sig:tt)+) => {};
         ($(#[$meta:meta])* $name:ident $($sig:tt)+) => {
             bridge! {
-                super::super::super::avx2::$name, xmm = saved_xmm(stringify!($name)),
+                plain_asm, super::super::super::avx2::$name, xmm = saved_xmm(stringify!($name)),
                 $(#[$meta])* $name $($sig)+
             }
         };
@@ -160,18 +159,13 @@ mod bridge {
 /// For sets of up to 2 bytes the span functions need far fewer registers saved than for long ones. A
 /// second bridge for those was measured: 3.67 -> 3.21 ns for `strcspn` 2B hits, no change for longer
 /// sets. Not worth another set of bridges.
-macro_rules! bridged {
-    ($($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty;)*) => {$(
+macro_rules! define {
+    ($(#[$meta:meta])* $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty) => {
         $(#[$meta])*
         #[unsafe(naked)]
         pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
             entry_asm!($name; "jmp {bridge}", kernel_section_align!(), bridge = sym bridge::$name,)
         }
-    )*};
+    };
 }
-bridged! {
-    #[must_use] memmem(_haystack: *const u8, _hlen: usize, _needle: *const u8, _nlen: usize) -> *const u8;
-    #[must_use] strspn(_s: *const u8, _accept: *const u8) -> usize;
-    #[must_use] strcspn(_s: *const u8, _reject: *const u8) -> usize;
-    #[must_use] strpbrk(_s: *const u8, _accept: *const u8) -> *const u8;
-}
+bridged_routines!(define);

@@ -1,0 +1,96 @@
+//! Win64 AVX-512 `memcmp`: the tiers of `avx512::memcmp` in the registers Win64 lets a callee clobber.
+//! `1..=128B` with a 64B window at `a` or `b` that crosses a page takes the System V kernel through the
+//! bridge.
+
+#[must_use]
+#[unsafe(naked)]
+#[allow(clippy::too_many_lines)]
+pub unsafe extern "C" fn memcmp(_a: *const u8, _b: *const u8, _n: usize) -> i32 {
+    entry_asm_avx512!(
+        memcmp;
+        // `n - 1 > 127` (unsigned) sends both `n > 128` and `n == 0` away with one branch.
+        "lea r9, [r8 - 1]",
+        "cmp r9, 127",
+        "ja 30f",
+        bridge_if_crossing!(last = "63", tmp = "r10d"),
+        // `k1` = low `min(n, 64)` bits. Tail lane at `r9 = max(n - 64, 0)`.
+        "mov rax, -1",
+        "bzhi rax, rax, r8",
+        "kmovq k1, rax",
+        "xor r10d, r10d",
+        "sub r9, 63",
+        "cmovb r9, r10",
+        "vmovdqu8 zmm16{{k1}}{{z}}, zmmword ptr [rcx]",
+        "vmovdqu8 zmm17{{k1}}{{z}}, zmmword ptr [rcx + r9]",
+        "vpcmpneqb k2{{k1}}, zmm16, zmmword ptr [rdx]",
+        "vpcmpneqb k3{{k1}}, zmm17, zmmword ptr [rdx + r9]",
+        // Offset of the first difference: head lane, else tail lane, else `r9` (an equal byte).
+        "kmovq r11, k3",
+        "kmovq rax, k2",
+        "tzcnt r11, r11",
+        "cmovc r11, r10",
+        "add r11, r9",
+        "tzcnt rax, rax",
+        "cmovc rax, r11",
+        "41:",
+        "movzx r11d, byte ptr [rdx + rax]",
+        "movzx eax, byte ptr [rcx + rax]",
+        "sub eax, r11d",
+        "ret",
+        // 0 or > 128 bytes.
+        ".p2align 5",
+        "30:",
+        "test r8, r8",
+        "je 39f",
+        "lea r9, [rcx + r8 - 128]",
+        "lea r10, [rdx + r8 - 128]",
+        "lea r8, [r9 - 128]",
+        "cmp rcx, r8",
+        "jae 35f",
+        ".p2align 5",
+        "31:",
+        xor_lanes_256!("rcx", "rdx", "rcx + 128", "rdx + 128"),
+        "jne 45f",
+        "add rcx, 256",
+        "add rdx, 256",
+        "cmp rcx, r8",
+        "jb 31b",
+        "35:",
+        // `1..=256` bytes left: lanes at `rcx` (at most `end - 128`), `+64`, `end - 128`, `end - 64`.
+        "cmp rcx, r9",
+        "cmova rcx, r9",
+        "cmova rdx, r10",
+        xor_lanes_256!("rcx", "rdx", "r9", "r10"),
+        "jne 46f",
+        "39:",
+        "xor eax, eax",
+        "ret",
+        // First difference among the lanes at `rcx`, `rcx + 64`, `r9`, `r9 + 64`, in that order.
+        ".p2align 4",
+        "45:",
+        "lea r9, [rcx + 128]",
+        "46:",
+        "vptestmb k0, zmm19, zmm19",
+        "vptestmb k1, zmm18, zmm18",
+        "vptestmb k2, zmm17, zmm17",
+        "vptestmb k3, zmm16, zmm16",
+        "sub r9, rcx",
+        "kmovq rax, k0",
+        "tzcnt r11, rax",
+        "add r11d, 64",
+        "kmovq rax, k1",
+        "tzcnt rax, rax",
+        "cmovc rax, r11",
+        "lea r11, [r9 + rax]",
+        "kmovq rax, k2",
+        "tzcnt rax, rax",
+        "lea rax, [rax + 64]",
+        "cmovc rax, r11",
+        "kmovq r8, k3",
+        "tzcnt r8, r8",
+        "cmovnc rax, r8",
+        "jmp 41b",
+        kernel_section_align!(),
+        bridge = sym super::bridge::memcmp,
+    )
+}

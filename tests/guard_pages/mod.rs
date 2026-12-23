@@ -1216,3 +1216,91 @@ fn test_large_dc_zva_copy_and_memmem_guard_pages_no_sigsegv() {
         }
     }
 }
+
+/// Strings and buffers that start at every distance up to 400 bytes from the right guard, so that
+/// every check made before a loop has to stop short of it, and reverse scans down to the left guard.
+#[test]
+fn test_scan_starts_near_guard_pages() {
+    let map = GuardPages::new();
+    let hay_map = GuardPages::new();
+    let (start, end) = (map.rw_start(), map.right_guard());
+    unsafe {
+        core::ptr::write_bytes(start, b'a', 3 * map.page);
+        for len in 1..=400usize {
+            let s = end.sub(len);
+            assert!(
+                faststrings::memchr(s, i32::from(b'z'), len).is_null(),
+                "memchr miss len={len}"
+            );
+            *end.sub(1) = 0;
+            check_guard_string(s, len - 1, "right");
+            *end.sub(1) = b'a';
+        }
+        for n in 1..=400usize {
+            assert!(
+                faststrings::memrchr(start, i32::from(b'z'), n).is_null(),
+                "memrchr miss n={n}"
+            );
+            for i in 0..n {
+                *start.add(i) = b'z';
+                assert_eq!(
+                    faststrings::memrchr(start, i32::from(b'z'), n),
+                    start.add(i).cast_const(),
+                    "memrchr n={n} i={i}"
+                );
+                *start.add(i) = b'a';
+            }
+        }
+        // Needles that end at the guard, in a haystack that has all of the needle but its last byte.
+        let hay = hay_map.rw_start();
+        core::ptr::write_bytes(hay, b'a', 600);
+        *end.sub(1) = 0;
+        for nlen in 1..=130usize {
+            let needle = end.sub(nlen + 1);
+            *end.sub(2) = b'b';
+            assert!(
+                faststrings::strstr(hay, needle).is_null(),
+                "strstr miss nlen={nlen}"
+            );
+            *end.sub(2) = b'a';
+        }
+    }
+}
+
+/// Compares two strings of which one ends at the right guard, `after` bytes past the point where the
+/// other crosses into its next page. Whichever pointer is closer to the end of its page has to limit
+/// the next block.
+#[test]
+fn test_compare_with_page_ends_out_of_step() {
+    let x_map = GuardPages::new();
+    let y_map = GuardPages::new();
+    let page = x_map.page;
+    unsafe {
+        core::ptr::write_bytes(x_map.rw_start(), b'a', 3 * page);
+        core::ptr::write_bytes(y_map.rw_start(), b'a', 3 * page);
+        for before in [33usize, 257, 300, 321, 511, 700] {
+            for after in 1..=600usize {
+                let len = before + after;
+                let x = x_map.right_guard().sub(len);
+                let y = y_map.rw_start().add(page - before);
+                let ctx = format!("before={before} after={after}");
+                // Without a NUL: only `n` keeps the comparison away from the guard.
+                assert_eq!(faststrings::strncmp(x, y, len), 0, "strncmp {ctx}");
+                assert_eq!(faststrings::strncmp(y, x, len), 0, "strncmp swapped {ctx}");
+                assert_eq!(faststrings::memcmp(x, y, len), 0, "memcmp {ctx}");
+                *x.add(len - 1) = 0;
+                *y.add(len - 1) = 0;
+                assert_eq!(faststrings::strcmp(x, y), 0, "strcmp {ctx}");
+                assert_eq!(faststrings::strcmp(y, x), 0, "strcmp swapped {ctx}");
+                assert_eq!(faststrings::strncmp(x, y, usize::MAX), 0, "max {ctx}");
+                *y.add(len - 1) = b'b';
+                assert!(faststrings::strcmp(x, y) < 0, "strcmp less {ctx}");
+                assert!(faststrings::strcmp(y, x) > 0, "strcmp greater {ctx}");
+                assert!(faststrings::strncmp(x, y, len) < 0, "strncmp less {ctx}");
+                assert_eq!(faststrings::strncmp(x, y, len - 1), 0, "short {ctx}");
+                *x.add(len - 1) = b'a';
+                *y.add(len - 1) = b'a';
+            }
+        }
+    }
+}

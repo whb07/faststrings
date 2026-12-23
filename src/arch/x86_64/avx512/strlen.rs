@@ -54,12 +54,7 @@ pub unsafe extern "C" fn strlen(_s: *const u8) -> usize {
         // Tier 3: 256B-aligned 256B/iter P0/P5-balanced `vpminub` + `vpcmpeqb` + `kortestq` loop.
         ".p2align 5",
         "20:",
-        "vmovdqa64 zmm17, zmmword ptr [rcx]",
-        "vpminub zmm18, zmm17, zmmword ptr [rcx + 64]",
-        "vmovdqa64 zmm19, zmmword ptr [rcx + 128]",
-        "vpminub zmm20, zmm19, zmmword ptr [rcx + 192]",
-        "vpcmpeqb k1, zmm16, zmm18",
-        "vpcmpeqb k2, zmm16, zmm20",
+        nul_block_256!("rcx"),
         "kortestq k1, k2",
         "jne 21f",
         "add rcx, 256",

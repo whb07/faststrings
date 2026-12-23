@@ -91,6 +91,66 @@ macro_rules! nt_fill_zmm {
     };
 }
 
+/// Compares the 256 bytes at `$a` and `$b` for `strcmp` and `strncmp`: sets CF if all are equal and none
+/// is NUL. Otherwise `k1..k4` = equal bytes per 64B, each meaningful only if the ones before are all
+/// ones, and `zmm16..19` = the bytes at `$a`. Clobbers `zmm20`, `zmm21` and `k0`.
+macro_rules! cmp_block_256 {
+    ($a:literal, $b:literal) => {
+        concat!(
+            "vmovdqu64 zmm16, zmmword ptr [", $a, "]\n",
+            "vmovdqu64 zmm17, zmmword ptr [", $a, " + 64]\n",
+            "vmovdqu64 zmm18, zmmword ptr [", $a, " + 128]\n",
+            "vmovdqu64 zmm19, zmmword ptr [", $a, " + 192]\n",
+            "vpcmpeqb k1, zmm16, zmmword ptr [", $b, "]\n",
+            "vpcmpeqb k2{{k1}}, zmm17, zmmword ptr [", $b, " + 64]\n",
+            "vpcmpeqb k3{{k2}}, zmm18, zmmword ptr [", $b, " + 128]\n",
+            "vpcmpeqb k4{{k3}}, zmm19, zmmword ptr [", $b, " + 192]\n",
+            "vpminub zmm20, zmm16, zmm17\n",
+            "vpminub zmm21, zmm18, zmm19\n",
+            "vpminub zmm20, zmm20, zmm21\n",
+            "vptestmb k0{{k4}}, zmm20, zmm20\n",
+            "kortestq k0, k0\n",
+        )
+    };
+}
+
+/// Loads the 64B-aligned 256 bytes at `$at` and compares them with the zero in `zmm16`: `k1` = NULs in
+/// either of the first two 64B, `k2` = in either of the last two. `zmm17` and `zmm19` = the first and third
+/// 64B, from which the caller tells the halves apart. Clobbers `zmm18` and `zmm20`.
+macro_rules! nul_block_256 {
+    ($at:literal) => {
+        concat!(
+            "vmovdqa64 zmm17, zmmword ptr [", $at, "]\n",
+            "vpminub zmm18, zmm17, zmmword ptr [", $at, " + 64]\n",
+            "vmovdqa64 zmm19, zmmword ptr [", $at, " + 128]\n",
+            "vpminub zmm20, zmm19, zmmword ptr [", $at, " + 192]\n",
+            "vpcmpeqb k1, zmm16, zmm18\n",
+            "vpcmpeqb k2, zmm16, zmm20\n",
+        )
+    };
+}
+
+/// XORs the 128 bytes at `$a` and `$b`, and at `$a2` and `$b2`, into the four lanes `zmm16..19` and clears
+/// ZF if any byte differs. Clobbers `zmm20` and `k0`.
+macro_rules! xor_lanes_256 {
+    ($a:literal, $b:literal, $a2:literal, $b2:literal) => {
+        concat!(
+            "vmovdqu64 zmm16, zmmword ptr [", $a, "]\n",
+            "vpxorq zmm16, zmm16, zmmword ptr [", $b, "]\n",
+            "vmovdqu64 zmm17, zmmword ptr [", $a, " + 64]\n",
+            "vpxorq zmm17, zmm17, zmmword ptr [", $b, " + 64]\n",
+            "vmovdqu64 zmm18, zmmword ptr [", $a2, "]\n",
+            "vpxorq zmm18, zmm18, zmmword ptr [", $b2, "]\n",
+            "vmovdqu64 zmm19, zmmword ptr [", $a2, " + 64]\n",
+            "vpxorq zmm19, zmm19, zmmword ptr [", $b2, " + 64]\n",
+            "vporq zmm20, zmm16, zmm17\n",
+            "vpternlogq zmm20, zmm18, zmm19, 0xfe\n",
+            "vptestmq k0, zmm20, zmm20\n",
+            "kortestw k0, k0\n",
+        )
+    };
+}
+
 /// Shared AVX-512 `strchr` / `strchrnul` kernel generator: scans for the first byte that is
 /// `(c as u8)` or NUL. Uses `zmm16..24` and `k0..k4` only (zero `vzeroupper` needed).
 ///
@@ -1181,7 +1241,7 @@ macro_rules! impl_spn_body {
                 "50:",
                 "xor r10d, r10d",
                 "500:",
-                "sub rsp, 32",
+                stack_alloc!("sub rsp, 32", 32),
                 "vpxorq xmm16, xmm16, xmm16",
                 "vmovdqu64 ymmword ptr [rsp], ymm16",
                 $lut_nul_init,
@@ -1207,7 +1267,7 @@ macro_rules! impl_spn_body {
                 "vbroadcasti32x4 zmm24, xmmword ptr [rdx + 32]",
                 "vbroadcasti32x4 zmm20, xmmword ptr [rsp]",
                 "vbroadcasti32x4 zmm21, xmmword ptr [rsp + 16]",
-                "add rsp, 32",
+                stack_free!("add rsp, 32"),
                 "test r10, r10",
                 "jne 520f",
                 "mov eax, edi",
@@ -1442,6 +1502,7 @@ mod memcmp;
 mod memcpy;
 mod memmem;
 mod memmove;
+#[macro_use]
 mod memrchr;
 mod memset;
 mod stpcpy;
@@ -1456,6 +1517,7 @@ mod strncmp;
 mod strncpy;
 mod strnlen;
 mod strpbrk;
+#[macro_use]
 mod strrchr;
 mod strspn;
 mod strstr;
